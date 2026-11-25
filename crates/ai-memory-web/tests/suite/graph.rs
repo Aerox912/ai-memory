@@ -37,6 +37,7 @@ fn page_with_links(
         expires_at: None,
         entities: Vec::new(),
         evidence: Vec::new(),
+        trust_class: None,
     }
 }
 
@@ -119,7 +120,7 @@ async fn graph_pages_render_svg_and_edge_table() {
     let (status, home) = get(web.clone(), "/").await;
     assert_eq!(status, StatusCode::OK);
     assert!(home.contains(r#"href="graph""#), "{home}");
-    assert!(home.contains("Link graph"), "{home}");
+    assert!(home.contains("Knowledge graph"), "{home}");
 
     let (status, project) = get(web.clone(), "/w/default/app").await;
     assert_eq!(status, StatusCode::OK);

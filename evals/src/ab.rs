@@ -520,6 +520,12 @@ fn resolve_provider(side: &str, args: &AbArgs) -> Result<ResolvedConfig> {
             std::env::temp_dir(),
             &std::env::vars_os().collect::<Vec<_>>(),
         )),
+        AuthRequirement::GoogleAdc => ProviderAuth::vertex(
+            token_file,
+            None,
+            "global".into(),
+            ai_memory_llm::CredentialSource::TokenFile,
+        ),
     };
 
     Ok(ResolvedConfig {
@@ -559,6 +565,7 @@ impl From<ResolvedConfig> for ProviderConfig {
             // Comparisons must not differ by engine-side thinking behaviour;
             // keep the product default (off) for every candidate.
             compat_disable_thinking: false,
+            compat_stream: None,
             request_timeout_secs: ai_memory_llm::DEFAULT_REQUEST_TIMEOUT_SECS,
             // The A/B harness compares consolidation quality; reasoning
             // effort stays at each model's own default unless a future
@@ -568,6 +575,7 @@ impl From<ResolvedConfig> for ProviderConfig {
             // the default user agent, which is what a gateway needs to
             // attribute harness traffic.
             extra_headers: ai_memory_llm::ExtraHeaders::default(),
+            request_metadata_headers: false,
         }
     }
 }
@@ -600,21 +608,25 @@ pub(crate) fn synthesise_observations(fx: &Fixture) -> Vec<Observation> {
     let session_id = SessionId::new();
     fx.observations
         .iter()
-        .map(|f| Observation {
-            id: ai_memory_core::ObservationId::new(),
-            session_id,
-            workspace_id,
-            project_id,
-            kind: f
+        .map(|f| {
+            let kind = f
                 .kind
                 .parse::<ObservationKind>()
-                .unwrap_or(ObservationKind::Other),
-            extension: None,
-            source_event: None,
-            title: f.title.clone(),
-            body: f.body.clone(),
-            importance: 5,
-            created_at: Timestamp::now(),
+                .unwrap_or(ObservationKind::Other);
+            Observation {
+                id: ai_memory_core::ObservationId::new(),
+                session_id,
+                workspace_id,
+                project_id,
+                kind,
+                extension: None,
+                source_event: None,
+                title: f.title.clone(),
+                body: f.body.clone(),
+                importance: 5,
+                created_at: Timestamp::now(),
+                trust_class: ai_memory_core::TrustClass::from_observation_kind(kind),
+            }
         })
         .collect()
 }

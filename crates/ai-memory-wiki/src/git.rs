@@ -190,15 +190,27 @@ fn map_open_error(error: OpenRepositoryError) -> WikiError {
     }
 }
 
-/// The validated repository, or `None` when libgit2 cannot open it and the
-/// Windows git CLI fallback will serve it instead.
-fn validate_repository_or_allow_cli_fallback(root: &Path) -> WikiResult<Option<Repository>> {
-    match open_validated_repository(root) {
+/// The validated repository, or `None` when libgit2 cannot open it: the Windows
+/// git CLI fallback serves it, or (any platform) the wiki is owned by another
+/// account and every git call fails with `GitOwner`.
+fn open_result_or_fallback_on(
+    windows: bool,
+    root: &Path,
+    opened: Result<Repository, OpenRepositoryError>,
+) -> WikiResult<Option<Repository>> {
+    match opened {
         Ok(repo) => Ok(Some(repo)),
         Err(OpenRepositoryError::Git(error))
-            if cfg!(windows) && should_try_commit_cli_fallback(&error) =>
+            if windows && should_try_commit_cli_fallback_on(windows, &error) =>
         {
             validate_cli_fallback_root(root).map(|()| None)
+        }
+        // An ownership refusal must not stop the server: capture and search work
+        // without wiki git history, and every later git call reports `GitOwner`
+        // (startup logs it at ERROR with the remedy).
+        Err(OpenRepositoryError::Git(error)) if matches!(error.code(), ErrorCode::Owner) => {
+            debug!(root = %root.display(), %error, "wiki repository not owned by this account");
+            Ok(None)
         }
         Err(error) => Err(map_open_error(error)),
     }
@@ -331,6 +343,13 @@ fn validate_cli_fallback_root(root: &Path) -> WikiResult<()> {
     validate_resolved_repository_paths(root, &git_dir, &worktree, &resolved_git_dir, &common_dir)
 }
 
+/// Establish the configured repository root as a validated filesystem
+/// boundary before it is retained by [`GitAdapter`].
+fn repository_root(root: &Path) -> WikiResult<PathBuf> {
+    crate::confinement::initialize_root(root)?;
+    Ok(root.to_path_buf())
+}
+
 fn git_resolved_path(root: &Path, argument: &str) -> WikiResult<PathBuf> {
     let output = git_command(root)
         .args(["rev-parse", "--path-format=absolute", argument])
@@ -409,21 +428,30 @@ impl GitAdapter {
     /// # Errors
     /// Propagates any underlying libgit2 error.
     pub fn open_or_init(root: &Path) -> WikiResult<Self> {
-        crate::confinement::initialize_root(root)?;
+        Self::open_or_init_with(root, open_validated_repository)
+    }
+
+    /// [`Self::open_or_init`] with the repository opener injected, so a test
+    /// can stand in for a repository owned by another account.
+    fn open_or_init_with(
+        root: &Path,
+        open: impl FnOnce(&Path) -> Result<Repository, OpenRepositoryError>,
+    ) -> WikiResult<Self> {
+        let root = repository_root(root)?;
         match std::fs::symlink_metadata(root.join(".git")) {
             Ok(_) => debug!(root = %root.display(), "wiki repo already initialised"),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 debug!(root = %root.display(), "initialising wiki repo");
-                init_repo(root)?;
+                init_repo(&root)?;
             }
             Err(error) => return Err(error.into()),
         }
-        write_libgit2_config(&crate::confinement::inspect_git_directory(root)?)?;
-        if let Some(repo) = validate_repository_or_allow_cli_fallback(root)? {
-            check_repository_durability(root, &repo);
+        write_libgit2_config(&crate::confinement::inspect_git_directory(&root)?)?;
+        if let Some(repo) = open_result_or_fallback_on(cfg!(windows), &root, open(&root))? {
+            check_repository_durability(&root, &repo);
         }
         Ok(Self {
-            root: root.to_path_buf(),
+            root,
             commit_lock: Arc::new(Mutex::new(None)),
             written: Arc::new(Mutex::new(Written::default())),
         })
@@ -529,8 +557,7 @@ impl GitAdapter {
         // the walk's own vanish tolerance.
         let mut slot = self.writing();
         let git_dir = crate::confinement::inspect_git_directory(&self.root)?;
-        crate::confinement::inspect_tree_except(&self.root, &[git_dir.as_path()])?;
-        match self.commit_all_git2(&mut slot, message) {
+        match self.commit_all_git2(&mut slot, message, &git_dir) {
             Ok(result) => Ok(result),
             Err(CommitGit2Error::Open(error)) => commit_open_error_with_fallback_on(
                 cfg!(windows),
@@ -550,6 +577,7 @@ impl GitAdapter {
         &self,
         slot: &mut Option<Open>,
         message: &str,
+        git_dir: &Path,
     ) -> Result<Option<git2::Oid>, CommitGit2Error> {
         if slot.is_none() {
             let repo = open_validated_repository(&self.root).map_err(|error| match error {
@@ -570,21 +598,35 @@ impl GitAdapter {
             self.written().walk_needed = true;
         }
         let staging = self.take_staging();
-        let mut attempt = 0u32;
-        let result = loop {
-            attempt += 1;
-            match self.commit_staged(open, message, &staging) {
-                // A writer outside the lock was mid-write; it settles in
-                // milliseconds.
-                Err(CommitGit2Error::Other(e))
-                    if is_racy_read(&e) && attempt < RACY_READ_ATTEMPTS =>
-                {
-                    debug!(attempt, "a file changed under the commit; retrying");
-                    std::thread::sleep(RACY_READ_BACKOFF);
+        // Inspection consumes the same staging request as the commit. Every
+        // failure below must restore it through keep_pending before returning.
+        let result = (|| {
+            match &staging {
+                Staging::Everything => {
+                    crate::confinement::inspect_tree_except(&self.root, &[git_dir])
+                        .map_err(CommitGit2Error::Wiki)?;
                 }
-                other => break other,
+                Staging::Paths(paths) => {
+                    crate::confinement::inspect_scoped_paths(&self.root, paths)
+                        .map_err(CommitGit2Error::Wiki)?;
+                }
             }
-        };
+            let mut attempt = 0u32;
+            loop {
+                attempt += 1;
+                match self.commit_staged(open, message, &staging) {
+                    // A writer outside the lock was mid-write; it settles in
+                    // milliseconds.
+                    Err(CommitGit2Error::Other(e))
+                        if is_racy_read(&e) && attempt < RACY_READ_ATTEMPTS =>
+                    {
+                        debug!(attempt, "a file changed under the commit; retrying");
+                        std::thread::sleep(RACY_READ_BACKOFF);
+                    }
+                    other => break other,
+                }
+            }
+        })();
         if let Ok(oid) = &result {
             open.head = oid.or(head_now);
         }
@@ -655,6 +697,7 @@ impl GitAdapter {
         message: &str,
         staging: &Staging,
     ) -> Result<Option<git2::Oid>, CommitGit2Error> {
+        let root = repository_root(&self.root).map_err(CommitGit2Error::Wiki)?;
         let repo = &open.repo;
         let mut index = repo.index().map_err(CommitGit2Error::Other)?;
         // Stage through libgit2's stat cache: an entry whose size and mtime
@@ -668,16 +711,16 @@ impl GitAdapter {
         let touched = match staging {
             Staging::Everything => {
                 let walked =
-                    stage_working_tree(&self.root, &mut index).map_err(CommitGit2Error::Other)?;
+                    stage_working_tree(&root, &mut index).map_err(CommitGit2Error::Other)?;
                 // The walk only skips ledgers it would add or update; one a
                 // past version already tracks, and that has not changed, is
                 // not offered to it at all.
-                untrack_ledgers(&self.root, &mut index, None).map_err(CommitGit2Error::Other)?;
+                untrack_ledgers(&root, &mut index, None).map_err(CommitGit2Error::Other)?;
                 self.record_walk(&walked);
                 walked.len()
             }
             Staging::Paths(paths) => {
-                stage_paths(&self.root, &mut index, paths).map_err(CommitGit2Error::Other)?
+                stage_paths(&root, &mut index, paths).map_err(CommitGit2Error::Other)?
             }
         };
         debug!(
@@ -693,7 +736,7 @@ impl GitAdapter {
                     "index could not be written as a tree; re-hashing the working tree (#594)"
                 );
                 index.clear().map_err(CommitGit2Error::Other)?;
-                stage_working_tree(&self.root, &mut index).map_err(CommitGit2Error::Other)?;
+                stage_working_tree(&root, &mut index).map_err(CommitGit2Error::Other)?;
                 index.write().map_err(CommitGit2Error::Other)?;
                 index.write_tree().map_err(CommitGit2Error::Other)?
             }
@@ -868,6 +911,24 @@ impl GitAdapter {
         Ok(out)
     }
 
+    /// Resolve a revision once so later checkpoints cannot retarget it.
+    pub(crate) fn resolve_commit(&self, rev: &str) -> WikiResult<String> {
+        let repo = match open_validated_repository(&self.root) {
+            Ok(repo) => repo,
+            Err(OpenRepositoryError::Git(error)) => {
+                #[cfg(windows)]
+                if should_try_commit_cli_fallback(&error) {
+                    return resolve_commit_fallback(&self.root, rev);
+                }
+                return Err(map_git_err(error));
+            }
+            Err(OpenRepositoryError::Wiki(error)) => return Err(error),
+        };
+        let object = repo.revparse_single(rev).map_err(map_git_err)?;
+        let commit = object.peel_to_commit().map_err(map_git_err)?;
+        Ok(commit.id().to_string())
+    }
+
     /// Read `path` as it existed at `rev`.
     ///
     /// `path` is relative to the wiki repo root. The returned bytes are the
@@ -924,6 +985,11 @@ impl GitAdapter {
 
     fn writing(&self) -> MutexGuard<'_, Option<Open>> {
         self.commit_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn with_locked_tree<T>(&self, snapshot: impl FnOnce() -> T) -> T {
+        let _writing = self.writing();
+        snapshot()
     }
 
     /// Write `bytes` to `path` atomically (tmp, rename, fsync).
@@ -1147,7 +1213,14 @@ fn stage_paths(
             warn!(path = %rel.display(), "skipping invalid git path with git-reserved component");
             continue;
         }
-        let abs = root.join(rel);
+        let abs =
+            match crate::confinement::tree_path(root, rel, crate::confinement::Prepare::Inspect) {
+                Ok(path) => path,
+                Err(error) => {
+                    warn!(path = %rel.display(), %error, "skipping invalid reported git path");
+                    continue;
+                }
+            };
         if abs.is_dir() {
             let spec = slash_path(rel);
             index.add_all(
@@ -1194,6 +1267,7 @@ where
     }
 }
 
+#[cfg(windows)]
 fn should_try_commit_cli_fallback(error: &git2::Error) -> bool {
     should_try_commit_cli_fallback_on(cfg!(windows), error)
 }
@@ -1300,6 +1374,18 @@ fn recent_checkpoints_fallback(
     Ok(checkpoints)
 }
 
+#[cfg(any(windows, test))]
+fn resolve_commit_fallback(root: &Path, rev: &str) -> WikiResult<String> {
+    validate_cli_fallback_root(root)?;
+    // Require a commit-ish and keep caller text out of option parsing:
+    // https://git-scm.com/docs/git-rev-parse#Documentation/git-rev-parse.txt---verify
+    let commit = format!("{rev}^{{commit}}");
+    let out = git_output(root, ["rev-parse", "--verify", "--end-of-options", &commit])?;
+    let oid =
+        git2::Oid::from_str(String::from_utf8_lossy(&out.stdout).trim()).map_err(map_git_err)?;
+    Ok(oid.to_string())
+}
+
 #[cfg(windows)]
 fn file_at_rev_fallback(
     root: &Path,
@@ -1313,6 +1399,17 @@ fn file_at_rev_fallback(
     let spec = format!("{rev}:{rel}");
     let out = git_output(root, ["show", &spec])?;
     Ok(out.stdout)
+}
+
+/// The `.git/config` libgit2 writes for a fresh repository on this
+/// platform. A restore installs this in place of an archived wiki's config,
+/// which git would trust to run commands (`core.hooksPath`, `core.fsmonitor`,
+/// `core.pager`, filters, aliases, `include.path`); generating it rather than
+/// filtering the archived one means nothing from the archive is parsed.
+pub fn fresh_repository_config() -> WikiResult<Vec<u8>> {
+    let scratch = tempfile::tempdir()?;
+    let repo = Repository::init(scratch.path()).map_err(map_git_err)?;
+    Ok(std::fs::read(repo.path().join("config"))?)
 }
 
 fn init_repo(root: &Path) -> WikiResult<()> {
@@ -1472,7 +1569,7 @@ fn run_git_with_stdin<const N: usize>(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn git_output<const N: usize>(root: &Path, args: [&str; N]) -> WikiResult<std::process::Output> {
     let output = git_command(root)
         .args(args)
@@ -1495,7 +1592,9 @@ fn map_git_err(e: git2::Error) -> WikiError {
     // an actionable fix instead of burying it in a generic WARN. Everything
     // else stays an opaque I/O error, matching prior behaviour.
     if matches!(e.code(), ErrorCode::Owner) {
-        warn!(error = %e, "libgit2 wiki owner-validation error");
+        // Debug: every wiki write would otherwise log it again. Startup logs the
+        // actionable ERROR once; callers get the error.
+        debug!(error = %e, "libgit2 wiki owner-validation error");
         return WikiError::GitOwner(e.to_string());
     }
     warn!(error = %e, "libgit2 error");
@@ -1910,6 +2009,8 @@ mod tests {
     #[test]
     fn checkpoint_and_revision_reads_refuse_a_replaced_git_directory() {
         let (_tmp, root, adapter) = committed(&[("a.md", "one")]);
+        assert!(adapter.resolve_commit("HEAD").is_ok());
+        assert!(resolve_commit_fallback(&root, "HEAD").is_ok());
         adapter.close();
         let original = root.join(".git-original");
         std::fs::rename(root.join(".git"), &original).unwrap();
@@ -1930,6 +2031,14 @@ mod tests {
         ));
         assert!(matches!(
             adapter.file_at_rev("HEAD", Path::new("a.md")),
+            Err(WikiError::Confinement { .. })
+        ));
+        assert!(matches!(
+            adapter.resolve_commit("HEAD"),
+            Err(WikiError::Confinement { .. })
+        ));
+        assert!(matches!(
+            resolve_commit_fallback(&root, "HEAD"),
             Err(WikiError::Confinement { .. })
         ));
         assert!(matches!(
@@ -2092,6 +2201,33 @@ mod tests {
         (tmp, root, adapter)
     }
 
+    #[test]
+    fn revision_resolution_pins_commits_and_refuses_non_commit_objects() {
+        let (_tmp, root, adapter) = committed(&[("a.md", "one")]);
+        let first = adapter.resolve_commit("HEAD").unwrap();
+        adapter.write_atomic(&root.join("a.md"), b"two").unwrap();
+        adapter.commit_all("second").unwrap();
+        let second = adapter.resolve_commit("HEAD").unwrap();
+        for (rev, expected) in [
+            ("HEAD~1", &first),
+            (first.as_str(), &first),
+            ("HEAD", &second),
+        ] {
+            assert_eq!(adapter.resolve_commit(rev).unwrap(), *expected);
+            assert_eq!(resolve_commit_fallback(&root, rev).unwrap(), *expected);
+        }
+        for rev in ["HEAD^{tree}", "HEAD:a.md", "no-such-revision", "--help"] {
+            assert!(adapter.resolve_commit(rev).is_err(), "{rev}");
+            assert!(resolve_commit_fallback(&root, rev).is_err(), "{rev}");
+        }
+        adapter.write_atomic(&root.join("a.md"), b"three").unwrap();
+        adapter.commit_all("third").unwrap();
+        assert_eq!(
+            adapter.file_at_rev(&second, Path::new("a.md")).unwrap(),
+            b"two"
+        );
+    }
+
     /// `apply_batch` keeps one `.ai-memory-tmp.*` staging file per page on disk
     /// across an await, and `commit_all` takes only the commit lock — so a
     /// sweep landing in that window must not capture a write in flight.
@@ -2207,6 +2343,19 @@ mod tests {
             head_blob(&adapter, "ws/proj/sessions/b.md").as_deref(),
             Some("b")
         );
+    }
+
+    #[test]
+    fn path_scoped_staging_refuses_traversal_reports() {
+        let (tmp, _root, adapter) = committed(&[("page.md", "page")]);
+        std::fs::write(tmp.path().join("outside.md"), "outside").unwrap();
+        std::fs::write(tmp.path().join("log-2026-09.md"), LEDGER_BODY).unwrap();
+
+        adapter.mark_written(Path::new("../outside.md"));
+        adapter.mark_written(Path::new("../log-2026-09.md"));
+
+        assert!(adapter.commit_all("invalid reports").unwrap().is_none());
+        assert_eq!(head_blob(&adapter, "page.md").as_deref(), Some("page"));
     }
 
     #[test]
@@ -2526,31 +2675,41 @@ mod tests {
     fn concurrent_appends_do_not_fail_a_commit() {
         let (_tmp, root, adapter) = committed(&[("ws/proj/log.md", "")]);
         let ledger = root.join("ws/proj/log.md");
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        const ROUNDS: usize = 8;
+        const WRITERS: usize = 3;
+        // Two barrier waits per round make every append race a commit attempt,
+        // while bounding the fsync-heavy work independently of mutex fairness.
+        let round = Arc::new(std::sync::Barrier::new(WRITERS + 1));
         let writers: Vec<_> = (0..3)
             .map(|_| {
                 let adapter = adapter.clone();
                 let ledger = ledger.clone();
-                let stop = Arc::clone(&stop);
+                let round = Arc::clone(&round);
                 std::thread::spawn(move || {
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        adapter
-                            .append(&ledger, b"2026-09-08T00:00:00Z stop x\n")
-                            .unwrap();
+                    let mut results = Vec::with_capacity(ROUNDS);
+                    for _ in 0..ROUNDS {
+                        round.wait();
+                        results.push(adapter.append(&ledger, b"2026-09-08T00:00:00Z stop x\n"));
+                        round.wait();
+                    }
+                    for result in results {
+                        result.unwrap();
                     }
                 })
             })
             .collect();
-        for i in 0..30 {
-            std::thread::sleep(Duration::from_millis(2));
+        let mut commits = Vec::with_capacity(ROUNDS);
+        for i in 0..ROUNDS {
+            round.wait();
             adapter.mark_written(&ledger);
-            adapter
-                .commit_all(&format!("session {i}"))
-                .unwrap_or_else(|e| panic!("commit {i} failed: {e}"));
+            commits.push((i, adapter.commit_all(&format!("session {i}"))));
+            round.wait();
         }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         for w in writers {
             w.join().unwrap();
+        }
+        for (i, result) in commits {
+            result.unwrap_or_else(|e| panic!("commit {i} failed: {e}"));
         }
         assert!(adapter.commit_count() >= 2);
     }
@@ -2638,6 +2797,61 @@ mod tests {
             "failed to open",
         );
         assert!(!is_racy_read(&other_message));
+    }
+
+    #[test]
+    fn owner_failure_on_open_is_not_fatal() {
+        let tmp = tempdir();
+        let owner = || {
+            git2::Error::new(
+                ErrorCode::Owner,
+                git2::ErrorClass::Config,
+                "repository path is not owned by current user",
+            )
+        };
+        for windows in [false, true] {
+            let opened = open_result_or_fallback_on(
+                windows,
+                tmp.path(),
+                Err(OpenRepositoryError::Git(owner())),
+            );
+            assert!(matches!(opened, Ok(None)), "windows={windows}");
+        }
+        // Control: any other open failure still stops startup.
+        let other = git2::Error::new(
+            ErrorCode::GenericError,
+            git2::ErrorClass::Os,
+            "some other failure",
+        );
+        assert!(matches!(
+            open_result_or_fallback_on(false, tmp.path(), Err(OpenRepositoryError::Git(other))),
+            Err(WikiError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn open_or_init_survives_a_repository_owned_by_another_account() {
+        let tmp = tempdir();
+        let root = tmp.path().join("wiki");
+        std::fs::create_dir_all(&root).unwrap();
+        let owner = |_: &Path| {
+            Err(OpenRepositoryError::Git(git2::Error::new(
+                ErrorCode::Owner,
+                git2::ErrorClass::Config,
+                "repository path is not owned by current user",
+            )))
+        };
+        let adapter = GitAdapter::open_or_init_with(&root, owner).unwrap();
+        assert_eq!(adapter.root, repository_root(&root).unwrap());
+        // Control: a failure other than ownership still stops the open.
+        let other = |_: &Path| {
+            Err(OpenRepositoryError::Git(git2::Error::new(
+                ErrorCode::GenericError,
+                git2::ErrorClass::Os,
+                "some other failure",
+            )))
+        };
+        assert!(GitAdapter::open_or_init_with(&root, other).is_err());
     }
 
     #[test]
@@ -2761,6 +2975,81 @@ mod tests {
         assert!(adapter.commit_all("retry").unwrap().is_some());
         assert_eq!(head_blob(&adapter, "a.md").as_deref(), Some("a2"));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_recovers_reported_paths_after_confinement_refusal() {
+        assert_checkpoint_recovers_after_confinement_refusal(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_recovers_required_walk_after_confinement_refusal() {
+        assert_checkpoint_recovers_after_confinement_refusal(true);
+    }
+
+    #[cfg(unix)]
+    fn assert_checkpoint_recovers_after_confinement_refusal(full_walk: bool) {
+        let (tmp, root, adapter) = committed(&[("a.md", "a0"), ("b.md", "b0")]);
+        write(&root, "a.md", "a1");
+        write(&root, "b.md", "b1");
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "outside remains untouched").unwrap();
+        if full_walk {
+            // An untrusted report requires a walk independently of the sweep
+            // timer. The initial checkpoint's last walk is still recent.
+            adapter.mark_written(&outside);
+        } else {
+            adapter.mark_written(Path::new("a.md"));
+            adapter.mark_written(Path::new("b.md"));
+        }
+        std::fs::remove_file(root.join("a.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("a.md")).unwrap();
+        assert!(matches!(
+            adapter.commit_all("refused checkpoint"),
+            Err(WikiError::Confinement { .. })
+        ));
+        assert_eq!(head_blob(&adapter, "a.md").as_deref(), Some("a0"));
+        assert_eq!(head_blob(&adapter, "b.md").as_deref(), Some("b0"));
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "outside remains untouched"
+        );
+        if full_walk {
+            assert!(
+                adapter.written().walk_needed,
+                "a refused full inspection must preserve the required walk"
+            );
+        } else {
+            assert_eq!(
+                adapter.written_paths(),
+                ["a.md", "b.md"].map(PathBuf::from).to_vec(),
+                "a refused scoped inspection must preserve every reported path"
+            );
+        }
+
+        // Legitimate control: repair the refused entry, then report a new
+        // write. The next checkpoint must include the earlier writes too.
+        std::fs::remove_file(root.join("a.md")).unwrap();
+        write(&root, "a.md", "a1");
+        write(&root, "c.md", "c1");
+        adapter.mark_written(Path::new("c.md"));
+        assert!(
+            adapter
+                .commit_all("checkpoint after repair")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(head_blob(&adapter, "a.md").as_deref(), Some("a1"));
+        assert_eq!(head_blob(&adapter, "b.md").as_deref(), Some("b1"));
+        assert_eq!(head_blob(&adapter, "c.md").as_deref(), Some("c1"));
+        assert_clean_from_outside(&root, "after the repaired checkpoint");
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "outside remains untouched"
+        );
+    }
+
     /// The stat cache's blind spot: a file rewritten with the same size and
     /// an mtime no newer than the index looks unchanged by stat alone. git
     /// treats an entry whose mtime is not older than the index as "racy"

@@ -188,15 +188,6 @@ fn launchd_agent_plist_is_a_valid_property_list() {
 #[test]
 fn macos_release_tarball_ships_the_launchd_agent_plist() {
     let release = read_repo(".github/workflows/release.yml");
-    if !release.contains("runs-on: macos-") {
-        assert!(
-            release.contains(
-                "This workstation fork intentionally publishes only the native products used"
-            ) && release.contains("Linux x86_64 for WSL and Windows x86_64"),
-            "a release workflow without macOS must document the fork's intentionally bounded platform scope"
-        );
-        return;
-    }
     assert!(release.contains("cp -a packaging/launchd \"dist/$artifact/packaging/launchd\""));
     assert!(
         release.contains(LAUNCHD_AGENT_PLIST),
@@ -210,19 +201,11 @@ fn macos_release_tarball_ships_the_launchd_agent_plist() {
 #[test]
 fn unix_release_tarball_packing_disables_appledouble_sidecars() {
     let release = read_repo(".github/workflows/release.yml");
-    let pack = "tar -C \"dist/$artifact\" -czf \"$artifact.tar.gz\" .";
-    let packs: Vec<_> = release.lines().filter(|line| line.contains(pack)).collect();
+    let pack = "COPYFILE_DISABLE=1 tar -C \"dist/$artifact\" -czf \"$artifact.tar.gz\" .";
     assert!(
-        !packs.is_empty(),
-        "the release workflow must still package a Unix runtime archive"
+        release.matches(pack).count() >= 2,
+        "Linux and macOS release pack steps must set COPYFILE_DISABLE=1"
     );
-    for line in packs {
-        assert!(
-            line.trim()
-                .starts_with(&format!("COPYFILE_DISABLE=1 {pack}")),
-            "every configured Unix release pack step must set COPYFILE_DISABLE=1: {line}"
-        );
-    }
 }
 
 /// Drift lock for #1025: every top-level name staged into a release archive
@@ -381,6 +364,10 @@ fn docker_source_build_uses_vendored_tailwind() {
         "the source builder must copy files embedded by ai-memory-cli"
     );
     assert!(
+        dockerfile.contains("COPY CHANGELOG.md ./"),
+        "the source builder must include bundled release notes"
+    );
+    assert!(
         !dockerfile.contains("TAILWIND"),
         "the vendored stylesheet is the default; the image build must not opt into a regeneration"
     );
@@ -404,7 +391,7 @@ fn docker_context_excludes_operator_deployment_files() {
 }
 
 #[test]
-fn docker_sources_stay_supported_while_releases_target_managed_hosts() {
+fn docker_publish_jobs_use_prebuilt_binaries() {
     let dockerfile = read_repo("docker/Dockerfile");
     assert!(dockerfile.contains("FROM runtime-base AS runtime-prebuilt-amd64"));
     assert!(dockerfile.contains("FROM runtime-base AS runtime-prebuilt-arm64"));
@@ -413,22 +400,12 @@ fn docker_sources_stay_supported_while_releases_target_managed_hosts() {
 
     let release = read_repo(".github/workflows/release.yml");
     assert!(release.contains("artifact: ai-memory-linux-x86_64"));
-    assert!(release.contains("ai-memory-windows-x86_64"));
-    assert!(release.contains("needs: [binary, windows, validate-version]"));
-    for omitted in [
-        "artifact: ai-memory-linux-aarch64",
-        "artifact: ai-memory-macos-aarch64",
-        "artifact: ai-memory-macos-x86_64",
-        "\n  docker-amd64:",
-        "\n  docker-arm64:",
-        "\n  docker-manifest:",
-        "\n  aur:",
-    ] {
-        assert!(
-            !release.contains(omitted),
-            "workstation release must omit {omitted}"
-        );
-    }
+    assert!(release.contains("artifact: ai-memory-linux-aarch64"));
+    assert!(release.contains("artifact: ai-memory-macos-aarch64"));
+    assert!(release.contains("artifact: ai-memory-macos-x86_64"));
+    assert!(release.contains("needs: [binary, macos, windows, rpm, validate-version]"));
+    assert!(release.contains("target: runtime-prebuilt-amd64"));
+    assert!(release.contains("target: runtime-prebuilt-arm64"));
 
     let ci = read_repo(".github/workflows/ci.yml");
     assert!(ci.contains("ci-ai-memory-${{ matrix.artifact }}"));
@@ -447,18 +424,6 @@ fn docker_sources_stay_supported_while_releases_target_managed_hosts() {
     assert!(ci.contains("--target runtime-prebuilt-amd64"));
 }
 
-#[test]
-fn prerelease_tags_do_not_replace_stable_release_channels() {
-    let release = read_repo(".github/workflows/release.yml");
-
-    assert!(release.contains("prerelease: ${{ steps.version.outputs.prerelease }}"));
-    assert!(release.contains("if [[ \"$tag_version\" == *-* ]]"));
-    assert!(release.contains("release_flags=(--prerelease)"));
-    assert!(release.contains("release_flags=(--latest)"));
-    assert!(!release.contains("CONTAINER_IMAGE"));
-    assert!(!release.contains("\n  docker-manifest:"));
-    assert!(!release.contains("\n  aur:"));
-}
 // Like run_wrapper_on_fake_macos's fake docker, but the wrapper is spawned with
 // stdin on a pipe: the shape every `cat page.md | ai-memory write-page --body -`
 // (and every CI/cron) invocation actually has.
@@ -651,6 +616,7 @@ const WRAPPER_FORWARDED_PROVIDER_KEYS: &[&str] = &[
     "GITHUB_COPILOT_API_TOKEN",
     "COPILOT_API_URL",
     "LLM_API_KEY",
+    "AI_MEMORY_LLM_API_KEY_FILE",
     "EMBEDDING_API_KEY",
     "OPENCODE_API_KEY",
 ];
@@ -829,34 +795,29 @@ fn github_actions_are_pinned_to_full_commits() {
 }
 
 #[test]
-fn workflows_keep_fixed_rust_jobs_on_the_fixed_toolchain() {
-    for (path, expected_fixed_jobs) in [
-        (".github/workflows/ci.yml", 3),
-        (".github/workflows/release.yml", 2),
-    ] {
+fn workflows_take_the_rust_toolchain_from_the_toolchain_file() {
+    // rust-toolchain.toml is the one place that names the toolchain. A step
+    // that names its own can drift from it: when the toolchain action moved to
+    // its generic `stable` commit, the fixed jobs kept asking for 1.95 only
+    // because each one was given the version by hand (#339).
+    for path in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
         let workflow = read_repo(path);
-        let lines = workflow.lines().collect::<Vec<_>>();
-        let mut fixed_jobs = 0;
-        for (index, line) in lines.iter().enumerate().filter(|(_, line)| {
-            line.contains("uses: dtolnay/rust-toolchain@") && line.ends_with("# 1.95")
-        }) {
-            fixed_jobs += 1;
-            assert_eq!(
-                lines.get(index + 1).map(|line| line.trim()),
-                Some("with:"),
-                "{path} must configure the fixed toolchain after: {line}"
+        let mut installs = 0;
+        for line in workflow.lines().map(str::trim) {
+            assert!(
+                !line.contains("rust-toolchain@"),
+                "{path} must not pick a toolchain through an action: {line}"
             );
-            assert_eq!(
-                lines.get(index + 2).map(|line| line.trim()),
-                Some("toolchain: \"1.95\""),
-                "{path} must keep its # 1.95 job on Rust 1.95"
-            );
+            if line.contains("rustup toolchain install") {
+                installs += 1;
+                assert!(
+                    line.ends_with("rustup toolchain install --no-self-update"),
+                    "{path} must install what rust-toolchain.toml names: {line}"
+                );
+            }
         }
 
-        assert_eq!(
-            fixed_jobs, expected_fixed_jobs,
-            "{path} has an unexpected number of fixed Rust jobs"
-        );
+        assert!(installs > 0, "{path} no longer installs the toolchain");
     }
 }
 
@@ -1273,6 +1234,7 @@ fn run_wrapper_with_fake_docker_env(
         .env("HOME", shell_path(tmp.path()))
         .env_remove("AI_MEMORY_SERVER_URL")
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("AI_MEMORY_LLM_COMPAT_STREAM")
         // Guarantees the "unset" case in
         // `posix_wrapper_forwards_embedding_prefixes_by_presence_not_non_emptiness`
         // is actually unset rather than silently inheriting whatever the
@@ -1322,6 +1284,43 @@ fn powershell_wrapper_lists_subscription_oauth_tokens_in_its_env_allowlist() {
                 .lines()
                 .any(|line| line.trim() == format!("\"{name}\",")),
             "PowerShell wrapper must list {name} in the helper env allowlist"
+        );
+    }
+}
+
+#[test]
+fn powershell_wrapper_forwards_compat_stream_setting() {
+    let wrapper = read_repo("bin/ai-memory.ps1");
+    let allowlist = wrapper
+        .split_once("foreach ($Name in @(")
+        .and_then(|(_, rest)| rest.split_once(")) {"))
+        .map(|(allowlist, _)| allowlist)
+        .expect("PowerShell wrapper env allowlist");
+    assert!(
+        allowlist
+            .lines()
+            .any(|line| line.trim() == "\"AI_MEMORY_LLM_COMPAT_STREAM\","),
+        "PowerShell wrapper must forward AI_MEMORY_LLM_COMPAT_STREAM"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_wrapper_forwards_compat_stream_setting() {
+    const STREAM: &str = "AI_MEMORY_LLM_COMPAT_STREAM";
+    for stream in [None, Some("false")] {
+        let forwarded: Vec<(&str, &str)> =
+            stream.map(|value| (STREAM, value)).into_iter().collect();
+        let args = run_wrapper_with_fake_docker_and_forwarded_env(
+            &["llm-test"],
+            "[name=seccomp]",
+            &forwarded,
+        );
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(
+            args.windows(2).any(|pair| pair == ["-e", STREAM]),
+            stream.is_some(),
+            "wrapper must forward the configured stream setting by name"
         );
     }
 }
@@ -1546,7 +1545,7 @@ fn run_powershell_wrapper_with_fake_native(
 }
 
 #[test]
-fn macos_docs_use_valid_install_commands() {
+fn macos_docs_use_valid_install_commands_and_release_body_points_to_them() {
     let docs = read_repo("docs/macos.md");
     assert!(docs.contains("install-hooks --agent claude-code --apply"));
     assert!(docs.contains("install-mcp --client claude-code --apply"));
@@ -1560,6 +1559,9 @@ fn macos_docs_use_valid_install_commands() {
     );
     assert!(docs.contains("Host-side agent config should use"));
     assert!(docs.contains("Tagged releases publish a multi-arch manifest"));
+
+    let release = read_repo(".github/workflows/release.yml");
+    assert!(release.contains("follow the bundled docs/macos.md"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1893,8 +1895,13 @@ impl PrePushFixture {
             fixture_toplevel: String::new(),
             _guard: guard,
         };
-        fixture.git(&fixture.hook_repo, &["init", "-q"]);
-        fixture.git(&fixture.fixture_repo, &["init", "-q"]);
+        // Do not depend on installed Git templates: relocatable Git binaries
+        // can lose their template path through the fixture's tool symlink.
+        // Tests that seed a user hook need its directory before installation.
+        // https://git-scm.com/docs/git-init#_template_directory
+        fixture.git(&fixture.hook_repo, &["init", "-q", "--template="]);
+        fixture.git(&fixture.fixture_repo, &["init", "-q", "--template="]);
+        std::fs::create_dir_all(fixture.hook.parent().unwrap()).unwrap();
         // Compare Git's own answers rather than Rust path strings: Git Bash
         // reports `C:/...` where Rust reports `C:\...`.
         fixture.hook_toplevel = fixture.git(&fixture.hook_repo, &["rev-parse", "--show-toplevel"]);
@@ -2755,16 +2762,30 @@ mod slow {
             .env("FAKE_WRAPPER_PAYLOAD", &payload)
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "upgrade failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("wrapper checksum mismatch; refusing update"));
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("hostile payload executed"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // The wrapper self-update refuses the mismatched download, keeps the
+        // original script, and never runs the hostile payload.
+        assert!(
+            stdout.contains("wrapper checksum mismatch; refusing update"),
+            "stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("hostile payload executed"),
+            "stderr={stderr}"
+        );
         assert_eq!(std::fs::read_to_string(&wrapper).unwrap(), original);
+        // The native host-launch client, whose checksum the same fake curl also
+        // fails, then fails closed instead of installing an unverified binary,
+        // so the upgrade stops with a non-zero status (GHSA-f43g).
+        assert!(
+            !output.status.success(),
+            "upgrade must fail closed on the native-client mismatch: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("native host-launch client checksum mismatch"),
+            "stderr={stderr}"
+        );
     }
 
     #[cfg(unix)]
@@ -3975,6 +3996,50 @@ mod slow {
             args.contains("--security-opt\nlabel=disable"),
             "the same read applies under Docker on an SELinux host; got {args}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_gets_host_file_treatment() {
+        for (info, rootless, selinux) in [
+            (FakeInfo::Docker("[name=rootless]"), true, false),
+            (FakeInfo::Docker("[name=seccomp]"), false, false),
+            (
+                FakeInfo::Podman {
+                    rootless: true,
+                    selinux: true,
+                },
+                true,
+                true,
+            ),
+            (
+                FakeInfo::Podman {
+                    rootless: false,
+                    selinux: true,
+                },
+                false,
+                true,
+            ),
+        ] {
+            let args = run_wrapper_with_fake_docker_env(
+                &["doctor"],
+                info,
+                Some("Linux"),
+                None,
+                Some("Enforcing"),
+                &[],
+            );
+            assert_eq!(
+                args.contains("-u\n0:0"),
+                rootless,
+                "doctor must map the host user correctly when reading the home marker; got {args}"
+            );
+            assert_eq!(
+                args.contains("--security-opt\nlabel=disable"),
+                selinux,
+                "doctor must get the host-file SELinux exception only when required; got {args}"
+            );
+        }
     }
 
     #[cfg(unix)]

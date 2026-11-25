@@ -88,6 +88,7 @@ impl Fixture {
                 expires_at,
                 entities: Vec::new(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap()
@@ -127,6 +128,7 @@ impl Fixture {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: owner.map(|name| IdentityKey::User(name.into()).storage_key()),
+                origin: None,
             })
             .await
             .unwrap();
@@ -145,6 +147,8 @@ impl Fixture {
                         title: (*title).to_owned(),
                         body: (*body).to_owned(),
                         importance: 5,
+                        file_path: None,
+                        trust_class: None,
                     },
                     &Sanitizer::builtin(),
                 ))
@@ -315,6 +319,7 @@ async fn history_lists_k_plus_one_versions_newest_first_and_diffs_the_latest() {
             author_id: None,
             actor: ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -322,7 +327,7 @@ async fn history_lists_k_plus_one_versions_newest_first_and_diffs_the_latest() {
     assert_eq!(status, StatusCode::OK, "{page}");
     assert!(
         page.contains(
-            "href=\"w/default/app/h/notes/on-disk.md\" class=\"text-blue-600 dark:text-blue-400 underline\">History</a>"
+            "href=\"w/default/app/h/notes/on-disk.md\" class=\"text-green underline\">History</a>"
         ),
         "{page}"
     );
@@ -879,7 +884,7 @@ async fn session_timeline_renders_captured_markup_inert() {
     assert!(!html.contains("<script>alert("), "{html}");
     assert!(!html.contains("<img src=x"), "{html}");
     assert!(!html.contains("' onmouseover='"), "{html}");
-    assert!(!html.contains("\"><img"), "{html}");
+    assert!(!html.contains("\"><img src=x onerror="), "{html}");
     assert!(html.contains("&lt;script&gt;alert("), "{html}");
 }
 

@@ -20,9 +20,9 @@ use crate::mcp::tool_json;
 
 const BIN_ENV: &str = "AI_MEMORY_IMPORTER_E2E_BIN";
 
-struct Server {
+pub(crate) struct Server {
     child: Child,
-    url: String,
+    pub(crate) url: String,
     _root: TempDir,
 }
 
@@ -34,7 +34,7 @@ impl Drop for Server {
 }
 
 /// Start an isolated server, or `None` when no binary is configured.
-async fn start() -> Option<Server> {
+pub(crate) async fn start() -> Option<Server> {
     let Some(bin) = std::env::var_os(BIN_ENV).map(PathBuf::from) else {
         eprintln!("skipped: set {BIN_ENV} to an ai-memory binary to run this test");
         return None;
@@ -93,7 +93,7 @@ async fn start() -> Option<Server> {
     Some(server)
 }
 
-async fn tool(server: &Server, name: &str, arguments: Value) -> Value {
+pub(crate) async fn tool(server: &Server, name: &str, arguments: Value) -> Value {
     let client = ImportClient::new(&server.url).unwrap();
     let result = client.call_tool(name, arguments).await.unwrap();
     tool_json(&result).unwrap_or(result)
@@ -158,6 +158,42 @@ async fn e2e_vault_import_is_searchable_and_idempotent() {
     let second = manifest(&manifest_path);
     assert_eq!(second["written_versions"], 0, "a rerun writes 0");
     assert_eq!(second["present_versions"], 5);
+}
+
+/// The server returns 12,000 characters of a body unless the caller asks for
+/// more (#1827). A rerun asks for the whole body before comparing it, so a
+/// page longer than that is still found present.
+#[tokio::test]
+async fn e2e_vault_rerun_finds_a_long_page_present() {
+    let Some(server) = start().await else { return };
+    let vault_dir = tempfile::tempdir().unwrap();
+    let page = vault_dir.path().join("memories/long.md");
+    std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+    let line = "Every mutation goes through one writer thread.\n";
+    std::fs::write(
+        &page,
+        format!("---\nid: \"long\"\n---\n# Long\n\n{}", line.repeat(500)),
+    )
+    .unwrap();
+    let manifest_path = vault_dir.path().join("manifest.json");
+    let args = || VaultArgs {
+        dir: vault_dir.path().to_path_buf(),
+        workspace: Some("e2e".into()),
+        project: Some("long".into()),
+        dest_prefix: DEFAULT_DEST_PREFIX.into(),
+        server_url: server.url.clone(),
+        apply: true,
+        manifest_out: Some(manifest_path.clone()),
+        create_destination: true,
+        show_body: false,
+    };
+
+    vault::run(args()).await.unwrap();
+    assert_eq!(manifest(&manifest_path)["written_versions"], 1);
+    vault::run(args()).await.unwrap();
+    let second = manifest(&manifest_path);
+    assert_eq!(second["written_versions"], 0, "{second}");
+    assert_eq!(second["present_versions"], 1, "{second}");
 }
 
 #[tokio::test]

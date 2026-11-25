@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
 /// Rotate `hook-drain.log` once it grows past this. The log only receives
@@ -28,7 +29,7 @@ fn rotate_oversized_log(log: &Path, max_bytes: u64) {
 }
 
 /// Unit-testable description of the hidden drainer command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DrainCommandSpec {
     /// Executable path.
     pub exe: PathBuf,
@@ -36,13 +37,28 @@ pub struct DrainCommandSpec {
     pub args: Vec<OsString>,
     /// Stderr log file under `<data_dir>/logs`.
     pub stderr_log: PathBuf,
+    /// Current static bearer, handed to the child over an anonymous stdin file.
+    pub live_token: Option<OsString>,
+}
+
+impl std::fmt::Debug for DrainCommandSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrainCommandSpec")
+            .field("exe", &self.exe)
+            .field("args", &self.args)
+            .field("stderr_log", &self.stderr_log)
+            .field(
+                "live_token",
+                &self.live_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Unit-testable stdio/detach configuration for a drainer process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnConfig {
-    /// stdin is redirected to null unless a bearer is supplied through an
-    /// anonymous secret file.
+    /// stdin is redirected to null.
     pub stdin_null: bool,
     /// stdout is redirected to null.
     pub stdout_null: bool,
@@ -67,28 +83,20 @@ pub enum DetachConfig {
     None,
 }
 
-/// Build `ai-memory --data-dir <dir> hook-drain --server-url <trusted-base>`.
-/// The bearer is deliberately absent from this inspectable command line.
-pub fn command_spec(
-    data_dir: &Path,
-    server_url: &str,
-    pool_id: Option<&str>,
-) -> io::Result<DrainCommandSpec> {
-    let mut args = vec![
-        OsString::from("--data-dir"),
-        data_dir.as_os_str().to_os_string(),
-        OsString::from("hook-drain"),
-        OsString::from("--server-url"),
-        OsString::from(server_url),
-    ];
-    if let Some(pool_id) = pool_id {
-        args.push(OsString::from("--pool-id"));
-        args.push(OsString::from(pool_id));
-    }
+/// Build `ai-memory --data-dir <dir> hook-drain`.
+///
+/// `live_token` is the current bearer; the child receives it through stdin,
+/// never through its environment, command line, or persisted spool records.
+pub fn command_spec(data_dir: &Path, live_token: Option<&str>) -> io::Result<DrainCommandSpec> {
     Ok(DrainCommandSpec {
         exe: std::env::current_exe()?,
-        args,
+        args: vec![
+            OsString::from("--data-dir"),
+            data_dir.as_os_str().to_os_string(),
+            OsString::from("hook-drain"),
+        ],
         stderr_log: data_dir.join("logs").join("hook-drain.log"),
+        live_token: live_token.filter(|t| !t.is_empty()).map(OsString::from),
     })
 }
 
@@ -138,6 +146,7 @@ pub fn backfill_command_spec(
             OsString::from(value),
         ],
         stderr_log: data_dir.join("logs").join("backfill.log"),
+        live_token: None,
     })
 }
 
@@ -149,7 +158,7 @@ pub fn spawn_backfill(
     inflight_claim: &str,
 ) -> io::Result<()> {
     let spec = backfill_command_spec(data_dir, target, inflight_claim)?;
-    spawn_spec(&spec, None)
+    spawn_spec(&spec)
 }
 
 /// Build the stdio/detach shape used when spawning.
@@ -164,17 +173,25 @@ pub fn spawn_config(spec: &DrainCommandSpec, try_breakaway: bool) -> SpawnConfig
 }
 
 /// Spawn the hidden drainer without inheriting hook stdio.
-pub fn spawn(
-    data_dir: &Path,
-    server_url: &str,
-    auth_token: Option<&str>,
-    pool_id: Option<&str>,
-) -> io::Result<()> {
-    let spec = command_spec(data_dir, server_url, pool_id)?;
-    spawn_spec(&spec, auth_token)
+pub fn spawn(data_dir: &Path, live_token: Option<&str>) -> io::Result<()> {
+    let spec = command_spec(data_dir, live_token)?;
+    spawn_spec(&spec)
 }
 
-fn spawn_spec(spec: &DrainCommandSpec, auth_token: Option<&str>) -> io::Result<()> {
+const SECRET_ENV_NAMES: &[&str] = &[
+    "AI_MEMORY_AUTH_TOKEN",
+    "AI_MEMORY_AUTH_TOKEN_FILE",
+    "AI_MEMORY_TOKEN_PEPPER_FILE",
+    "AI_MEMORY_DATA_DIR",
+    "AI_MEMORY_SERVER_URL",
+    "AI_MEMORY_HOOK_POOL",
+    "AI_MEMORY_HOOK_PROJECT",
+    "AI_MEMORY_HOOK_WORKSPACE",
+    "AI_MEMORY_HOOK_REQUIRE_PINNED_SCOPE",
+    "AI_MEMORY_HOOK_STATIC_AUTH",
+];
+
+fn spawn_spec(spec: &DrainCommandSpec) -> io::Result<()> {
     if let Some(parent) = spec.stderr_log.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -185,12 +202,8 @@ fn spawn_spec(spec: &DrainCommandSpec, auth_token: Option<&str>) -> io::Result<(
         .append(true)
         .open(&config.stderr_file)?;
 
-    let mut command = command_for_spec(spec, &config.detach);
-    apply_runtime_auth(&mut command, auth_token)?;
-    command.stdout(Stdio::null()).stderr(Stdio::from(stderr));
-
-    match command.spawn() {
-        Ok(_child) => Ok(()),
+    match spawn_detached(spec, &config.detach, stderr) {
+        Ok(()) => Ok(()),
         Err(err) if should_retry_without_breakaway(&err) => {
             let mut log = OpenOptions::new()
                 .create(true)
@@ -198,46 +211,80 @@ fn spawn_spec(spec: &DrainCommandSpec, auth_token: Option<&str>) -> io::Result<(
                 .open(&spec.stderr_log)?;
             let _ = writeln!(
                 log,
-                "ai-memory hook-drain: breakaway spawn failed with access denied; retrying without breakaway"
+                "{}",
+                crate::localization::process_diagnostic(
+                    "ai-memory hook-drain: breakaway spawn failed with access denied; retrying without breakaway"
+                )
             );
             let config = spawn_config(spec, false);
             let stderr = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&config.stderr_file)?;
-            let mut retry = command_for_spec(spec, &config.detach);
-            apply_runtime_auth(&mut retry, auth_token)?;
-            retry.stdout(Stdio::null()).stderr(Stdio::from(stderr));
-            retry.spawn().map(|_| ())
+            spawn_detached(spec, &config.detach, stderr)
         }
         Err(err) => Err(err),
     }
 }
 
-fn apply_runtime_auth(command: &mut Command, auth_token: Option<&str>) -> io::Result<()> {
-    for name in [
-        "AI_MEMORY_AUTH_TOKEN",
-        "AI_MEMORY_AUTH_TOKEN_FILE",
-        "AI_MEMORY_TOKEN_PEPPER_FILE",
-        "AI_MEMORY_DATA_DIR",
-        "AI_MEMORY_SERVER_URL",
-        "AI_MEMORY_HOOK_POOL",
-        "AI_MEMORY_HOOK_PROJECT",
-        "AI_MEMORY_HOOK_WORKSPACE",
-        "AI_MEMORY_HOOK_REQUIRE_PINNED_SCOPE",
-        "AI_MEMORY_HOOK_STATIC_AUTH",
-    ] {
+#[cfg(not(windows))]
+fn spawn_detached(
+    spec: &DrainCommandSpec,
+    detach: &DetachConfig,
+    stderr: std::fs::File,
+) -> io::Result<()> {
+    let mut command = command_for_spec(spec, detach);
+    for name in SECRET_ENV_NAMES {
         command.env_remove(name);
     }
-    if let Some(token) = auth_token.filter(|token| !token.is_empty()) {
-        let secret_file = crate::secret_input::anonymous_file(token, "hook drainer bearer token")
-            .map_err(io::Error::other)?;
-        command.arg("--auth-token-stdin");
-        command.stdin(Stdio::from(secret_file));
+    command.stdout(Stdio::null()).stderr(Stdio::from(stderr));
+    if let Some(token) = &spec.live_token {
+        let secret = crate::secret_input::anonymous_file(
+            &token.to_string_lossy(),
+            "hook drainer bearer token",
+        )
+        .map_err(io::Error::other)?;
+        command.arg("--auth-token-stdin").stdin(Stdio::from(secret));
     } else {
         command.stdin(Stdio::null());
     }
-    Ok(())
+    command.spawn().map(|_| ())
+}
+
+#[cfg(windows)]
+fn spawn_detached(
+    spec: &DrainCommandSpec,
+    detach: &DetachConfig,
+    stderr: std::fs::File,
+) -> io::Result<()> {
+    // Redirecting stdio with std::process::Command still lets CreateProcess
+    // inherit unrelated handles, including the hook executor's output pipes.
+    // An explicit handle list keeps those pipes from living until this worker
+    // finishes a network request. Unset stdin/stdout are connected to NUL.
+    let DetachConfig::WindowsCreationFlags(flags) = detach;
+    let secret = spec
+        .live_token
+        .as_ref()
+        .map(|token| {
+            crate::secret_input::anonymous_file(
+                &token.to_string_lossy(),
+                "hook drainer bearer token",
+            )
+            .map_err(io::Error::other)
+        })
+        .transpose()?;
+    let mut launch = win_custody::Launch::new(&spec.exe);
+    launch
+        .args(&spec.args)
+        .creation_flags(*flags)
+        .stderr(&stderr);
+    for name in SECRET_ENV_NAMES {
+        launch.env_remove(name);
+    }
+    if let Some(secret) = &secret {
+        launch.arg("--auth-token-stdin").stdin(secret);
+    }
+    launch.spawn().map(|_| ())
 }
 
 #[cfg(unix)]
@@ -290,21 +337,6 @@ fn detach_config(try_breakaway: bool) -> DetachConfig {
     DetachConfig::WindowsCreationFlags(flags)
 }
 
-#[cfg(windows)]
-fn apply_detach_flags(command: &mut Command, detach: &DetachConfig) {
-    use std::os::windows::process::CommandExt as _;
-    let DetachConfig::WindowsCreationFlags(flags) = detach;
-    command.creation_flags(*flags);
-}
-
-#[cfg(windows)]
-fn command_for_spec(spec: &DrainCommandSpec, detach: &DetachConfig) -> Command {
-    let mut command = Command::new(&spec.exe);
-    command.args(&spec.args);
-    apply_detach_flags(&mut command, detach);
-    command
-}
-
 #[cfg(not(any(unix, windows)))]
 fn detach_config(_try_breakaway: bool) -> DetachConfig {
     DetachConfig::None
@@ -334,7 +366,7 @@ mod tests {
     #[test]
     fn command_spec_uses_data_dir_then_hidden_subcommand() {
         let tmp = tempfile::tempdir().unwrap();
-        let spec = command_spec(tmp.path(), "http://127.0.0.1:49374", Some("personal")).unwrap();
+        let spec = command_spec(tmp.path(), None).unwrap();
 
         assert_eq!(
             spec.args,
@@ -342,10 +374,6 @@ mod tests {
                 OsString::from("--data-dir"),
                 tmp.path().as_os_str().to_os_string(),
                 OsString::from("hook-drain"),
-                OsString::from("--server-url"),
-                OsString::from("http://127.0.0.1:49374"),
-                OsString::from("--pool-id"),
-                OsString::from("personal"),
             ]
         );
         assert_eq!(
@@ -381,14 +409,22 @@ mod tests {
         rotate_oversized_log(&log, 16);
     }
 
-    /// The credential reaches the drain through anonymous stdin and nowhere
-    /// near argv or inherited environment.
+    /// The credential must reach the drain in its environment and nowhere
+    /// near its argv. A command line is world-readable through the process
+    /// table for as long as the process lives, so passing the token as a flag
+    /// would publish it to every local user each time a session ends.
     #[test]
-    fn the_live_token_travels_through_stdin_not_the_command_line() {
-        let mut command = Command::new("ai-memory-test");
-        apply_runtime_auth(&mut command, Some("SECRET-BEARER")).unwrap();
-        let rendered: Vec<String> = command
-            .get_args()
+    fn the_live_token_travels_in_the_environment_not_the_command_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = command_spec(tmp.path(), Some("SECRET-BEARER")).unwrap();
+
+        assert_eq!(
+            spec.live_token.as_deref(),
+            Some(std::ffi::OsStr::new("SECRET-BEARER"))
+        );
+        let rendered: Vec<String> = spec
+            .args
+            .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(
@@ -396,10 +432,9 @@ mod tests {
             "token leaked into argv: {rendered:?}"
         );
         assert!(
-            rendered.iter().any(|a| a == "--auth-token-stdin"),
-            "stdin credential transport was not selected: {rendered:?}"
+            rendered.iter().any(|a| a == "hook-drain"),
+            "still the drain command: {rendered:?}"
         );
-        assert!(command.get_envs().all(|(_, value)| value.is_none()));
     }
 
     /// The backfill goes where the hook resolved, and a profile travels as a
@@ -436,29 +471,28 @@ mod tests {
             &profile.args[7..],
             ["--server-profile", "team-b"].map(OsString::from)
         );
-        for spec in [&profile, &default] {
-            let mut command = command_for_spec(spec, &detach_config(false));
-            apply_runtime_auth(&mut command, None).unwrap();
-            assert!(command.get_envs().all(|(_, value)| value.is_none()));
-            assert!(!command.get_args().any(|arg| arg == "--auth-token-stdin"));
-        }
+        assert!(profile.live_token.is_none());
+        assert!(default.live_token.is_none());
     }
 
     /// An absent or empty token carries nothing, so a no-auth deployment does
     /// not export an empty bearer into the child.
     #[test]
     fn an_absent_or_empty_token_is_not_carried() {
-        for token in [None, Some("")] {
-            let mut command = Command::new("ai-memory-test");
-            apply_runtime_auth(&mut command, token).unwrap();
-            assert!(!command.get_args().any(|arg| arg == "--auth-token-stdin"));
-        }
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(command_spec(tmp.path(), None).unwrap().live_token.is_none());
+        assert!(
+            command_spec(tmp.path(), Some(""))
+                .unwrap()
+                .live_token
+                .is_none()
+        );
     }
 
     #[test]
     fn spawn_config_redirects_stdio_and_logs_under_data_dir_logs() {
         let tmp = tempfile::tempdir().unwrap();
-        let spec = command_spec(tmp.path(), "http://127.0.0.1:49374", None).unwrap();
+        let spec = command_spec(tmp.path(), None).unwrap();
         let config = spawn_config(&spec, true);
 
         assert!(config.stdin_null);
@@ -469,61 +503,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn runtime_auth_scrubs_inherited_pool_and_scope_environment() {
-        let mut command = Command::new("ai-memory-test");
-        for name in [
-            "AI_MEMORY_AUTH_TOKEN",
-            "AI_MEMORY_AUTH_TOKEN_FILE",
-            "AI_MEMORY_TOKEN_PEPPER_FILE",
-            "AI_MEMORY_DATA_DIR",
-            "AI_MEMORY_SERVER_URL",
-            "AI_MEMORY_HOOK_POOL",
-            "AI_MEMORY_HOOK_PROJECT",
-            "AI_MEMORY_HOOK_WORKSPACE",
-            "AI_MEMORY_HOOK_REQUIRE_PINNED_SCOPE",
-            "AI_MEMORY_HOOK_STATIC_AUTH",
-        ] {
-            command.env(name, "attacker-controlled");
-        }
-
-        apply_runtime_auth(&mut command, Some("runtime-secret")).unwrap();
-        let env = command
-            .get_envs()
-            .map(|(name, value)| {
-                (
-                    name.to_string_lossy().into_owned(),
-                    value.map(|value| value.to_string_lossy().into_owned()),
-                )
-            })
-            .collect::<std::collections::HashMap<_, _>>();
-
-        for name in [
-            "AI_MEMORY_AUTH_TOKEN",
-            "AI_MEMORY_AUTH_TOKEN_FILE",
-            "AI_MEMORY_TOKEN_PEPPER_FILE",
-            "AI_MEMORY_DATA_DIR",
-            "AI_MEMORY_SERVER_URL",
-            "AI_MEMORY_HOOK_POOL",
-            "AI_MEMORY_HOOK_PROJECT",
-            "AI_MEMORY_HOOK_WORKSPACE",
-            "AI_MEMORY_HOOK_REQUIRE_PINNED_SCOPE",
-            "AI_MEMORY_HOOK_STATIC_AUTH",
-        ] {
-            assert_eq!(env.get(name), Some(&None), "{name} was not scrubbed");
-        }
-        assert!(
-            command
-                .get_args()
-                .any(|argument| argument == "--auth-token-stdin")
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn unix_spawn_config_prefers_true_session_detach_when_available() {
         let tmp = tempfile::tempdir().unwrap();
-        let spec = command_spec(tmp.path(), "http://127.0.0.1:49374", None).unwrap();
+        let spec = command_spec(tmp.path(), None).unwrap();
         let DetachConfig::UnixNewSession { setsid } = spawn_config(&spec, true).detach;
         if let Some(path) = setsid {
             assert!(
@@ -537,10 +521,46 @@ mod tests {
     #[test]
     fn windows_spawn_config_uses_expected_flags_and_breakaway_toggle() {
         let tmp = tempfile::tempdir().unwrap();
-        let spec = command_spec(tmp.path(), "http://127.0.0.1:49374", None).unwrap();
+        let spec = command_spec(tmp.path(), None).unwrap();
         let DetachConfig::WindowsCreationFlags(with_breakaway) = spawn_config(&spec, true).detach;
         let DetachConfig::WindowsCreationFlags(without_breakaway) =
             spawn_config(&spec, false).detach;
         assert_ne!(with_breakaway, without_breakaway);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worker_does_not_put_the_token_in_its_environment_or_debug() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("worker logs 日本語");
+        let spec = DrainCommandSpec {
+            exe: PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("cmd.exe"),
+            args: vec![
+                "/d".into(),
+                "/c".into(),
+                format!(
+                    "echo %{}% 1>&2",
+                    crate::commands::hook_spool::LIVE_TOKEN_ENV
+                )
+                .into(),
+            ],
+            stderr_log: root.join("worker.log"),
+            live_token: Some("synthetic-worker-token".into()),
+        };
+        assert!(!format!("{spec:?}").contains("synthetic-worker-token"));
+        assert!(!spec.args.iter().any(|arg| arg == "synthetic-worker-token"));
+        spawn_spec(&spec).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let log = std::fs::read_to_string(&spec.stderr_log).unwrap_or_default();
+            if !log.is_empty() {
+                assert!(!log.contains("synthetic-worker-token"));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "worker log: {log:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }

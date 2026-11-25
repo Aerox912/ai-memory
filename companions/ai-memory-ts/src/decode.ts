@@ -12,6 +12,7 @@ import type {
   ActivityWindow,
   AnsweredScope,
   ApiHandoff,
+  FieldTruncation,
   ApiPage,
   ApiSearchHit,
   Briefing,
@@ -97,6 +98,36 @@ export function bool(o: Raw, key: string, where: string): boolean {
     throw new ProtocolError(`${where}: field ${key} is missing or not a boolean`);
   }
   return value;
+}
+
+/**
+ * The optional `truncated` / `truncated_fields` report on a write result:
+ * both `undefined` when the server cut nothing. Read leniently, since the
+ * write has already happened: an entry without numeric char counts is
+ * skipped rather than failing the call (the full report stays in `raw`).
+ */
+export function truncation(o: Raw): {
+  truncated: boolean | undefined;
+  truncatedFields: Readonly<Record<string, FieldTruncation>> | undefined;
+} {
+  const truncated = typeof o["truncated"] === "boolean" ? o["truncated"] : undefined;
+  const fields = o["truncated_fields"];
+  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) {
+    return { truncated, truncatedFields: undefined };
+  }
+  const truncatedFields: Record<string, FieldTruncation> = {};
+  for (const [name, value] of Object.entries(fields)) {
+    if (typeof value !== "object" || value === null) continue;
+    const f = value as Raw;
+    if (typeof f["original_chars"] !== "number" || typeof f["stored_chars"] !== "number") continue;
+    truncatedFields[name] = {
+      originalChars: f["original_chars"],
+      storedChars: f["stored_chars"],
+      originalItems: typeof f["original_items"] === "number" ? f["original_items"] : undefined,
+      storedItems: typeof f["stored_items"] === "number" ? f["stored_items"] : undefined,
+    };
+  }
+  return { truncated, truncatedFields };
 }
 
 /** An optional boolean, false when absent. */
@@ -286,14 +317,22 @@ export function handoff(value: unknown, where: string): Handoff {
 export function message(value: unknown, where: string): Message {
   const o = record(value, where);
   const subject = nullableStr(o, "subject", where);
+  const evidence = nullableStr(o, "evidence", where);
+  const nature = optStr(o, "nature", where) ?? "unknown";
+  if (!["unknown", "measured", "reported", "inferred"].includes(nature)) {
+    throw new ProtocolError(`${where}.nature must be a supported message nature`);
+  }
   return {
     id: str(o, "id", where),
     subject: subject === null ? null : untrusted(subject),
     body: untrusted(str(o, "body", where)),
+    nature: nature as Message["nature"],
+    evidence: evidence === null ? null : untrusted(evidence),
     state: str(o, "state", where),
     createdAt: optStr(o, "created_at", where),
     claimedAt: nullableStr(o, "claimed_at", where),
     fromAgent: optStr(o, "from_agent", where),
+    toAgent: nullableStr(o, "to_agent", where),
     fromOwner: nullableStr(o, "from_owner_user", where),
     raw: o,
   };

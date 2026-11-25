@@ -79,9 +79,12 @@ pub(crate) struct ProjectCoordinateMatch {
 }
 
 impl ProjectCoordinateMatch {
-    fn ambiguous_holder(&self) -> AmbiguousProjectHolder {
+    /// Describe this candidate for an ambiguity error. A restricted project
+    /// stays anonymous: the lookup runs before any caller is authorized.
+    fn ambiguous_holder(&self, empty: bool) -> AmbiguousProjectHolder {
+        let visible = !self.restricted;
         AmbiguousProjectHolder {
-            name: (!self.restricted).then(|| self.current_name.clone()),
+            name: visible.then(|| self.current_name.clone()),
             matched_by: if self.provenance.exact {
                 AmbiguousMatch::Name
             } else if self.provenance.canonical_compat {
@@ -89,8 +92,62 @@ impl ProjectCoordinateMatch {
             } else {
                 AmbiguousMatch::LegacyKey
             },
+            id: visible.then_some(self.id),
+            repository: self.identity.clone().filter(|_| visible),
+            empty: visible && empty,
         }
     }
+}
+
+/// Whether the project holds nothing a caller could mean by naming it: no
+/// sessions, observations, pages, handoffs, workstreams or sent/received messages.
+fn project_is_empty(conn: &Connection, id: ProjectId) -> StoreResult<bool> {
+    Ok(conn.query_row(
+        "SELECT NOT (EXISTS(SELECT 1 FROM sessions WHERE project_id = ?1) \
+           OR EXISTS(SELECT 1 FROM observations WHERE project_id = ?1) \
+           OR EXISTS(SELECT 1 FROM pages WHERE project_id = ?1) \
+           OR EXISTS(SELECT 1 FROM handoffs WHERE project_id = ?1) \
+           OR EXISTS(SELECT 1 FROM workstreams WHERE project_id = ?1) \
+           OR EXISTS(SELECT 1 FROM agent_messages \
+                     WHERE from_project_id = ?1 OR to_project_id = ?1))",
+        [id.as_bytes()],
+        |row| row.get(0),
+    )?)
+}
+
+/// The one ambiguity that has a single sensible answer (#2018): the requested
+/// name is the canonical key (the full remote-derived name static clients are
+/// told to derive) of exactly one candidate that owns a repository identity,
+/// and every other candidate is an empty, identity-less project. Such a
+/// leftover row cannot be what a caller means by the repository's own name,
+/// and nothing can be read from it or lost by skipping it.
+///
+/// A legacy (basename) key match stays ambiguous: a marker may declare that
+/// folder-style name for a project that is simply not used yet (#1144). Any
+/// restricted candidate keeps the name ambiguous too, so an unauthorized
+/// caller never learns which project wins.
+fn identity_owner_over_empty_twins(
+    candidates: &[ProjectCoordinateMatch],
+    empty: &[bool],
+) -> Option<usize> {
+    if candidates.iter().any(|candidate| candidate.restricted) {
+        return None;
+    }
+    let mut owners = candidates.iter().enumerate().filter(|(_, candidate)| {
+        candidate.identity.is_some() && candidate.provenance.canonical_compat
+    });
+    let (owner, _) = owners.next()?;
+    if owners.next().is_some() {
+        return None;
+    }
+    candidates
+        .iter()
+        .zip(empty)
+        .enumerate()
+        .all(|(index, (candidate, empty))| {
+            index == owner || (*empty && candidate.identity.is_none())
+        })
+        .then_some(owner)
 }
 
 fn ambiguous(name: &str, holders: AmbiguousProjectHolders) -> StoreError {
@@ -106,9 +163,26 @@ pub(crate) fn matches(
     requested: &str,
     repository: Option<&RepositoryIdentity>,
 ) -> StoreResult<Vec<ProjectCoordinateMatch>> {
+    matches_bounded(
+        conn,
+        workspace_id,
+        requested,
+        repository,
+        MAX_COORDINATE_ROWS,
+    )
+}
+
+/// The same indexed coordinate match with a caller-owned result bound.
+pub(crate) fn matches_bounded(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    requested: &str,
+    repository: Option<&RepositoryIdentity>,
+    max_rows: usize,
+) -> StoreResult<Vec<ProjectCoordinateMatch>> {
     let identity = repository.map_or("", |repository| repository.identity.as_str());
     let canonical = repository.and_then(path_style_name).unwrap_or_default();
-    let limit = i64::try_from(MAX_COORDINATE_ROWS).unwrap_or(i64::MAX);
+    let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
     let mut statement = conn.prepare(MATCH_SQL)?;
     let rows = statement
         .query_map(
@@ -199,15 +273,25 @@ pub(crate) fn resolve(
     match matches.len() {
         0 => Ok(None),
         1 => Ok(matches.pop()),
-        _ => Err(ambiguous(
-            requested,
-            AmbiguousProjectHolders(
-                matches
-                    .iter()
-                    .map(ProjectCoordinateMatch::ambiguous_holder)
-                    .collect(),
-            ),
-        )),
+        _ => {
+            let empty = matches
+                .iter()
+                .map(|candidate| project_is_empty(conn, candidate.id))
+                .collect::<StoreResult<Vec<_>>>()?;
+            if let Some(owner) = identity_owner_over_empty_twins(&matches, &empty) {
+                return Ok(Some(matches.swap_remove(owner)));
+            }
+            Err(ambiguous(
+                requested,
+                AmbiguousProjectHolders(
+                    matches
+                        .iter()
+                        .zip(&empty)
+                        .map(|(candidate, empty)| candidate.ambiguous_holder(*empty))
+                        .collect(),
+                ),
+            ))
+        }
     }
 }
 
@@ -294,6 +378,69 @@ pub(crate) fn resolve_aliases(
     Ok(Some(candidate))
 }
 
+/// An empty, identity-less project whose name is another project's canonical
+/// key: a leftover from before new rows were refused under another
+/// project's key (#2018). Name resolution already skips it; startup reports
+/// it so the operator can rename it out of the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShadowingTwin {
+    /// Workspace name.
+    pub(crate) workspace: String,
+    /// The empty project's id.
+    pub(crate) id: ProjectId,
+    /// Its name, which is also the owner's canonical key.
+    pub(crate) name: String,
+    /// The repository owner's current name.
+    pub(crate) owner: String,
+}
+
+/// Report up to `limit` [`ShadowingTwin`]s. Read-only.
+pub(crate) fn shadowing_empty_twins(
+    conn: &Connection,
+    limit: usize,
+) -> StoreResult<Vec<ShadowingTwin>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    // The sender index is pending-only. Materialize eligible empty twins first
+    // so retained history is scanned only if one still needs a message check.
+    let mut statement = conn.prepare(
+        "WITH twins(workspace, id, name, owner) AS MATERIALIZED ( \
+         SELECT w.name, t.id, t.name, o.name FROM projects t \
+         JOIN projects o ON o.workspace_id = t.workspace_id AND o.id <> t.id \
+           AND o.canonical_name = t.name AND o.identity <> '' \
+         JOIN workspaces w ON w.id = t.workspace_id \
+         WHERE t.identity = '' AND t.access_mode <> 'restricted' AND o.access_mode <> 'restricted' \
+           AND NOT EXISTS(SELECT 1 FROM sessions WHERE project_id = t.id) \
+           AND NOT EXISTS(SELECT 1 FROM observations WHERE project_id = t.id) \
+           AND NOT EXISTS(SELECT 1 FROM pages WHERE project_id = t.id) \
+           AND NOT EXISTS(SELECT 1 FROM handoffs WHERE project_id = t.id) \
+           AND NOT EXISTS(SELECT 1 FROM workstreams WHERE project_id = t.id)) \
+         SELECT workspace, id, name, owner FROM twins \
+         WHERE id NOT IN (SELECT from_project_id FROM agent_messages \
+                          UNION SELECT to_project_id FROM agent_messages) \
+         ORDER BY workspace, name LIMIT ?1",
+    )?;
+    let rows = statement
+        .query_map([limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(workspace, id, name, owner)| {
+            Ok(ShadowingTwin {
+                workspace,
+                id: ProjectId::from_slice(&id)?,
+                name,
+                owner,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn promotion_target<'a>(
     candidate: &'a ProjectCoordinateMatch,
     requested: &str,
@@ -346,6 +493,206 @@ pub(crate) fn backfill(conn: &mut Connection) -> StoreResult<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Startup reports an empty, identity-less row holding another project's
+    /// canonical key, and only that: not once it holds data, and not for a
+    /// legacy (basename) key, which a marker may declare on purpose (#2018).
+    #[test]
+    fn shadowing_empty_twins_reports_only_empty_canonical_key_holders() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run(&mut conn).unwrap();
+        let workspace = crate::ops::get_or_create_workspace(&mut conn, "default").unwrap();
+        let owner = crate::ops::get_or_create_project(&mut conn, &workspace, "api", None).unwrap();
+        conn.execute(
+            "UPDATE projects SET identity = 'github.com/acme/api', identity_source = 'git_remote', \
+             canonical_name = 'acme-api', legacy_name = 'api-legacy' WHERE id = ?1",
+            [owner.as_bytes()],
+        )
+        .unwrap();
+        let twin = ProjectId::new();
+        let legacy_twin = ProjectId::new();
+        for (id, name) in [(twin, "acme-api"), (legacy_twin, "api-legacy")] {
+            conn.execute(
+                "INSERT INTO projects (id, workspace_id, name, created_at) VALUES (?1, ?2, ?3, 0)",
+                params![id.as_bytes(), workspace.as_bytes(), name],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            shadowing_empty_twins(&conn, 10).unwrap(),
+            [ShadowingTwin {
+                workspace: "default".into(),
+                id: twin,
+                name: "acme-api".into(),
+                owner: "api".into(),
+            }]
+        );
+        crate::ops::begin_session(
+            &mut conn,
+            &ai_memory_core::NewSession {
+                occurred_at: None,
+                id: ai_memory_core::SessionId::new(),
+                workspace_id: workspace,
+                project_id: twin,
+                agent_kind: ai_memory_core::AgentKind::Codex,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            },
+        )
+        .unwrap();
+        assert!(shadowing_empty_twins(&conn, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn shadowing_empty_twins_omits_message_senders_recipients_and_history() {
+        for state in ["pending", "editing", "claimed", "cancelled"] {
+            for sender_is_twin in [false, true] {
+                let mut conn = Connection::open_in_memory().unwrap();
+                crate::migrations::run(&mut conn).unwrap();
+                let ws = crate::ops::get_or_create_workspace(&mut conn, "default").unwrap();
+                let owner = crate::ops::get_or_create_project(&mut conn, &ws, "api", None).unwrap();
+                let peer = crate::ops::get_or_create_project(&mut conn, &ws, "peer", None).unwrap();
+                conn.execute(
+                    "UPDATE projects SET identity = 'github.com/acme/api', identity_source = 'git_remote', \
+                     canonical_name = 'acme-api', legacy_name = 'api' WHERE id = ?1",
+                    [owner.as_bytes()],
+                ).unwrap();
+                let twin = ProjectId::new();
+                conn.execute("INSERT INTO projects (id, workspace_id, name, created_at) VALUES (?1, ?2, 'acme-api', 0)",
+                    params![twin.as_bytes(), ws.as_bytes()]).unwrap();
+                let message = |from, to| ai_memory_core::NewAgentMessage {
+                    from_workspace_id: ws,
+                    from_project_id: from,
+                    from_agent: ai_memory_core::AgentKind::Codex,
+                    from_session_id: None,
+                    from_owner_user: None,
+                    to_workspace_id: ws,
+                    to_project_id: to,
+                    to_agent: None,
+                    subject: None,
+                    body: "Keep this message and its provenance".into(),
+                    nature: ai_memory_core::MessageNature::Unknown,
+                    evidence: None,
+                };
+                let unrelated =
+                    crate::ops::insert_message(&mut conn, &message(owner, peer)).unwrap();
+                assert!(project_is_empty(&conn, twin).unwrap());
+                assert_eq!(
+                    shadowing_empty_twins(&conn, 10).unwrap().len(),
+                    1,
+                    "a genuinely empty legacy twin remains visible"
+                );
+                let (from, to) = if sender_is_twin {
+                    (twin, peer)
+                } else {
+                    (peer, twin)
+                };
+                let id = crate::ops::insert_message(&mut conn, &message(from, to)).unwrap();
+                conn.execute(
+                    "UPDATE agent_messages SET state = ?1 WHERE id = ?2",
+                    params![state, id.as_bytes()],
+                )
+                .unwrap();
+                assert!(
+                    !project_is_empty(&conn, twin).unwrap(),
+                    "the {state} message's endpoint is not empty (sender={sender_is_twin})"
+                );
+                assert!(
+                    shadowing_empty_twins(&conn, 10).unwrap().is_empty(),
+                    "startup must not describe a {state} message endpoint as empty (sender={sender_is_twin})"
+                );
+                conn.execute("DELETE FROM agent_messages WHERE id = ?1", [id.as_bytes()])
+                    .unwrap();
+                let retained: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_messages WHERE id = ?1",
+                        [unrelated.as_bytes()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(retained, 1, "the unrelated message survives the control");
+                assert!(project_is_empty(&conn, twin).unwrap());
+                assert_eq!(
+                    shadowing_empty_twins(&conn, 10).unwrap().len(),
+                    1,
+                    "removing the only message restores the empty-twin control"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn startup_empty_twin_report_does_not_scan_mail_when_twins_hold_data() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run(&mut conn).unwrap();
+        let ws = crate::ops::get_or_create_workspace(&mut conn, "default").unwrap();
+        let owner = crate::ops::get_or_create_project(&mut conn, &ws, "api", None).unwrap();
+        let peer = crate::ops::get_or_create_project(&mut conn, &ws, "peer", None).unwrap();
+        conn.execute(
+            "UPDATE projects SET identity = 'github.com/acme/api', identity_source = 'git_remote', \
+             canonical_name = 'acme-api', legacy_name = 'api' WHERE id = ?1",
+            [owner.as_bytes()],
+        )
+        .unwrap();
+        let twin = ProjectId::new();
+        conn.execute("INSERT INTO projects (id, workspace_id, name, created_at) VALUES (?1, ?2, 'acme-api', 0)",
+            params![twin.as_bytes(), ws.as_bytes()]).unwrap();
+        crate::ops::begin_session(
+            &mut conn,
+            &ai_memory_core::NewSession {
+                occurred_at: None,
+                id: ai_memory_core::SessionId::new(),
+                workspace_id: ws,
+                project_id: twin,
+                agent_kind: ai_memory_core::AgentKind::Codex,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            },
+        )
+        .unwrap();
+        let measure = |conn: &mut Connection| {
+            let steps = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&steps);
+            conn.progress_handler(
+                1,
+                Some(move || {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+            let twins = shadowing_empty_twins(conn, 10).unwrap();
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+            assert!(twins.is_empty());
+            steps.load(Ordering::Relaxed)
+        };
+        let without_messages = measure(&mut conn);
+        conn.execute(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 1000) \
+             INSERT INTO agent_messages \
+               (id, from_workspace_id, from_project_id, from_agent, to_workspace_id, \
+                to_project_id, body, state, created_at) \
+             SELECT randomblob(16), ?1, ?2, 'codex', ?1, ?3, 'retained history', 'claimed', n FROM seq",
+            params![ws.as_bytes(), owner.as_bytes(), peer.as_bytes()],
+        ).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1000);
+        let with_messages = measure(&mut conn);
+        println!(
+            "occupied-twin report VM steps: without messages={without_messages}, with 1000 messages={with_messages}"
+        );
+        assert!(
+            with_messages <= without_messages + 2000,
+            "unrelated messages must not add a mailbox scan: {without_messages} -> {with_messages} VM steps"
+        );
+    }
 
     #[test]
     fn shared_candidate_query_deduplicates_before_bound_and_uses_only_indexes() {

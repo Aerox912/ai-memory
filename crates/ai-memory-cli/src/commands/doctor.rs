@@ -23,6 +23,7 @@
 //! or a guideline block in a rules file) with the line to fix by hand; see
 //! [`super::agentmemory_residue`]. That check only reads.
 
+mod hermes;
 mod presentation;
 
 use std::collections::BTreeMap;
@@ -38,6 +39,7 @@ use ai_memory_workstream::{
     ManagedHarness, build_launch_plan, list_native_sessions, native_memory_dir,
 };
 
+use super::show::terminal_text;
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json};
 
@@ -60,12 +62,25 @@ pub(crate) const SCANNED_HARNESSES: &[ManagedHarness] = &[
     ManagedHarness::Grok,
     ManagedHarness::Antigravity,
     ManagedHarness::Copilot,
+    ManagedHarness::Gemini,
 ];
 
 /// Cap the per-harness enumeration. A project with more local sessions than
 /// this for one harness is already captured or not; the exact count past the
 /// cap does not change any verdict.
 const SCAN_LIMIT: usize = 1_000;
+
+/// A data directory, or its parent, that grants write access to another local
+/// account. Capture state lives under the data dir and the hook spool holds the
+/// bearer its entries carry, so an account that can write the directory can
+/// replace the spool and read it out; one that can write the parent can rename
+/// the directory away and put its own in place.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct SharedDataDir {
+    path: String,
+    /// The octal mode the platform reported, e.g. `0777`.
+    mode: String,
+}
 
 /// One agent kind's local (on-disk) session tally for the current project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,11 +155,17 @@ struct OperatorIdentity {
 }
 
 async fn read_identity(ep: &ServerEndpoint) -> Option<OperatorIdentity> {
+    let i18n = &ep.i18n;
     match get_json::<OperatorIdentity>(ep, "/identity", &[]).await {
         Ok(identity) => Some(identity),
         Err(error) if super::is_scope_not_found(&error) => None,
         Err(_) => {
-            eprintln!("Machine identity is unavailable; showing capture coverage only.");
+            eprintln!(
+                "{}",
+                i18n.text(
+                    "cli-doctor-machine-identity-is-unavailable-showing-capture-coverage-only"
+                )
+            );
             None
         }
     }
@@ -181,6 +202,12 @@ struct DoctorReport {
     /// The local hook spool: events waiting for the server, and whether it is
     /// full and dropping newly captured events.
     spool: super::hook_spool::SpoolHealth,
+    /// Set when the data dir, or its parent, grants write access to another
+    /// local account: the hook spool lives there and its entries carry the
+    /// bearer. Absent when the posture is owner-only, and on Windows, whose
+    /// access control lists the mode bits do not describe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_dir_shared: Option<SharedDataDir>,
     /// Nothing answered at the server URL; capture counts are unavailable and
     /// hook events are being spooled.
     server_unreachable: bool,
@@ -197,6 +224,10 @@ struct DoctorReport {
     /// Meta Muse Code's settings file, when there is one: whether ai-memory's
     /// hooks and MCP entry are in it, and the two shapes that break Muse.
     muse: Option<MuseReport>,
+    /// Every Hermes Agent home (the root and each profile) with a
+    /// `config.yaml`: which ai-memory hook events it wires and which of
+    /// those its own allowlist does not approve.
+    hermes: Vec<hermes::HermesProfileReport>,
     /// Set when the Windows logon entry `setup` wrote for this data dir names
     /// an `ai-memory.exe` that is no longer on disk (#1280). Omitted
     /// otherwise, so the JSON shape is unchanged when there is nothing to say.
@@ -549,8 +580,13 @@ async fn project_coordinate_report(
 /// directory is unreadable, or the server cannot be reached / its response
 /// cannot be parsed.
 pub async fn run(config: &Config, args: crate::cli::DoctorArgs) -> Result<()> {
-    let (identity_cwd, lookup_cwd) = super::scope_directories(config)
-        .ok_or_else(|| anyhow::anyhow!("resolving the current working directory"))?;
+    let i18n = &config.i18n;
+    let (identity_cwd, lookup_cwd) = super::scope_directories(config).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}",
+            i18n.text("cli-doctor-resolving-the-current-working-directory")
+        )
+    })?;
     let explicit_scope = args
         .workspace
         .as_deref()
@@ -572,7 +608,12 @@ pub async fn run(config: &Config, args: crate::cli::DoctorArgs) -> Result<()> {
         let marker =
             crate::marker::inspect_scope_for(&lookup_cwd, &identity_cwd, &config.runtime_env);
         if marker.status == "invalid_home_routes" {
-            anyhow::bail!("invalid home route map; doctor did not query a fallback server scope");
+            anyhow::bail!(
+                "{}",
+                i18n.text(
+                    "cli-doctor-invalid-home-route-map-doctor-did-not-query-a-fallback-server-scope"
+                )
+            );
         }
         marker
     };
@@ -589,10 +630,10 @@ pub async fn run(config: &Config, args: crate::cli::DoctorArgs) -> Result<()> {
     )?;
 
     let cwd = PathBuf::from(&identity_cwd);
-    let home =
-        super::run::native_home(config).context("locating the local harness session stores")?;
+    let home = super::run::native_home(config)
+        .context(i18n.text("cli-backfill-locating-the-local-harness-session-stores"))?;
 
-    let ep = ServerEndpoint::from_config_resolving_auth(config).await;
+    let ep = ServerEndpoint::for_checkout(config).await?;
     let project_coordinate = Some(
         project_coordinate_report(
             &ep,
@@ -606,6 +647,7 @@ pub async fn run(config: &Config, args: crate::cli::DoctorArgs) -> Result<()> {
         .await,
     );
     let spool = super::hook_spool::spool_health(&super::hook_spool::spool_dir(&config.data_dir));
+    let data_dir_shared = shared_data_dir(&config.data_dir);
     let mut server_unreachable = false;
     let mut capture_coverage_problem = None;
     let captured = match get_json::<ByAgentResponse>(
@@ -695,6 +737,9 @@ pub async fn run(config: &Config, args: crate::cli::DoctorArgs) -> Result<()> {
     let muse = super::install_hooks::muse_settings_path(&config.runtime_env)
         .ok()
         .and_then(|path| muse_report(&path));
+    let hermes = hermes::hermes_root(&config.runtime_env, Some(&home))
+        .map(|root| hermes::reports(&root))
+        .unwrap_or_default();
 
     // Local, like the spool: a quarantined binary leaves no server to ask.
     let windows_logon = super::user_service::check_logon_binary(&config.data_dir);
@@ -717,11 +762,13 @@ pub async fn run(config: &Config, args: crate::cli::DoctorArgs) -> Result<()> {
         project_coordinate,
         native_memory,
         spool,
+        data_dir_shared,
         server_unreachable,
         codex_hooks,
         agentmemory_residue,
         plugins,
         muse,
+        hermes,
         windows_logon,
     };
 
@@ -730,7 +777,7 @@ pub async fn run(config: &Config, args: crate::cli::DoctorArgs) -> Result<()> {
     } else {
         presentation::render(
             &report,
-            &crate::terminal::Terminal::stdout(&config.runtime_env),
+            &crate::terminal::Terminal::stdout(&config.runtime_env, &config.i18n),
         );
     }
     Ok(())
@@ -793,35 +840,37 @@ fn muse_report(path: &Path) -> Option<MuseReport> {
 }
 
 /// Human lines for Muse's settings file; empty without one.
-fn render_muse(report: Option<&MuseReport>) -> String {
+fn render_muse(i18n: &ai_memory_core::i18n::Localizer, report: Option<&MuseReport>) -> String {
     let Some(report) = report else {
         return String::new();
     };
-    let mut out = format!(
-        "  muse: {} (hooks {}, MCP entry {})\n",
-        report.settings,
-        if report.hooks_wired {
-            "wired"
-        } else {
-            "not wired: run `ai-memory install-hooks --agent muse --apply`"
-        },
-        report
-            .mcp_entry
-            .map_or_else(|| "absent".to_owned(), |key| format!("under `{key}`")),
+    let mut out = i18n.format(
+        "cli-doctor-muse-hooks-mcp-entry",
+        &[
+            ("value0", report.settings.to_string()),
+            (
+                "value1",
+                (if report.hooks_wired {
+                    "wired"
+                } else {
+                    "not wired: run `ai-memory install-hooks --agent muse --apply`"
+                })
+                .to_string(),
+            ),
+            (
+                "value2",
+                report
+                    .mcp_entry
+                    .map_or_else(|| "absent".to_owned(), |key| format!("under `{key}`"))
+                    .to_string(),
+            ),
+        ],
     );
     if report.conflicting_server_maps {
-        out.push_str(&format!(
-            "⚠ {} has both `mcpServers` and `mcp_servers`, so Muse ignores every MCP server. \
-             Move the servers into one of the two maps.\n",
-            report.settings
-        ));
+        out.push_str(&i18n.format("cli-doctor-has-both-mcpservers-and-mcp-servers-so-muse-ignores-every-mcp-server-move-th", &[("value0", report.settings.to_string())]));
     }
     if report.schema_version_missing {
-        out.push_str(&format!(
-            "⚠ {} has no \"schema_version\", so every muse command fails at startup. Add \
-             \"schema_version\": 1.\n",
-            report.settings
-        ));
+        out.push_str(&i18n.format("cli-doctor-has-no-schema-version-so-every-muse-command-fails-at-startup-add-schema-vers", &[("value0", report.settings.to_string())]));
     }
     out
 }
@@ -934,30 +983,43 @@ fn claude_hooks_disabled_by(settings: &Path) -> Option<&'static str> {
 }
 
 /// Human lines for the installed plugins; empty without any.
-fn render_plugins(plugins: &[PluginReport]) -> String {
+fn render_plugins(i18n: &ai_memory_core::i18n::Localizer, plugins: &[PluginReport]) -> String {
     use super::agent_plugins::{PLUGIN_ID, PluginHarness};
     let mut out = String::new();
     for report in plugins {
         let plugin = &report.plugin;
         let agent = plugin.harness.agent();
-        out.push_str(&format!(
-            "  plugin: {PLUGIN_ID} {} for {agent} ({})\n",
-            plugin.version.as_deref().unwrap_or("(version unknown)"),
-            if plugin.enabled {
-                "enabled"
-            } else {
-                "disabled"
-            },
-        ));
+        out.push_str(
+            &i18n.format(
+                "cli-doctor-plugin-plugin-id-for-agent",
+                &[
+                    ("value0", PLUGIN_ID.to_string()),
+                    (
+                        "value1",
+                        plugin
+                            .version
+                            .as_deref()
+                            .unwrap_or("(version unknown)")
+                            .to_string(),
+                    ),
+                    ("value2", agent.to_string()),
+                    (
+                        "value3",
+                        (if plugin.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        })
+                        .to_string(),
+                    ),
+                ],
+            ),
+        );
         if !plugin.enabled {
             continue;
         }
         if let Some(version) = plugin.version_skew() {
-            out.push_str(&format!(
-                "⚠ The {agent} plugin is {version} but this binary is {}. Run `ai-memory \
-                 upgrade` (it updates the Claude Code plugin too) or update the plugin in {agent}.\n",
-                report.binary_version
-            ));
+            out.push_str(&i18n.format("cli-doctor-the-agent-plugin-is-version-but-this-binary-is-run-ai-memory-upgrade-it-upda", &[("value0", agent.to_string()), ("value1", version.to_string()), ("value2", report.binary_version.to_string()), ("value3", agent.to_string())]));
         }
         if let Some(path) = &report.settings_hooks {
             let consequence = match plugin.harness {
@@ -967,42 +1029,21 @@ fn render_plugins(plugins: &[PluginReport]) -> String {
                 }
                 PluginHarness::Codex => "Codex runs both, so each event is captured twice",
             };
-            out.push_str(&format!(
-                "⚠ {agent} also has ai-memory settings-file hooks in {}. {consequence}. Keep \
-                 one: remove the ai-memory entries from that file, or run `{}`.\n",
-                path.display(),
-                uninstall_line(plugin.harness),
-            ));
+            out.push_str(&i18n.format("cli-doctor-agent-also-has-ai-memory-settings-file-hooks-in-consequence-keep-one-remove", &[("value0", agent.to_string()), ("value1", format!("{}", path.display())), ("value2", consequence.to_string()), ("value3", uninstall_line(plugin.harness).to_string())]));
         }
         if let Some(path) = &report.installed_skills {
-            out.push_str(&format!(
-                "⚠ The ai-memory routing skills are installed in {} as well as in the plugin, so \
-                 {agent} loads both copies. Keep one: `ai-memory uninstall --only skills --apply` \
-                 removes the installed ones.\n",
-                path.display()
-            ));
+            out.push_str(&i18n.format("cli-doctor-the-ai-memory-routing-skills-are-installed-in-as-well-as-in-the-plugin-so-ag", &[("value0", format!("{}", path.display())), ("value1", agent.to_string())]));
         }
         if let Some(path) = &report.settings_mcp {
-            out.push_str(&format!(
-                "⚠ An ai-memory MCP server is registered in {} as well as by the plugin, so \
-                 {agent} lists the memory tools twice. Keep one.\n",
-                path.display()
-            ));
+            out.push_str(&i18n.format("cli-doctor-an-ai-memory-mcp-server-is-registered-in-as-well-as-by-the-plugin-so-agent-l", &[("value0", format!("{}", path.display())), ("value1", agent.to_string())]));
         }
         if let Some(setting) = report.hooks_disabled_by {
-            out.push_str(&format!(
-                "⚠ {setting} is set in your Claude Code settings: the plugin's hooks do not run \
-                 and sessions are not captured.\n"
-            ));
+            out.push_str(&i18n.format("cli-doctor-setting-is-set-in-your-claude-code-settings-the-plugin-s-hooks-do-not-run-an", &[("value0", setting.to_string())]));
         }
         if let Some(trust) = &report.hook_trust
             && !trust.skipped.is_empty()
         {
-            out.push_str(&format!(
-                "⚠ Codex skips {} of the plugin's hooks (untrusted or modified). Open Codex, run \
-                 /hooks, and trust them; until then Codex sessions are not captured.\n",
-                trust.skipped.len()
-            ));
+            out.push_str(&i18n.format("cli-doctor-codex-skips-of-the-plugin-s-hooks-untrusted-or-modified-open-codex-run-hooks", &[("value0", format!("{}", trust.skipped.len()))]));
         }
     }
     out
@@ -1015,27 +1056,24 @@ fn uninstall_line(harness: super::agent_plugins::PluginHarness) -> String {
 
 /// Human lines for the spool, the server and the Codex hook trust; empty
 /// when there is nothing to warn about.
-fn render_capture_health(report: &DoctorReport) -> String {
+fn render_capture_health(i18n: &ai_memory_core::i18n::Localizer, report: &DoctorReport) -> String {
     let mut out = String::new();
     if report.server_unreachable {
-        out.push_str(&format!(
-            "⚠ The server at {} did not answer. Hook events are being spooled locally.\n",
-            report.server
+        out.push_str(&i18n.format(
+            "cli-doctor-the-server-at-did-not-answer-hook-events-are-being-spooled-locally",
+            &[("value0", report.server.to_string())],
         ));
     }
     let spool = &report.spool;
     if spool.at_capacity() {
-        out.push_str(&format!(
-            "⚠ The hook spool is full ({} events, oldest {}): newly captured events are \
-             dropped until space is available.\n",
-            spool.pending,
-            spool_age(spool.oldest_age_ms),
-        ));
+        out.push_str(&i18n.format("cli-doctor-the-hook-spool-is-full-events-oldest-newly-captured-events-are-dropped-until", &[("value0", format!("{}", spool.pending)), ("value1", spool_age(spool.oldest_age_ms).to_string())]));
     } else if spool.pending > 0 {
-        out.push_str(&format!(
-            "  hook spool: {} event(s) waiting for the server (oldest {}).\n",
-            spool.pending,
-            spool_age(spool.oldest_age_ms),
+        out.push_str(&i18n.format(
+            "cli-doctor-hook-spool-event-s-waiting-for-the-server-oldest",
+            &[
+                ("value0", format!("{}", spool.pending)),
+                ("value1", spool_age(spool.oldest_age_ms).to_string()),
+            ],
         ));
     }
     if let Some(trust) = &report.codex_hooks
@@ -1046,13 +1084,7 @@ fn render_capture_health(report: &DoctorReport) -> String {
             .iter()
             .map(|(event, status)| format!("{event} ({status})"))
             .collect();
-        out.push_str(&format!(
-            "⚠ Codex skips {} ai-memory hook(s): {}. Codex runs a hook only after you \
-             trust it, and again after its command changes. Open Codex, run /hooks, and \
-             trust them; until then Codex sessions are not captured.\n",
-            trust.skipped.len(),
-            skipped.join(", "),
-        ));
+        out.push_str(&i18n.format("cli-doctor-codex-skips-ai-memory-hook-s-codex-runs-a-hook-only-after-you-trust-it-and-a", &[("value0", format!("{}", trust.skipped.len())), ("value1", skipped.join(", ").to_string())]));
     }
     out
 }
@@ -1070,7 +1102,69 @@ fn spool_age(age_ms: Option<u64>) -> String {
     }
 }
 
-fn render_project_coordinate(coordinate: &ProjectCoordinateReport) -> String {
+/// Whether a directory's mode lets an account that does not own it write
+/// there. `sticky_clears` is set for the parent directory, where the sticky
+/// bit is the protection: it stops another account renaming an entry it does
+/// not own, which is the parent's risk. Inside the data dir itself the bit
+/// protects nothing, since the entries another account may write are ours.
+fn directory_is_shared(mode: u32, sticky_clears: bool) -> bool {
+    mode & 0o022 != 0 && !(sticky_clears && mode & 0o1000 != 0)
+}
+
+/// The data dir's own mode, or its parent's, when either lets another local
+/// account write there; the data dir itself comes first, since it is the one
+/// that exposes the spool directly. Windows reports no mode here: its access
+/// control lists are not what these bits describe.
+#[must_use]
+fn shared_data_dir(data_dir: &Path) -> Option<SharedDataDir> {
+    for (mode, path, sticky_clears) in data_dir_modes(data_dir) {
+        if directory_is_shared(mode, sticky_clears) {
+            return Some(SharedDataDir {
+                path: path.display().to_string(),
+                mode: format!("{mode:04o}"),
+            });
+        }
+    }
+    None
+}
+
+/// The data dir and its parent as `(mode, path, sticky_clears)`.
+fn data_dir_modes(data_dir: &Path) -> Vec<(u32, PathBuf, bool)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let own = std::fs::metadata(data_dir).ok().map(|metadata| {
+            (
+                metadata.permissions().mode() & 0o7777,
+                data_dir.to_path_buf(),
+                false,
+            )
+        });
+        let parent = data_dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .and_then(|parent| {
+                std::fs::metadata(parent).ok().map(|metadata| {
+                    (
+                        metadata.permissions().mode() & 0o7777,
+                        parent.to_path_buf(),
+                        true,
+                    )
+                })
+            });
+        own.into_iter().chain(parent).collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        Vec::new()
+    }
+}
+
+fn render_project_coordinate(
+    i18n: &ai_memory_core::i18n::Localizer,
+    coordinate: &ProjectCoordinateReport,
+) -> String {
     use std::fmt::Write as _;
     let mut output = String::new();
     match &coordinate.server {
@@ -1078,51 +1172,117 @@ fn render_project_coordinate(coordinate: &ProjectCoordinateReport) -> String {
             let current = server.current_name.as_deref().unwrap_or("none");
             let _ = writeln!(
                 output,
-                "  project coordinate: {} (requested {}, current {})",
-                server.status, server.requested_name, current
+                "{}",
+                i18n.format(
+                    "cli-doctor-project-coordinate-requested-current",
+                    &[
+                        ("value0", format!("{}", server.status)),
+                        ("value1", terminal_text(&server.requested_name)),
+                        ("value2", terminal_text(current))
+                    ]
+                )
             );
             if server.rename_eligible {
-                output.push_str("    an authorized write can promote this project name in place\n");
+                output.push_str(
+                    &i18n.text(
+                        "cli-doctor-an-authorized-write-can-promote-this-project-name-in-place",
+                    ),
+                );
             }
             if let Some(reason) = &server.collision_reason {
-                let _ = writeln!(output, "    collision: {reason}");
+                let _ = writeln!(
+                    output,
+                    "{}",
+                    crate::localization::format(
+                        i18n,
+                        "cli-doctor-collision-reason",
+                        &[("value0", format!("{}", reason))]
+                    )
+                );
             }
         }
         None => {
             let _ = writeln!(
                 output,
-                "  project coordinate: unavailable ({})",
-                coordinate
-                    .server_problem
-                    .as_deref()
-                    .unwrap_or("unknown error")
+                "{}",
+                crate::localization::format(
+                    i18n,
+                    "cli-doctor-project-coordinate-unavailable",
+                    &[(
+                        "value0",
+                        coordinate
+                            .server_problem
+                            .as_deref()
+                            .unwrap_or("unknown error")
+                            .to_string()
+                    )]
+                )
             );
         }
     }
     let local = &coordinate.local;
     let _ = writeln!(
         output,
-        "    local: scope {}, marker {}",
-        local.scope_source, local.marker_status
+        "{}",
+        i18n.format(
+            "cli-doctor-local-scope-marker",
+            &[
+                ("value0", local.scope_source.to_string()),
+                ("value1", local.marker_status.to_string())
+            ]
+        )
     );
     if let Some(source) = &local.identity_source {
         let _ = writeln!(
             output,
-            "    repository: source {source}, style {}",
-            local
-                .identity_style
-                .as_deref()
-                .unwrap_or(ai_memory_core::repository_identity::IdentityStyle::Path.as_str())
+            "{}",
+            i18n.format(
+                "cli-doctor-repository-source-source-style",
+                &[
+                    ("value0", source.to_string()),
+                    (
+                        "value1",
+                        local
+                            .identity_style
+                            .as_deref()
+                            .unwrap_or(
+                                ai_memory_core::repository_identity::IdentityStyle::Path.as_str()
+                            )
+                            .to_string()
+                    )
+                ]
+            )
         );
     }
     if let Some(canonical) = &local.canonical_candidate {
-        let _ = writeln!(output, "    canonical candidate: {canonical}");
+        let _ = writeln!(
+            output,
+            "{}",
+            i18n.format(
+                "cli-doctor-canonical-candidate-canonical",
+                &[("value0", canonical.to_string())]
+            )
+        );
     }
     if let Some(legacy) = &local.legacy_candidate {
-        let _ = writeln!(output, "    legacy candidate: {legacy}");
+        let _ = writeln!(
+            output,
+            "{}",
+            i18n.format(
+                "cli-doctor-legacy-candidate-legacy",
+                &[("value0", legacy.to_string())]
+            )
+        );
     }
     for message in &local.messages {
-        let _ = writeln!(output, "    marker diagnostic: {message}");
+        let _ = writeln!(
+            output,
+            "{}",
+            i18n.format(
+                "cli-doctor-marker-diagnostic-message",
+                &[("value0", message.to_string())]
+            )
+        );
     }
     output
 }
@@ -1151,11 +1311,13 @@ mod tests {
             project_coordinate: None,
             native_memory: Vec::new(),
             spool,
+            data_dir_shared: None,
             server_unreachable,
             codex_hooks,
             agentmemory_residue: Vec::new(),
             plugins: Vec::new(),
             muse: None,
+            hermes: Vec::new(),
             windows_logon: None,
         }
     }
@@ -1194,7 +1356,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("settings.json");
         assert_eq!(muse_report(&path), None);
-        assert_eq!(render_muse(None), "");
+        assert_eq!(
+            render_muse(&ai_memory_core::i18n::Localizer::default(), None),
+            ""
+        );
 
         std::fs::write(
             &path,
@@ -1206,7 +1371,7 @@ mod tests {
         assert_eq!(wired.mcp_entry, Some("mcp_servers"));
         assert!(!wired.conflicting_server_maps);
         assert!(!wired.schema_version_missing);
-        let text = render_muse(Some(&wired));
+        let text = render_muse(&ai_memory_core::i18n::Localizer::default(), Some(&wired));
         assert!(text.contains("hooks wired"), "{text}");
         assert!(!text.contains('⚠'), "{text}");
 
@@ -1216,7 +1381,7 @@ mod tests {
         assert_eq!(broken.mcp_entry, None);
         assert!(broken.conflicting_server_maps);
         assert!(broken.schema_version_missing);
-        let text = render_muse(Some(&broken));
+        let text = render_muse(&ai_memory_core::i18n::Localizer::default(), Some(&broken));
         assert!(text.contains("ignores every MCP server"), "{text}");
         assert!(text.contains("schema_version"), "{text}");
         assert!(text.contains("not wired"), "{text}");
@@ -1237,7 +1402,7 @@ mod tests {
         install_claude_plugin(home.path(), env!("CARGO_PKG_VERSION"), true);
         let reports = plugin_reports(home.path(), &cwd, &env).await;
         assert_eq!(reports.len(), 1);
-        let quiet = render_plugins(&reports);
+        let quiet = render_plugins(&ai_memory_core::i18n::Localizer::default(), &reports);
         assert!(quiet.contains("plugin: ai-memory@ai-memory"), "{quiet}");
         assert!(!quiet.contains('⚠'), "{quiet}");
 
@@ -1265,7 +1430,7 @@ mod tests {
         assert!(report.installed_skills.is_some());
         assert!(report.settings_mcp.is_some());
         assert_eq!(report.hooks_disabled_by, Some("disableAllHooks"));
-        let out = render_plugins(&reports);
+        let out = render_plugins(&ai_memory_core::i18n::Localizer::default(), &reports);
         for needle in [
             "is 0.0.1 but this binary is",
             "settings-file hooks",
@@ -1296,7 +1461,10 @@ mod tests {
             trusted: vec!["sessionStart".into()],
             skipped: vec![("stop".into(), "modified".into())],
         };
-        let out = render_capture_health(&health_report(full, true, Some(skipped)));
+        let out = render_capture_health(
+            &ai_memory_core::i18n::Localizer::default(),
+            &health_report(full, true, Some(skipped)),
+        );
         assert!(out.contains("did not answer"), "{out}");
         assert!(
             out.contains("spool is full (10000 events, oldest 1d)"),
@@ -1313,7 +1481,10 @@ mod tests {
             retries_total: 1,
             capacity: 10_000,
         };
-        let out = render_capture_health(&health_report(waiting, false, None));
+        let out = render_capture_health(
+            &ai_memory_core::i18n::Localizer::default(),
+            &health_report(waiting, false, None),
+        );
         assert_eq!(
             out,
             "  hook spool: 4 event(s) waiting for the server (oldest 1m).\n"
@@ -1323,9 +1494,90 @@ mod tests {
             trusted: vec!["sessionStart".into()],
             skipped: Vec::new(),
         };
-        let quiet =
-            render_capture_health(&health_report(SpoolHealth::default(), false, Some(trusted)));
+        let quiet = render_capture_health(
+            &ai_memory_core::i18n::Localizer::default(),
+            &health_report(SpoolHealth::default(), false, Some(trusted)),
+        );
         assert_eq!(quiet, "");
+    }
+
+    /// Sticky only helps the parent, where it stops another account renaming
+    /// an entry it does not own. A writable data dir is reported either way,
+    /// because the entries another account may write there are ours.
+    #[test]
+    fn sticky_only_clears_a_shared_parent_not_the_data_dir() {
+        for (mode, sticky_clears, shared) in [
+            (0o700, false, false),
+            (0o750, false, false),
+            (0o755, false, false),
+            (0o770, false, true),
+            (0o707, false, true),
+            (0o777, false, true),
+            (0o1700, true, false),
+            (0o1770, true, false),
+            (0o1777, true, false),
+            (0o1777, false, true),
+            (0o1002, false, true),
+        ] {
+            assert_eq!(
+                directory_is_shared(mode, sticky_clears),
+                shared,
+                "{mode:04o} sticky_clears={sticky_clears}"
+            );
+        }
+    }
+
+    /// A data dir an operator only has to chmod is reported; the owner-only
+    /// default every install creates is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_data_dir_is_reported_with_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        let data = parent.path().join("ai-memory");
+        std::fs::create_dir(&data).unwrap();
+        assert_eq!(shared_data_dir(&data), None, "the install default");
+
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let shared = shared_data_dir(&data).expect("a world-writable data dir is reported");
+        assert_eq!(shared.mode, "0777");
+        assert!(shared.path.ends_with("ai-memory"), "{}", shared.path);
+
+        // Owner-only again, but the parent now lets another account replace it.
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        let shared = shared_data_dir(&data).expect("a group-writable parent is reported");
+        assert_eq!(shared.mode, "0770");
+        assert_eq!(shared.path, parent.path().display().to_string());
+
+        // A sticky parent stops the rename that the parent's mode would allow.
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(shared_data_dir(&data), None);
+    }
+
+    /// Nothing to report stays out of the JSON, like the logon warning.
+    #[test]
+    fn doctor_json_carries_a_shared_data_dir_only_when_there_is_one() {
+        let quiet = health_report(
+            super::super::hook_spool::SpoolHealth::default(),
+            false,
+            None,
+        );
+        let json = serde_json::to_value(&quiet).unwrap();
+        assert!(json.get("data_dir_shared").is_none(), "{json}");
+
+        let mut loud = health_report(
+            super::super::hook_spool::SpoolHealth::default(),
+            false,
+            None,
+        );
+        loud.data_dir_shared = Some(SharedDataDir {
+            path: "/tmp/ai-memory".into(),
+            mode: "1777".into(),
+        });
+        let json = serde_json::to_value(&loud).unwrap();
+        assert_eq!(json["data_dir_shared"]["mode"], "1777");
+        assert_eq!(json["data_dir_shared"]["path"], "/tmp/ai-memory");
     }
 
     fn server_coordinate(
@@ -1359,28 +1611,34 @@ mod tests {
             legacy_candidate: Some("api".into()),
             messages: Vec::new(),
         };
-        let promotion = render_project_coordinate(&ProjectCoordinateReport {
-            local: local.clone(),
-            server: Some(server_coordinate(
-                ai_memory_store::ProjectCoordinateStatus::CanonicalCompat,
-                None,
-            )),
-            server_problem: None,
-        });
+        let promotion = render_project_coordinate(
+            &ai_memory_core::i18n::Localizer::default(),
+            &ProjectCoordinateReport {
+                local: local.clone(),
+                server: Some(server_coordinate(
+                    ai_memory_store::ProjectCoordinateStatus::CanonicalCompat,
+                    None,
+                )),
+                server_problem: None,
+            },
+        );
         assert!(promotion.contains("canonical_compat"), "{promotion}");
         assert!(
             promotion.contains("promote this project name in place"),
             "{promotion}"
         );
 
-        let collision = render_project_coordinate(&ProjectCoordinateReport {
-            local,
-            server: Some(server_coordinate(
-                ai_memory_store::ProjectCoordinateStatus::Ambiguous,
-                Some(ai_memory_store::ProjectCoordinateCollisionReason::CrossForgeCollision),
-            )),
-            server_problem: None,
-        });
+        let collision = render_project_coordinate(
+            &ai_memory_core::i18n::Localizer::default(),
+            &ProjectCoordinateReport {
+                local,
+                server: Some(server_coordinate(
+                    ai_memory_store::ProjectCoordinateStatus::Ambiguous,
+                    Some(ai_memory_store::ProjectCoordinateCollisionReason::CrossForgeCollision),
+                )),
+                server_problem: None,
+            },
+        );
         assert!(collision.contains("cross_forge_collision"), "{collision}");
         assert!(
             !collision.contains("promote this project name"),

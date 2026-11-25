@@ -112,6 +112,7 @@ fn write_req(ws: WorkspaceId, proj: ProjectId, path: &str, body: &str) -> WriteP
         author_id: None,
         actor: ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     }
 }
 
@@ -167,7 +168,7 @@ fn mcp_router(server: AiMemoryServer) -> Router {
         move || Ok(server.clone()),
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default()
-            .with_stateful_mode(false)
+            .with_legacy_session_mode(false)
             .with_json_response(true),
     );
     Router::new().nest_service("/mcp", service)
@@ -205,6 +206,7 @@ fn web(s: &Seeded, embedder: Option<Arc<dyn Embedder>>) -> Router {
                 embedder,
                 rerank: None,
             },
+            runtime: None,
             health: None,
         },
     )

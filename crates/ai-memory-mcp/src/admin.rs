@@ -24,7 +24,7 @@
 //! - `POST /admin/embed`          — backfill embeddings for latest pages.
 //! - `POST /admin/commit`         — stage + commit the wiki tree via git.
 //! - `GET  /admin/checkpoints`    — list recent wiki git checkpoints.
-//! - `POST /admin/restore-page`   — restore one page from a checkpoint.
+//! - `POST /admin/restore-page`   — restore one page from retained history.
 //! - `POST /admin/purge-project`  — delete a project's rows and wiki files
 //!   (logical unless `compact` is set; see `ai_memory_store::Compaction`).
 //! - `POST /admin/purge-session`  — delete one session and what it derived.
@@ -33,6 +33,8 @@
 //!   computes them from local transcripts; see `ai-memory
 //!   repair-backfill-timestamps`).
 //! - `POST /admin/rename-project` — rename a project (column-only; no files move).
+//! - `POST /admin/adopt-project-identity` — move an empty project's repository
+//!   identity onto the project holding the checkout's sessions (#1993).
 //! - `POST /admin/rename-workspace` — rename a workspace and refresh scope manifests.
 //! - `POST /admin/compact`        — reclaim free pages; deletes nothing.
 //! - `POST /admin/reclaim-ledger-versions` — drop the superseded ledger
@@ -42,6 +44,7 @@
 //! - `POST /admin/merge-workspace` — fold every project of one workspace into
 //!   another, then delete the emptied source workspace.
 //! - `POST /admin/move-project`   — move a project into another workspace
+//! - `POST /admin/merge-project`  — losslessly join two projects in one workspace
 //!   (copy latest pages via the write path, then purge the source).
 //! - `POST /admin/write-page`     — write or update a wiki page atomically.
 //! - `GET  /admin/read-page`      — fetch the full body of a single wiki page by path.
@@ -69,9 +72,12 @@ use ai_memory_consolidate::{
 };
 use ai_memory_core::{
     ActiveProject, AgentKind, AutoImproveProposalId, Capability, DEFAULT_PROJECT_NAME,
-    DEFAULT_WORKSPACE_NAME, PagePath, ProjectId, SessionId, Tier, WorkspaceId,
+    DEFAULT_WORKSPACE_NAME, PageId, PagePath, ProjectId, SessionId, Tier, WorkspaceId,
 };
-use ai_memory_llm::{Embedder, LlmProvider, ProviderHealth, ProviderHealthSnapshot};
+use ai_memory_llm::{
+    ChatRequest, Embedder, LlmProviders, LlmWorkload, ProviderHealth, ProviderHealthSnapshot,
+    error_status_and_message,
+};
 use ai_memory_store::{
     ApproveAutoImproveProposalResult, AuditLogFilter, AutoImproveProposalOperation,
     AutoImproveProposalStatus, DecayParams, NewAutoImproveProposal, PagesMode, ReaderPool,
@@ -79,7 +85,8 @@ use ai_memory_store::{
     StoreError, WriterHandle, f32_vec_to_bytes, lookup_existing_scope, lookup_existing_workspace,
 };
 use ai_memory_wiki::{
-    AdmissionContext, AdmissionOp, Markdown, SessionPageFile, Wiki, WikiError, WritePageRequest,
+    AdmissionContext, AdmissionOp, Markdown, MergeProjectFile, SessionPageFile, Wiki, WikiError,
+    WritePageRequest,
 };
 use axum::Json;
 use axum::Router;
@@ -109,6 +116,111 @@ struct SweepTuning {
     compact_cold_episodic: bool,
 }
 
+/// Admission control for live `/admin/bootstrap` runs.
+///
+/// A run spends minutes in LLM calls and milliseconds writing pages, so
+/// one server-wide mutex leaves a local provider idle while callers for
+/// other projects queue behind it. The wiki's own commit lock already
+/// serialises `commit_all`, which is what the original mutex protected
+/// before that lock existed. Two guards remain:
+///
+/// - `slots` bounds how many runs call the LLM at once
+///   (`bootstrap_max_concurrent`, default 1: the previous behaviour).
+/// - one run per project at a time, so a second run for the same project
+///   waits and then reads the first run's manifest (`AlreadyBootstrapped`)
+///   instead of racing it and spending the LLM calls twice.
+#[derive(Clone)]
+pub struct BootstrapGate {
+    slots: Arc<tokio::sync::Semaphore>,
+    projects: Arc<std::sync::Mutex<BootstrapProjectLocks>>,
+}
+
+type BootstrapProjectLocks =
+    std::collections::HashMap<(WorkspaceId, ProjectId), Arc<tokio::sync::Mutex<()>>>;
+
+impl BootstrapGate {
+    /// Gate allowing up to `max_concurrent` live runs; zero is treated as one.
+    #[must_use]
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1))),
+            projects: Arc::new(std::sync::Mutex::new(BootstrapProjectLocks::new())),
+        }
+    }
+
+    /// Wait for this project's turn, then for a free slot. The project lock
+    /// is taken first so a caller queued behind its own project never holds
+    /// a slot another project could use.
+    async fn acquire(
+        &self,
+        ws: WorkspaceId,
+        proj: ProjectId,
+    ) -> Result<BootstrapPermit, tokio::sync::AcquireError> {
+        let project_lock = {
+            let mut projects = self.projects.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(projects.entry((ws, proj)).or_default())
+        };
+        let project = match Arc::clone(&project_lock).try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => {
+                info!(
+                    "another bootstrap of this project is in progress; queueing — \
+                     this request waits for it to finish"
+                );
+                project_lock.lock_owned().await
+            }
+        };
+        let slot = match Arc::clone(&self.slots).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                info!(
+                    "bootstrap_max_concurrent runs are in progress; queueing — \
+                     this request waits for a free slot"
+                );
+                Arc::clone(&self.slots).acquire_owned().await?
+            }
+        };
+        Ok(BootstrapPermit {
+            _slot: slot,
+            project: Some(project),
+            key: (ws, proj),
+            projects: Arc::clone(&self.projects),
+        })
+    }
+}
+
+impl Default for BootstrapGate {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+/// Held for the whole live run. Dropping it frees the slot and the project
+/// lock, and forgets the project's entry once nobody else waits on it, so
+/// the map stays as small as the set of projects currently bootstrapping.
+struct BootstrapPermit {
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    project: Option<tokio::sync::OwnedMutexGuard<()>>,
+    key: (WorkspaceId, ProjectId),
+    projects: Arc<std::sync::Mutex<BootstrapProjectLocks>>,
+}
+
+impl Drop for BootstrapPermit {
+    fn drop(&mut self) {
+        let mut projects = self.projects.lock().unwrap_or_else(|e| e.into_inner());
+        // Release under the map lock: a new caller clones the entry under
+        // that same lock, so a count of one (the map's own) means no caller
+        // holds or awaits it and the entry can go.
+        self.project = None;
+        if projects
+            .get(&self.key)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            projects.remove(&self.key);
+        }
+    }
+}
+
 /// Shared state for the admin router.
 #[derive(Clone)]
 pub struct AdminState {
@@ -118,8 +230,8 @@ pub struct AdminState {
     pub reader: ReaderPool,
     /// Wiki handle — pages are written here.
     pub wiki: Wiki,
-    /// Optional LLM provider. When `None`, bootstrap returns 503.
-    pub llm: Option<Arc<dyn LlmProvider>>,
+    /// LLM providers selected by workload, with a default provider.
+    pub llm_providers: LlmProviders,
     /// If true, auto-improve leaves staged proposals pending for manual
     /// approval; otherwise it approves them immediately through the normal wiki
     /// write path.
@@ -158,13 +270,10 @@ pub struct AdminState {
     /// Server home directory resolved once at config load. Used to keep admin
     /// audits consistent with the hook router's cwd-prefix guard.
     pub home_dir: Option<String>,
-    /// Serialises concurrent bootstrap requests. Bootstrap fans out
-    /// into an LLM call + a multi-page wiki write + a git commit;
-    /// running two in parallel would race the `commit_all` git ops and
-    /// stack LLM cost unnecessarily. The mutex is held for the entire
-    /// handler so a second caller waits its turn (request stays open
-    /// until the lock is acquired, then proceeds normally).
-    pub bootstrap_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Admission control for live bootstrap runs: a bounded number at
+    /// once, one per project. A queued caller's request stays open until
+    /// its turn, then proceeds normally. See [`BootstrapGate`].
+    pub bootstrap_gate: BootstrapGate,
     /// Per-server token pepper, used by `/admin/api-credentials` to hash
     /// freshly-issued `aim_` secrets before they land in
     /// `api_credentials.token_hash`. `None` when the operator hasn't set
@@ -439,33 +548,6 @@ const fn default_open_handoffs_limit() -> usize {
     50
 }
 
-/// Query for `GET /admin/messages` (cross-project agent messaging, V64).
-#[derive(Debug, Deserialize)]
-struct ListMessagesQuery {
-    workspace: String,
-    project: String,
-    #[serde(rename = "box", default = "default_message_box")]
-    mailbox: String,
-    #[serde(default = "default_list_messages_limit")]
-    limit: usize,
-}
-
-fn default_message_box() -> String {
-    "inbox".into()
-}
-
-const fn default_list_messages_limit() -> usize {
-    50
-}
-
-/// Body cap for `POST /admin/messages/send` (V64). The body crosses a
-/// project-isolation boundary and is untrusted input on the receiving side;
-/// capped the same way handoff text fields are, after secret-scrubbing.
-const MESSAGE_BODY_MAX_CHARS: usize = 8000;
-
-/// Subject cap for `POST /admin/messages/send` (V64).
-const MESSAGE_SUBJECT_MAX_CHARS: usize = 200;
-
 #[derive(Debug, Deserialize)]
 struct PendingWritesQuery {
     workspace: String,
@@ -656,10 +738,10 @@ pub fn admin_router_with_sweep_tuning(
         .route("/admin/curator", post(handle_curator))
         .route("/admin/handoffs", get(handle_open_handoffs_list))
         .route("/admin/handoffs/expire", post(handle_expire_handoffs))
-        .route("/admin/messages", get(handle_list_messages))
-        .route("/admin/messages/send", post(handle_send_message))
-        .route("/admin/messages/pop", post(handle_pop_message))
-        .route("/admin/messages/cancel", post(handle_cancel_messages))
+        .route("/admin/messages", get(crate::messages::list))
+        .route("/admin/messages/send", post(crate::messages::send))
+        .route("/admin/messages/pop", post(crate::messages::pop))
+        .route("/admin/messages/cancel", post(crate::messages::cancel))
         .route("/admin/pending-writes", get(handle_pending_writes_list))
         .route(
             "/admin/pending-writes/{id}",
@@ -678,6 +760,7 @@ pub fn admin_router_with_sweep_tuning(
             post(handle_pending_write_reject),
         )
         .route("/admin/status", get(handle_status))
+        .route("/admin/llm-test", post(handle_llm_test))
         .route("/admin/metrics", get(handle_metrics))
         .route("/admin/projects", get(handle_list_projects))
         .route("/admin/project-coordinate", get(handle_project_coordinate))
@@ -702,7 +785,12 @@ pub fn admin_router_with_sweep_tuning(
         .route("/admin/purge-project", post(handle_purge_project))
         .route("/admin/purge-session", post(handle_purge_session))
         .route("/admin/rename-project", post(handle_rename_project))
+        .route(
+            "/admin/adopt-project-identity",
+            post(handle_adopt_project_identity),
+        )
         .route("/admin/move-project", post(handle_move_project))
+        .route("/admin/merge-project", post(handle_merge_project))
         .route("/admin/move-session", post(handle_move_session))
         .route(
             "/admin/repair-session-times",
@@ -761,6 +849,17 @@ pub fn admin_router_with_sweep_tuning(
             ledger_retention,
             compact_cold_episodic,
         }))
+}
+
+impl axum::extract::FromRef<Arc<AdminState>> for crate::messages::MessageState {
+    fn from_ref(state: &Arc<AdminState>) -> Self {
+        Self {
+            reader: state.reader.clone(),
+            writer: state.writer.clone(),
+            wiki: state.wiki.clone(),
+            trusted_proxy_identity: state.trusted_proxy_identity,
+        }
+    }
 }
 
 async fn require_root_for_multiuser_admin(
@@ -862,46 +961,17 @@ async fn handle_backup(State(state): State<Arc<AdminState>>) -> Response {
 }
 
 async fn build_backup_tarball_file(state: &AdminState) -> anyhow::Result<tokio::fs::File> {
-    let wiki_dir = state.data_dir.join("wiki");
-    ai_memory_wiki::validate_wiki_tree(&wiki_dir)
-        .map_err(|error| anyhow::anyhow!("validating wiki tree: {error}"))?;
-    let staging = tempfile::tempdir()?;
-    let snapshot_path = staging.path().join("memory.sqlite");
-    info!(snapshot = %snapshot_path.display(), "snapshotting SQLite for backup");
-    state
-        .reader
-        .snapshot_to(snapshot_path.clone())
-        .await
-        .map_err(|e| anyhow::anyhow!("sqlite snapshot: {e}"))?;
-
-    let mut tar_file = tempfile::tempfile()?;
-    {
-        let encoder = GzEncoder::new(&mut tar_file, Compression::default());
-        let mut tar = tar::Builder::new(encoder);
-        tar.mode(tar::HeaderMode::Deterministic);
-        tar.follow_symlinks(false);
-
-        ai_memory_wiki::validate_wiki_tree(&wiki_dir)
-            .map_err(|error| anyhow::anyhow!("validating wiki tree before archive: {error}"))?;
-        if wiki_dir.is_dir() {
-            tar.append_dir_all("wiki", &wiki_dir)
-                .map_err(|e| anyhow::anyhow!("archiving wiki/: {e}"))?;
-        }
-
-        tar.append_path_with_name(&snapshot_path, "db/memory.sqlite")
-            .map_err(|e| anyhow::anyhow!("archiving db snapshot: {e}"))?;
-
-        let cfg = state.data_dir.join("config.toml");
-        if cfg.is_file() {
-            tar.append_path_with_name(&cfg, "config.toml")
-                .map_err(|e| anyhow::anyhow!("archiving config.toml: {e}"))?;
-        }
-
-        let encoder = tar.into_inner()?;
+    let mut snapshot = state.wiki.snapshot_archive(&state.reader).await?;
+    let tar_file = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let mut file = tempfile::tempfile()?;
+        let mut encoder = GzEncoder::new(&mut file, Compression::default());
+        std::io::copy(&mut snapshot, &mut encoder)?;
         encoder.finish()?;
-    }
-    tar_file.sync_data()?;
-    tar_file.rewind()?;
+        file.sync_data()?;
+        file.rewind()?;
+        Ok(file)
+    })
+    .await??;
     Ok(tokio::fs::File::from_std(tar_file))
 }
 
@@ -926,11 +996,13 @@ async fn handle_export_okf(
     State(state): State<Arc<AdminState>>,
     Query(q): Query<ExportOkfQuery>,
 ) -> Response {
-    let ids = match lookup_ws_proj_no_create(&state, q.workspace.trim(), q.project.trim()).await {
+    let workspace = q.workspace.trim();
+    let project = q.project.trim();
+    let ids = match lookup_ws_proj_no_create(&state, workspace, project).await {
         Ok(ids) => ids,
         Err((status, body)) => return (status, body).into_response(),
     };
-    match build_okf_bundle_file(&state, ids.0, ids.1, q.project.trim()).await {
+    match build_okf_bundle_file(&state, ids.0, ids.1, (workspace, project)).await {
         Ok(file) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/gzip")
@@ -957,7 +1029,7 @@ async fn build_okf_bundle_file(
     state: &AdminState,
     ws: ai_memory_core::WorkspaceId,
     proj: ai_memory_core::ProjectId,
-    project_name: &str,
+    scope: (&str, &str),
 ) -> anyhow::Result<tokio::fs::File> {
     state.wiki.validate_project_tree(ws, proj)?;
     let bundle_dir = state.wiki.project_root(ws, proj);
@@ -978,11 +1050,10 @@ async fn build_okf_bundle_file(
             let path = entry.path();
             let ft = entry.file_type()?;
             if ft.is_dir() {
-                // `_pending/` is the auto-improve staging area — proposal
-                // sidecars, not concept files; a strict OKF reader has no
-                // business seeing them (post-audit finding: an unresolved
-                // pending proposal blocked every export).
-                if entry.file_name() == "_pending" {
+                // Only the project's root `_pending/` is proposal staging;
+                // nested names contain ordinary pages, as in the watcher
+                // and migration walks.
+                if dir == bundle_dir && entry.file_name() == "_pending" {
                     continue;
                 }
                 if dir == bundle_dir {
@@ -992,7 +1063,30 @@ async fn build_okf_bundle_file(
             } else if ft.is_file() && path.extension().is_some_and(|e| e == "md") {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if name == "index.md" || name == "log.md" {
-                    continue; // regenerated / not adopted
+                    // The bundle's own `index.md` is generated below and `log.md`
+                    // is the raw event ledger (git is the log), so neither is
+                    // adopted. But a page with real frontmatter can legitimately
+                    // occupy one of these names at any depth (#1557), and OKF v0.2
+                    // §3.1 reserves both throughout the hierarchy — it cannot ship
+                    // under that name. Refuse with the path instead of silently
+                    // dropping the concept (#2233); a frontmatter-less ledger file
+                    // is still skipped.
+                    let raw = std::fs::read_to_string(&path)?;
+                    let is_concept = ai_memory_wiki::parse(&raw)
+                        .map(|m| ai_memory_core::okf::is_conformant(&m.frontmatter))
+                        .unwrap_or(false);
+                    if is_concept {
+                        anyhow::bail!(
+                            "page {} occupies the OKF-reserved filename `{name}` \
+                             (OKF v0.2 §3.1 reserves `index.md` and `log.md` at every \
+                             level); rename it before exporting",
+                            path.strip_prefix(&bundle_dir)
+                                .unwrap_or(&path)
+                                .to_string_lossy()
+                                .replace('\\', "/")
+                        );
+                    }
+                    continue; // generated index.md / unadopted log ledger
                 }
                 // A rotated event ledger is the same raw hook capture as the
                 // `log.md` above, only past a month boundary — it carries no
@@ -1012,7 +1106,10 @@ async fn build_okf_bundle_file(
                     anyhow::bail!(
                         "page {} is not OKF-conformant; run the server once to migrate \
                          before exporting",
-                        path.strip_prefix(&bundle_dir).unwrap_or(&path).display()
+                        path.strip_prefix(&bundle_dir)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .replace('\\', "/")
                     );
                 }
                 files.push((path, raw));
@@ -1042,7 +1139,7 @@ async fn build_okf_bundle_file(
         for (path, raw) in files {
             let rel = path.strip_prefix(&bundle_dir).unwrap_or(&path);
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let bytes = augment_page_for_export(&raw, &rel_str, project_name)?;
+            let bytes = augment_page_for_export(&raw, &rel_str, scope)?;
             let mut header = tar::Header::new_gnu();
             header.set_size(bytes.len() as u64);
             header.set_mode(0o644);
@@ -1065,7 +1162,7 @@ async fn build_okf_bundle_file(
 fn augment_page_for_export(
     raw: &str,
     rel_path: &str,
-    project_name: &str,
+    scope: (&str, &str),
 ) -> anyhow::Result<Vec<u8>> {
     let page_path = ai_memory_core::PagePath::new(rel_path.to_string())?;
     let mut md = ai_memory_wiki::parse(raw)?;
@@ -1113,7 +1210,7 @@ fn augment_page_for_export(
         map.insert("description".into(), serde_json::Value::String(description));
     }
 
-    md.body = ai_memory_wiki::rewrite_local_wikilinks(&md.body, &page_path, project_name);
+    md.body = ai_memory_wiki::rewrite_local_wikilinks(&md.body, &page_path, scope);
 
     Ok(ai_memory_wiki::emit(&md)?.into_bytes())
 }
@@ -1276,7 +1373,48 @@ pub struct StatusReport {
     /// Wiki-format state: whether the OKF migration has run, and the
     /// pre-migration backup archive if its receipt still exists.
     pub wiki_format: WikiFormatStatus,
+    /// SessionEnd consolidation queue: counts plus the sessions that gave up,
+    /// so a watchdog can re-run them once the cause is fixed (#1692).
+    pub consolidation: ConsolidationStatus,
 }
+
+/// Consolidation section of [`StatusReport`].
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct ConsolidationStatus {
+    /// Jobs waiting for a worker, including ones backing off to retry.
+    pub pending: u64,
+    /// Jobs a worker holds right now.
+    pub running: u64,
+    /// Jobs that finished.
+    pub completed: u64,
+    /// Jobs that gave up after their attempts.
+    pub failed: u64,
+    /// Most recent failures, newest first, bounded to
+    /// [`CONSOLIDATION_FAILED_SESSIONS_CAP`]. The session id is what a
+    /// re-consolidation needs; the error is the worker's own bounded text,
+    /// scrubbed before it leaves the server.
+    pub failed_sessions: Vec<FailedConsolidationSession>,
+}
+
+/// One failed session in [`ConsolidationStatus::failed_sessions`].
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct FailedConsolidationSession {
+    /// Session whose consolidation gave up.
+    pub session_id: String,
+    /// Provider attempts spent on it.
+    pub attempts: u32,
+    /// Unix microseconds of the final failure.
+    pub failed_at_us: i64,
+    /// Bounded, scrubbed error the worker recorded.
+    pub last_error: String,
+}
+
+/// How many failed sessions one status response carries. The counts above
+/// stay exact; the list is a sample, newest first, so the payload cannot grow
+/// with the backlog.
+pub const CONSOLIDATION_FAILED_SESSIONS_CAP: u32 = 20;
+/// Longest error text one failed session carries, in characters.
+const CONSOLIDATION_ERROR_CHARS: usize = 200;
 
 /// Wiki-format section of [`StatusReport`].
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -1308,6 +1446,61 @@ async fn handle_list_projects(State(state): State<Arc<AdminState>>) -> impl Into
     }
 }
 
+/// `POST /admin/llm-test` — probe the server's own configured chat provider.
+///
+/// `ai-memory llm-test` builds a provider from the *caller's* environment,
+/// which is the wrong one when the server runs in a container or on another
+/// host: its keys exist only there, so following the health report's retry
+/// hint failed while the server was healthy (#1639). This runs the provider
+/// the server configured, with a fixed short prompt, and answers with the
+/// same status class and bounded message the health snapshot records — never
+/// the request, the reply text or the provider's full body.
+async fn handle_llm_test(State(state): State<Arc<AdminState>>) -> Response {
+    let Some(llm) = state.llm_providers.default.as_ref().cloned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "this server has no default LLM provider configured; set one in its config and restart it",
+            })),
+        )
+            .into_response();
+    };
+    let mut request = ChatRequest::user_prompt("ping".to_owned());
+    request.temperature = Some(0.2);
+    let started = std::time::Instant::now();
+    let elapsed = |started: std::time::Instant| started.elapsed().as_millis() as u64;
+    match llm.complete(request).await {
+        Ok(response) => Json(serde_json::json!({
+            "ok": true,
+            "provider": llm.name(),
+            "model": response.model,
+            "latency_ms": elapsed(started),
+            "reply_chars": response.text.chars().count(),
+        }))
+        .into_response(),
+        Err(error) => {
+            let (status, message) = error_status_and_message(&error);
+            // A provider body can quote the key it rejected. The health
+            // snapshot's own copy is bounded but not scrubbed; this one is
+            // printed into an operator's terminal, so it goes through the
+            // privacy strip first.
+            let message = state.wiki.sanitizer().scrub(&message);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "provider": llm.name(),
+                    "model": llm.model(),
+                    "latency_ms": elapsed(started),
+                    "error": message,
+                    "status": status,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
 async fn handle_status(State(state): State<Arc<AdminState>>) -> impl IntoResponse {
     // Count "missing" against the configured embedder's stored triple, so
     // a model swap cannot read as a fully covered index; with no embedder
@@ -1335,6 +1528,9 @@ async fn handle_status(State(state): State<Arc<AdminState>>) -> impl IntoRespons
                     .unwrap_or(false);
                 let backup = ai_memory_wiki::backup::BackupReceipt::load(&state.data_dir)
                     .filter(ai_memory_wiki::backup::BackupReceipt::archive_present);
+                let consolidation =
+                    consolidation_status(&state, &state.reader.session_consolidation_queue().await)
+                        .await;
                 let report = StatusReport {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     data_dir: state.data_dir.display().to_string(),
@@ -1353,6 +1549,7 @@ async fn handle_status(State(state): State<Arc<AdminState>>) -> impl IntoRespons
                             .map(|r| r.archive_path.display().to_string()),
                         backup_archive_bytes: backup.as_ref().map(|r| r.size_bytes),
                     },
+                    consolidation,
                 };
                 (
                     StatusCode::OK,
@@ -1368,6 +1565,50 @@ async fn handle_status(State(state): State<Arc<AdminState>>) -> impl IntoRespons
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
         ),
+    }
+}
+
+/// The consolidation section of a status report.
+///
+/// A failure to read the queue degrades to zeros, like the storage figures
+/// above: `status` is also the health probe, and a queue query must not take
+/// the whole answer down.
+async fn consolidation_status(
+    state: &AdminState,
+    queue: &Result<ai_memory_store::SessionConsolidationQueue, ai_memory_store::StoreError>,
+) -> ConsolidationStatus {
+    let queue = queue.as_ref().copied().unwrap_or_default();
+    let failed_sessions = match state
+        .reader
+        .failed_consolidation_jobs(CONSOLIDATION_FAILED_SESSIONS_CAP)
+        .await
+    {
+        Ok(jobs) => jobs
+            .into_iter()
+            .map(|job| FailedConsolidationSession {
+                session_id: job.session_id,
+                attempts: job.attempts,
+                failed_at_us: job.failed_at_us,
+                // The worker truncates what it records, but that text comes
+                // from a provider body: scrub it before an operator's terminal
+                // sees it, exactly like `/admin/llm-test`.
+                last_error: state
+                    .wiki
+                    .sanitizer()
+                    .scrub(&job.last_error)
+                    .chars()
+                    .take(CONSOLIDATION_ERROR_CHARS)
+                    .collect(),
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    ConsolidationStatus {
+        pending: queue.pending,
+        running: queue.running,
+        completed: queue.completed,
+        failed: queue.failed,
+        failed_sessions,
     }
 }
 
@@ -2109,7 +2350,7 @@ async fn handle_read_page(
 // ---------------------------------------------------------------------
 
 /// Build a 500 response carrying the given message.
-fn internal_err(msg: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
+pub(crate) fn internal_err(msg: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(serde_json::json!({ "error": msg.into() })),
@@ -2309,7 +2550,7 @@ fn with_manifest_warning(
     (status, Json(body))
 }
 
-fn scope_err(err: ScopeResolutionError) -> (StatusCode, Json<serde_json::Value>) {
+pub(crate) fn scope_err(err: ScopeResolutionError) -> (StatusCode, Json<serde_json::Value>) {
     let status = if err.is_bad_request() {
         StatusCode::BAD_REQUEST
     } else if err.is_forbidden() {
@@ -2325,7 +2566,7 @@ fn scope_err(err: ScopeResolutionError) -> (StatusCode, Json<serde_json::Value>)
     )
 }
 
-fn skip_webhooks_for_admin_request(
+pub(crate) fn skip_webhooks_for_admin_request(
     level_ext: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     headers: &HeaderMap,
 ) -> Vec<String> {
@@ -2365,36 +2606,26 @@ async fn handle_bootstrap(
     }
 
     // Live runs from here on need LLM + workspace/project resolution.
-    if state.llm.is_none() {
+    let Some(llm) = state.llm_providers.get(LlmWorkload::Bootstrap).cloned() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
                 "error": "LLM provider not configured on server"
             })),
         ));
-    }
+    };
     let target = create_ws_proj(&state, &req.workspace, &req.project).await?;
     let (ws, proj) = target.scope.as_tuple();
 
-    // Serialise live bootstrap runs. Two parallel `process_sources`
-    // calls would race the wiki's `commit_all` (libgit2 ops on the
-    // same repo) and stack LLM cost unnecessarily. The wait is
-    // operator-visible only in log lines; the request stays open
-    // until the lock is acquired, then proceeds normally.
-    if state.bootstrap_lock.try_lock().is_err() {
-        info!(
-            "another bootstrap is in progress; queueing — \
-             this request waits for the active one to finish"
-        );
-    }
-    let _bootstrap_guard = state.bootstrap_lock.lock().await;
-
-    let llm = Arc::clone(
-        state
-            .llm
-            .as_ref()
-            .expect("llm is Some: checked above (non-dry-run without LLM returns 503)"),
-    );
+    // Bounded, one run per project; see `BootstrapGate`. The wait is
+    // operator-visible only in log lines.
+    let _bootstrap_permit = state.bootstrap_gate.acquire(ws, proj).await.map_err(|e| {
+        log_server_error(StatusCode::INTERNAL_SERVER_ERROR, "bootstrap", &e);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
 
     let cfg = BootstrapConfig {
         // repo_path is unused by process_sources — the path field is
@@ -2415,6 +2646,9 @@ async fn handle_bootstrap(
         dry_run: req.dry_run,
         force: req.force,
         resume: req.resume,
+        // `[consolidation] output_language` rides on the server-configured
+        // review config; AppState holds no other consolidation settings.
+        output_language: state.auto_improve_review_config.output_language.clone(),
     };
 
     let bootstrap = Bootstrap {
@@ -2556,7 +2790,7 @@ async fn handle_auto_improve(
         ));
     }
     let (ws, proj) = lookup_ws_proj_no_create(&state, &req.workspace, &req.project).await?;
-    let Some(llm) = state.llm.as_ref().cloned() else {
+    let Some(llm) = state.llm_providers.get(LlmWorkload::AutoImprove).cloned() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
@@ -2572,6 +2806,9 @@ async fn handle_auto_improve(
         max_input_tokens: req.max_input_tokens,
         max_proposals_per_run: req.max_proposals_per_run,
         include_raw_fallback: req.include_raw_fallback,
+        // Server-owned like the eval policy: the admin body cannot widen what
+        // the reviewer reads.
+        include_global_titles: state.auto_improve_review_config.include_global_titles,
         proposal_actor: req.proposal_actor.clone(),
         pending_path: req.pending_path.clone(),
         max_patchable_pages: req.max_patchable_pages,
@@ -2594,6 +2831,7 @@ async fn handle_auto_improve(
         max_rule_page_tokens: req.max_rule_page_tokens,
         max_procedure_page_tokens: req.max_procedure_page_tokens,
         eval: state.auto_improve_review_config.eval.clone(),
+        output_language: state.auto_improve_review_config.output_language.clone(),
     };
 
     let report =
@@ -2946,7 +3184,9 @@ fn auto_improve_error_response(
         AutoImproveError::Llm(_) => StatusCode::BAD_GATEWAY,
         AutoImproveError::Eval(_) => StatusCode::BAD_GATEWAY,
         AutoImproveError::Memory(_) => StatusCode::BAD_REQUEST,
-        AutoImproveError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        AutoImproveError::Store(_) | AutoImproveError::Scope(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
     };
     log_server_error(status, "auto-improve", &e);
     (status, Json(serde_json::json!({ "error": e.to_string() })))
@@ -3266,8 +3506,12 @@ async fn handle_expire_handoffs(
     let owner_filter = ai_memory_core::OwnerFilter::for_actor_context(&actor);
     let author_id = author_ext.map(|axum::Extension(u)| u);
 
+    // Saturating like the other `*_days` windows here: a span past the
+    // timestamp range is "older than anything", not a wrapped future cutoff.
     let older_than_us = req.older_than_days.map(|days| {
-        jiff::Timestamp::now().as_microsecond() - i64::from(days) * 24 * 60 * 60 * 1_000_000
+        jiff::Timestamp::now()
+            .as_microsecond()
+            .saturating_sub(i64::from(days).saturating_mul(US_PER_DAY))
     });
 
     match state
@@ -3291,283 +3535,6 @@ async fn handle_expire_handoffs(
 /// (default) is mail addressed to it, `box=outbox` is mail it has sent and
 /// can still cancel. Oldest first, capped at `limit`. See
 /// `docs/agent-messaging.md`.
-async fn handle_list_messages(
-    State(state): State<Arc<AdminState>>,
-    Query(query): Query<ListMessagesQuery>,
-) -> impl IntoResponse {
-    let (ws, proj) = match lookup_ws_proj_no_create(&state, &query.workspace, &query.project).await
-    {
-        Ok(ids) => ids,
-        Err(e) => return e,
-    };
-    let mailbox = match query.mailbox.as_str() {
-        "inbox" => ai_memory_core::MessageBox::Inbox,
-        "outbox" => ai_memory_core::MessageBox::Outbox,
-        other => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!("box must be \"inbox\" or \"outbox\", got {other:?}")
-                })),
-            );
-        }
-    };
-    let limit = query.limit.clamp(1, 200);
-    match state.reader.list_messages(ws, proj, mailbox, limit).await {
-        Ok(messages) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "messages": messages })),
-        ),
-        Err(e) => internal_err(e.to_string()),
-    }
-}
-
-/// `POST /admin/messages/send` request body (V64).
-#[derive(Debug, Deserialize)]
-struct SendMessageRequest {
-    from_workspace: String,
-    from_project: String,
-    to_workspace: String,
-    to_project: String,
-    #[serde(default)]
-    subject: Option<String>,
-    body: String,
-}
-
-/// Map a message-store failure to a response. `InvalidState` is the
-/// full-inbox rejection (`ops::MAX_PENDING_INBOX_MESSAGES`) — a caller error,
-/// not a server fault, so it surfaces as 409 rather than 500 (mirrors
-/// [`map_user_store_err`]).
-fn map_message_store_err(e: StoreError) -> (StatusCode, Json<serde_json::Value>) {
-    match e {
-        StoreError::InvalidState(msg) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": msg })),
-        ),
-        other => internal_err(other.to_string()),
-    }
-}
-
-/// `POST /admin/messages/send` — drop a message into another project's
-/// inbox (V64). Both scopes are resolved with the no-create lookup: sending
-/// to a typo'd project must fail closed rather than silently creating it.
-///
-/// Security: `body` and `subject` are secret-scrubbed with the same
-/// [`ai_memory_core::Sanitizer`] the hook ingress uses before they are
-/// capped and stored — this endpoint is not a path around redaction.
-async fn handle_send_message(
-    State(state): State<Arc<AdminState>>,
-    actor_ext: Option<axum::Extension<ai_memory_core::ActorContext>>,
-    level_ext: Option<axum::Extension<ai_memory_core::AuthLevel>>,
-    headers: HeaderMap,
-    Json(req): Json<SendMessageRequest>,
-) -> impl IntoResponse {
-    let (from_ws, from_proj) =
-        match lookup_ws_proj_no_create(&state, &req.from_workspace, &req.from_project).await {
-            Ok(ids) => ids,
-            Err(e) => return e,
-        };
-    let (to_ws, to_proj) =
-        match lookup_ws_proj_no_create(&state, &req.to_workspace, &req.to_project).await {
-            Ok(ids) => ids,
-            Err(e) => return e,
-        };
-
-    let sanitizer = ai_memory_core::Sanitizer::builtin();
-    let body =
-        ai_memory_core::truncate_utf8_bytes(&sanitizer.scrub(&req.body), MESSAGE_BODY_MAX_CHARS);
-    let subject = req
-        .subject
-        .as_deref()
-        .map(|s| {
-            ai_memory_core::truncate_utf8_bytes(&sanitizer.scrub(s), MESSAGE_SUBJECT_MAX_CHARS)
-        })
-        .filter(|s| !s.is_empty());
-
-    let distinguishes = match state
-        .reader
-        .distinguishes_operators(state.trusted_proxy_identity)
-        .await
-    {
-        Ok(d) => d,
-        Err(e) => return internal_err(e.to_string()),
-    };
-    // Owner is the sender's storage key, same as `handoff_begin` — attribution
-    // only (never a read filter), and `None` when the actor is anonymous or
-    // the deployment doesn't tell its operators apart.
-    let from_owner_user = ai_memory_core::owner_stamp(
-        actor_ext
-            .as_ref()
-            .and_then(|axum::Extension(actor)| actor.identity_key())
-            .as_ref(),
-        distinguishes,
-    );
-
-    let message = ai_memory_core::NewAgentMessage {
-        from_workspace_id: from_ws,
-        from_project_id: from_proj,
-        from_agent: AgentKind::Other,
-        from_session_id: None,
-        from_owner_user,
-        to_workspace_id: to_ws,
-        to_project_id: to_proj,
-        subject,
-        body,
-    };
-
-    // Match MCP's crossing-point admission and post-commit observer ordering.
-    // CLI sends must not silently bypass a configured message_send subscriber.
-    let actor = actor_ext
-        .map(|axum::Extension(actor)| actor)
-        .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
-    let admission = match state
-        .wiki
-        .authorize_operation(
-            to_ws,
-            to_proj,
-            AdmissionOp::MessageSend,
-            actor,
-            skip_webhooks_for_admin_request(level_ext, &headers),
-        )
-        .await
-    {
-        Ok(ctx) => ctx,
-        // A refusal by policy, as on the MCP path — not a server fault.
-        Err(e) => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "error": format!("message send refused by admission: {e}")
-                })),
-            );
-        }
-    };
-    match state.writer.insert_message(message).await {
-        Ok(id) => {
-            if let Some(ctx) = admission.as_ref() {
-                state.wiki.notify_operation_observers(ctx);
-            }
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({ "message_id": id.to_string() })),
-            )
-        }
-        Err(e) => map_message_store_err(e),
-    }
-}
-
-/// `POST /admin/messages/pop` request body (V64).
-#[derive(Debug, Deserialize)]
-struct PopMessageRequest {
-    workspace: String,
-    project: String,
-    #[serde(default)]
-    message_id: Option<String>,
-}
-
-fn parse_optional_message_id(
-    raw: Option<&str>,
-) -> Result<Option<ai_memory_core::MessageId>, (StatusCode, Json<serde_json::Value>)> {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::parse::<ai_memory_core::MessageId>)
-        .transpose()
-        .map_err(|_| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "message_id must be a full UUID" })),
-            )
-        })
-}
-
-/// `POST /admin/messages/pop` — claim exactly one pending message from this
-/// project's inbox (V64). With `message_id`, pops that one; otherwise the
-/// oldest pending. Returns `{"message": null}` when nothing matched.
-async fn handle_pop_message(
-    State(state): State<Arc<AdminState>>,
-    actor_ext: Option<axum::Extension<ai_memory_core::ActorContext>>,
-    Json(req): Json<PopMessageRequest>,
-) -> impl IntoResponse {
-    let (ws, proj) = match lookup_ws_proj_no_create(&state, &req.workspace, &req.project).await {
-        Ok(ids) => ids,
-        Err(e) => return e,
-    };
-    let specific_id = match parse_optional_message_id(req.message_id.as_deref()) {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
-
-    let distinguishes = match state
-        .reader
-        .distinguishes_operators(state.trusted_proxy_identity)
-        .await
-    {
-        Ok(d) => d,
-        Err(e) => return internal_err(e.to_string()),
-    };
-    let claiming_user = ai_memory_core::owner_stamp(
-        actor_ext
-            .as_ref()
-            .and_then(|axum::Extension(actor)| actor.identity_key())
-            .as_ref(),
-        distinguishes,
-    );
-
-    let claim = ai_memory_core::MessageClaim {
-        workspace_id: ws,
-        project_id: proj,
-        claiming_agent: AgentKind::Other,
-        claiming_session: None,
-        claiming_user,
-    };
-
-    match state.writer.pop_message(claim, specific_id).await {
-        Ok(Some(message)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "message": message,
-                "security_notice": ai_memory_core::UNTRUSTED_MESSAGE_NOTICE,
-            })),
-        ),
-        Ok(None) => (StatusCode::OK, Json(serde_json::json!({ "message": null }))),
-        Err(e) => internal_err(e.to_string()),
-    }
-}
-
-/// `POST /admin/messages/cancel` request body (V64).
-#[derive(Debug, Deserialize)]
-struct CancelMessagesRequest {
-    workspace: String,
-    project: String,
-    #[serde(default)]
-    message_id: Option<String>,
-}
-
-/// `POST /admin/messages/cancel` — retract still-pending outbox messages
-/// this project sent (V64). With `message_id`, cancels just that one;
-/// otherwise every pending message the project has sent.
-async fn handle_cancel_messages(
-    State(state): State<Arc<AdminState>>,
-    Json(req): Json<CancelMessagesRequest>,
-) -> impl IntoResponse {
-    let (ws, proj) = match lookup_ws_proj_no_create(&state, &req.workspace, &req.project).await {
-        Ok(ids) => ids,
-        Err(e) => return e,
-    };
-    let specific_id = match parse_optional_message_id(req.message_id.as_deref()) {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
-
-    match state.writer.cancel_messages(ws, proj, specific_id).await {
-        Ok(cancelled) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "cancelled": cancelled })),
-        ),
-        Err(e) => internal_err(e.to_string()),
-    }
-}
-
 async fn handle_pending_writes_list(
     State(state): State<Arc<AdminState>>,
     Query(query): Query<PendingWritesQuery>,
@@ -3738,6 +3705,10 @@ async fn handle_pending_write_approve(
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "status": "conflict" })),
         ),
+        Err(WikiError::Store(StoreError::InvalidState(msg))) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": msg })),
+        ),
         Err(e) => internal_err(e.to_string()),
     }
 }
@@ -3789,6 +3760,12 @@ async fn handle_pending_write_reject(
         Ok(()) => (
             StatusCode::OK,
             Json(serde_json::json!({ "status": "rejected" })),
+        ),
+        // The proposal exists in scope (checked above) but is no longer
+        // pending: it was decided already, a conflict rather than a fault.
+        Err(StoreError::InvalidState(msg)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": msg })),
         ),
         Err(e) => internal_err(e.to_string()),
     }
@@ -4083,13 +4060,13 @@ async fn handle_lint(
     run_lint(
         &state.reader,
         &state.wiki,
-        state.llm.as_ref(),
+        state.llm_providers.get(LlmWorkload::Lint),
         ws,
         proj,
         ai_memory_consolidate::LintOptions {
             dry_run: req.dry_run,
             use_llm: !req.no_llm,
-            decay_lambda: state.decay_params.lambda,
+            decay: state.decay_params,
             // Zero-LLM contradiction detection (A5) off the configured
             // embedder's triple; `None` ⇒ clean no-op.
             embedding: state
@@ -4102,6 +4079,7 @@ async fn handle_lint(
                 }),
             contradiction_band_min: state.contradiction_band_min,
             contradiction_band_max: state.contradiction_band_max,
+            keep_llm_findings: false,
         },
     )
     .await
@@ -4458,7 +4436,12 @@ struct RestorePageRequest {
     /// Relative wiki path to restore.
     path: String,
     /// Git revision/commit to restore from.
-    rev: String,
+    #[serde(default)]
+    rev: Option<String>,
+    /// Retained SQLite page-version id to restore. Mutually exclusive with
+    /// `rev`; used for histories moved by `merge-project`.
+    #[serde(default)]
+    page_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -4488,6 +4471,45 @@ async fn handle_restore_page(
         )
     })?;
     let (ws, proj) = lookup_ws_proj_no_create(&state, &req.workspace, &req.project).await?;
+    let (restore_source, version_id) = match (&req.rev, &req.page_id) {
+        (Some(rev), None) if !rev.trim().is_empty() => (rev.trim().to_owned(), None),
+        (None, Some(page_id)) if !page_id.trim().is_empty() => {
+            let version = page_id.parse::<PageId>().map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "invalid page_id"})),
+                )
+            })?;
+            (format!("page version {page_id}"), Some(version))
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "exactly one of rev or page_id is required"
+                })),
+            ));
+        }
+    };
+
+    let pinned_revision = if version_id.is_none() {
+        Some(async {
+            let rev = state.wiki.resolve_checkpoint_rev(&restore_source).await?;
+            state.wiki.page_at_checkpoint(ws, proj, &path, &rev).await?;
+            Ok::<_, WikiError>(rev)
+        }.await
+            .map_err(|error| match error {
+                WikiError::GitOwner(_) => internal_err(error.to_string()),
+                _ => (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({
+                        "error": format!("cannot read {} at {restore_source}: {error}", path.as_str())
+                    })),
+                ),
+            })?)
+    } else {
+        None
+    };
 
     let pre_checkpoint = checkpoint_or_500(
         &state.wiki,
@@ -4499,11 +4521,37 @@ async fn handle_restore_page(
         ),
     )?;
 
-    let page_id = state
-        .wiki
-        .restore_page_from_checkpoint(ws, proj, path.clone(), &req.rev)
-        .await
-        .map_err(|e| internal_err(e.to_string()))?;
+    let page_id = if let Some(rev) = pinned_revision {
+        state
+            .wiki
+            .restore_page_from_checkpoint(ws, proj, path.clone(), &rev)
+            .await
+            .map_err(|error| match error {
+                WikiError::Store(StoreError::SessionPurged(_)) => (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": error.to_string()})),
+                ),
+                _ => internal_err(error.to_string()),
+            })?
+    } else {
+        let version = version_id
+            .ok_or_else(|| internal_err("validated page-version restore lost its version id"))?;
+        state
+            .wiki
+            .restore_page_from_version(ws, proj, path.clone(), version)
+            .await
+            .map_err(|error| match error {
+                WikiError::Store(StoreError::SessionPurged(_)) => (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": error.to_string()})),
+                ),
+                WikiError::Store(StoreError::NotFound(_)) => (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": error.to_string()})),
+                ),
+                _ => internal_err(error.to_string()),
+            })?
+    };
     let checkpoint = checkpoint_or_warn(
         &state.wiki,
         format!(
@@ -4511,7 +4559,7 @@ async fn handle_restore_page(
             req.workspace,
             req.project,
             path.as_str(),
-            req.rev
+            restore_source
         ),
     );
 
@@ -4521,7 +4569,7 @@ async fn handle_restore_page(
             serde_json::to_value(RestorePageResponse {
                 page_id: page_id.to_string(),
                 path: path.to_string(),
-                restored_from: req.rev,
+                restored_from: restore_source,
                 pre_checkpoint,
                 checkpoint,
             })
@@ -4657,6 +4705,30 @@ async fn handle_purge_session(
             Ok(ids) => ids,
             Err(e) => return e,
         };
+
+    // A session absent from this scope answers 404 before the admission
+    // webhook hears of a purge and before the pre-purge checkpoint is written.
+    match state
+        .writer
+        .purge_session(
+            ws_id,
+            proj_id,
+            session_id,
+            author_id,
+            ai_memory_store::Compaction::Skip,
+            ai_memory_store::PurgeMode::Preview,
+        )
+        .await
+    {
+        Ok(_) => {}
+        Err(e @ StoreError::NotFound(_)) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            );
+        }
+        Err(e) => return internal_err(e.to_string()),
+    }
 
     // Admission runs before anything is deleted so a reject-policy webhook can
     // refuse while every row is still intact — same order as purge-project.
@@ -6146,6 +6218,16 @@ async fn handle_rename_project(
         return (status, Json(serde_json::json!({ "error": e.to_string() })));
     }
 
+    // The hook router caches `(workspace_id, project_id)` keyed partly on the
+    // declared `project` name, and a declared name routes by name — never by
+    // repository identity. So a marker that pins `project = "<from>"` keeps
+    // hitting the cached slot after this rename and keeps writing into the
+    // renamed project, while a cold server re-resolves the same marker through
+    // `get_or_create_project` and mints a fresh project under the old name.
+    // Evicting here makes both paths agree, the same way `rename-workspace`
+    // already does for a declared `workspace`.
+    invalidate_scope_cache(&state, ScopeInvalidation::Project(proj_id)).await;
+
     // Step 4: count is_latest pages that now belong to the renamed project.
     // COUNT(*) always produces a row, so no optional() needed. We pass the
     // 16-byte project id as a plain &[u8] slice to avoid importing rusqlite
@@ -6202,9 +6284,369 @@ async fn handle_rename_project(
     )
 }
 
+#[derive(Deserialize)]
+struct AdoptProjectIdentityRequest {
+    workspace: String,
+    /// The project that holds the checkout's sessions.
+    project_id: String,
+    /// The empty project that holds the repository identity.
+    from_project_id: String,
+    /// The emptied project's name when it held the remote-derived name;
+    /// defaults to `<name>-split-<YYYYMMDD>`.
+    #[serde(default)]
+    archive_name: Option<String>,
+}
+
+/// Wire-format summary returned by `POST /admin/adopt-project-identity`.
+#[derive(Debug, Serialize)]
+pub struct AdoptProjectIdentitySummary {
+    /// Workspace name.
+    pub workspace: String,
+    /// The project that now carries the identity, under its final name.
+    pub project: String,
+    /// That project's name before the move.
+    pub previous: String,
+    /// The emptied project's name afterwards.
+    pub archived: String,
+    /// The repository identity that moved.
+    pub identity: String,
+    /// Non-fatal manifest/checkpoint failure after the database change committed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_warning: Option<String>,
+}
+
+async fn handle_adopt_project_identity(
+    State(state): State<Arc<AdminState>>,
+    author_ext: Option<axum::Extension<ai_memory_core::UserId>>,
+    Json(req): Json<AdoptProjectIdentityRequest>,
+) -> impl IntoResponse {
+    let author_id = author_ext.map(|axum::Extension(u)| u);
+    let (ws_id, into) =
+        match resolve_target_ids_for_admin(&state, &req.workspace, None, Some(&req.project_id))
+            .await
+        {
+            Ok(target) => target,
+            Err(e) => return e,
+        };
+    let (_, from) = match resolve_target_ids_for_admin(
+        &state,
+        &req.workspace,
+        None,
+        Some(&req.from_project_id),
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(e) => return e,
+    };
+    let adopted = match state
+        .writer
+        .adopt_project_identity(ws_id, into, from, req.archive_name.clone(), author_id)
+        .await
+    {
+        Ok(adopted) => adopted,
+        Err(e) => {
+            let status = match &e {
+                StoreError::InvalidState(_) => StatusCode::CONFLICT,
+                StoreError::ProjectNameTaken(_) | StoreError::InvalidProjectName(_) => {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+                StoreError::NotFound(_) => StatusCode::NOT_FOUND,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            return (status, Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    };
+    // The hook router's project cache keys entries on the repository identity,
+    // so a slot resolved before the move still answers with `from` — the next
+    // hook would write the checkout's work into the project that just gave the
+    // identity away. `into` keeps its project id across the move, so entries
+    // already pointing there stay correct (as for `rename-project`).
+    invalidate_scope_cache(&state, ScopeInvalidation::Project(from)).await;
+    let mut manifest_warning = None;
+    for project_id in [into, from] {
+        if let Err(error) = state.wiki.refresh_renamed_scope(ws_id, project_id).await {
+            warn!(
+                error = %error,
+                workspace_id = %ws_id,
+                project_id = %project_id,
+                "adopt-project-identity committed; manifest refresh/checkpoint failed; startup backfill can repair"
+            );
+            manifest_warning = Some(error.to_string());
+        }
+    }
+    let summary = AdoptProjectIdentitySummary {
+        workspace: req.workspace,
+        project: adopted.project,
+        previous: adopted.previous,
+        archived: adopted.archived,
+        identity: adopted.identity,
+        manifest_warning,
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(&summary).unwrap_or_else(|_| serde_json::json!({}))),
+    )
+}
+
 // ---------------------------------------------------------------------
-// move-project
+// merge-project / move-project
 // ---------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct MergeProjectRequest {
+    workspace: String,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    from_project_id: Option<String>,
+    #[serde(default)]
+    into: Option<String>,
+    #[serde(default)]
+    into_project_id: Option<String>,
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[derive(Serialize)]
+struct MergeProjectReport {
+    from: String,
+    into: String,
+    // The ids both sides resolved to. A merge named by project names gives
+    // the client no other way to re-point a checkout bound to the source.
+    from_project_id: String,
+    into_project_id: String,
+    dry_run: bool,
+    page_versions: u64,
+    sessions: u64,
+    observations: u64,
+    handoffs: u64,
+    workstreams: u64,
+    page_conflicts: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest_warning: Option<String>,
+}
+
+async fn prepare_project_merge(
+    state: &AdminState,
+    workspace: &str,
+    source_name: &str,
+    source: ProjectId,
+    target_name: &str,
+    target: ProjectId,
+    workspace_id: WorkspaceId,
+) -> Result<Vec<MergeProjectFile>, MoveErr> {
+    let summaries = state
+        .reader
+        .list_pages(workspace, source_name)
+        .await
+        .map_err(|error| internal_err(error.to_string()))?;
+    let mut pages = Vec::with_capacity(summaries.len());
+    for summary in summaries {
+        let path = PagePath::new(summary.path.clone()).map_err(|error| {
+            internal_err(format!(
+                "invalid indexed page path '{}': {error}",
+                summary.path
+            ))
+        })?;
+        let source_meta = state
+            .reader
+            .page_meta(workspace, source_name, path.as_str())
+            .await
+            .map_err(|error| internal_err(error.to_string()))?
+            .ok_or_else(|| {
+                (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "project pages changed while the merge was being prepared"
+                    })),
+                )
+            })?;
+        let target_page_id = state
+            .reader
+            .page_meta(workspace, target_name, path.as_str())
+            .await
+            .map_err(|error| internal_err(error.to_string()))?
+            .map(|meta| meta.id);
+        let source_label = format!("{workspace}/{source_name}");
+        pages.push(
+            state
+                .wiki
+                .prepare_project_merge_file(
+                    workspace_id,
+                    source,
+                    target,
+                    ai_memory_store::MergeProjectPage {
+                        path,
+                        source_page_id: source_meta.id,
+                        target_page_id,
+                        merged_page: None,
+                    },
+                    &source_label,
+                )
+                .map_err(|error| match error {
+                    WikiError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "error": "project pages changed while the merge was being prepared"
+                        })),
+                    ),
+                    _ => internal_err(error.to_string()),
+                })?,
+        );
+    }
+    Ok(pages)
+}
+
+async fn handle_merge_project(
+    State(state): State<Arc<AdminState>>,
+    actor_ext: Option<axum::Extension<ai_memory_core::ActorContext>>,
+    Json(req): Json<MergeProjectRequest>,
+) -> impl IntoResponse {
+    let actor = actor_ext
+        .map(|axum::Extension(actor)| actor)
+        .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
+    let result: Result<MergeProjectReport, MoveErr> = async {
+        let (source_ws, source, source_name) = resolve_target_for_admin(
+            &state,
+            &req.workspace,
+            req.from.as_deref(),
+            req.from_project_id.as_deref(),
+        )
+        .await?;
+        let (target_ws, target, target_name) = resolve_target_for_admin(
+            &state,
+            &req.workspace,
+            req.into.as_deref(),
+            req.into_project_id.as_deref(),
+        )
+        .await?;
+        if source_ws != target_ws {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "projects must be in the same workspace"})),
+            ));
+        }
+        if source == target {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "source and target project must be different"})),
+            ));
+        }
+        let pages = prepare_project_merge(
+            &state,
+            &req.workspace,
+            &source_name,
+            source,
+            &target_name,
+            target,
+            source_ws,
+        )
+        .await?;
+        let store_pages = pages.iter().map(|page| page.store.clone()).collect();
+        let summary = if req.confirm {
+            let admission = AdmissionContext {
+                workspace: req.workspace.clone(),
+                project: source_name.clone(),
+                destination_workspace: Some(req.workspace.clone()),
+                destination_project: Some(target_name.clone()),
+                op: AdmissionOp::MoveProject,
+                actor,
+                ..Default::default()
+            };
+            state
+                .wiki
+                .merge_project(source_ws, source, target, pages, Some(admission))
+                .await
+                .map_err(|error| match error {
+                    WikiError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "error": "project pages changed while the merge was committing"
+                        })),
+                    ),
+                    WikiError::Store(StoreError::ManagedRunActive { .. })
+                    | WikiError::Store(StoreError::ProjectSessionsOpen { .. })
+                    | WikiError::Store(StoreError::Duplicate(_))
+                    | WikiError::Store(StoreError::PagePathCollides { .. })
+                    | WikiError::Store(StoreError::NotFound(_)) => (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"error": error.to_string()})),
+                    ),
+                    _ => internal_err(error.to_string()),
+                })?
+        } else {
+            state
+                .writer
+                .merge_project(source_ws, source, target, store_pages, false)
+                .await
+                .map_err(|error| match error {
+                    StoreError::ManagedRunActive { .. }
+                    | StoreError::ProjectSessionsOpen { .. }
+                    | StoreError::Duplicate(_)
+                    | StoreError::PagePathCollides { .. } => (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"error": error.to_string()})),
+                    ),
+                    StoreError::NotFound(_) => (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({"error": error.to_string()})),
+                    ),
+                    _ => internal_err(error.to_string()),
+                })?
+        };
+        let (checkpoint, manifest_warning) = if req.confirm {
+            state.active_project.clear_project(source);
+            invalidate_scope_cache(&state, ScopeInvalidation::Project(source)).await;
+            let manifest_warning = state
+                .wiki
+                .backfill_scope_manifests()
+                .await
+                .err()
+                .map(|error| {
+                    warn!(%error, "merge-project: scope manifest refresh failed");
+                    error.to_string()
+                });
+            (
+                checkpoint_or_warn(
+                    &state.wiki,
+                    format!(
+                        "merge-project {}/{} -> {}/{}",
+                        req.workspace, source_name, req.workspace, target_name
+                    ),
+                ),
+                manifest_warning,
+            )
+        } else {
+            (None, None)
+        };
+        Ok(MergeProjectReport {
+            from: format!("{}/{}", req.workspace, source_name),
+            into: format!("{}/{}", req.workspace, target_name),
+            from_project_id: source.to_string(),
+            into_project_id: target.to_string(),
+            dry_run: !req.confirm,
+            page_versions: summary.page_versions,
+            sessions: summary.sessions,
+            observations: summary.observations,
+            handoffs: summary.handoffs,
+            workstreams: summary.workstreams,
+            page_conflicts: summary.page_conflicts,
+            checkpoint,
+            manifest_warning,
+        })
+    }
+    .await;
+    match result {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(report).unwrap_or_else(|_| serde_json::json!({}))),
+        ),
+        Err(error) => error,
+    }
+}
 
 /// JSON request body for `POST /admin/move-project`.
 #[derive(Deserialize)]
@@ -6235,6 +6677,13 @@ struct MoveProjectRequest {
     /// live managed-workstream lease in the destructive copy-purge path.
     #[serde(default)]
     force: bool,
+    /// Acknowledge that this move is a **copy+purge merge** rather than a
+    /// true-move, and that the source project's history goes with it (#1713).
+    /// The server picks the strategy from the destination; when it resolves to
+    /// the merge path and this is absent, the move is refused with the record
+    /// counts it would discard.
+    #[serde(default)]
+    allow_lossy_merge: bool,
     /// Policy for the copy-purge MERGE path when a source page's path already
     /// exists in the destination with DIFFERENT content. Ignored by true-move
     /// (no copy). Default `block` — the safe choice for a destructive op.
@@ -6761,6 +7210,39 @@ async fn move_project_core(
     // MERGE: the destination already holds a same-named project. Get-or-create
     // it (auto-creating the destination workspace) and copy the source's
     // latest pages into it, then purge the source.
+    //
+    // That second half is not a move: the source's sessions, observations,
+    // handoffs and older page versions are deleted, while a true-move keeps
+    // them. A `--confirm` written for "move this project" does not say that,
+    // so the merge path needs its own acknowledgement and shows the counts it
+    // would discard (#1713).
+    if !req.allow_lossy_merge {
+        let counts = state
+            .reader
+            .project_record_counts(src_ws, src_proj)
+            .await
+            .map_err(|error| internal_err(error.to_string()))?;
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!(
+                    "the destination workspace already holds a project named '{project_name}', so \
+                     this move would be a copy+purge merge: it copies its {} latest page(s) into \
+                     that project and deletes the source project with its {} session(s), {} \
+                     observation(s) and {} handoff(s). A true-move keeps all of that; to merge, \
+                     re-run with --allow-lossy-merge (allow_lossy_merge=true)",
+                    counts.pages, counts.sessions, counts.observations, counts.handoffs,
+                ),
+                "strategy": "copy-purge",
+                "discarded": {
+                    "pages_copied": counts.pages,
+                    "sessions": counts.sessions,
+                    "observations": counts.observations,
+                    "handoffs": counts.handoffs,
+                },
+            })),
+        ));
+    }
     let destination = create_ws_proj(state, &req.to_workspace, &project_name).await?;
     let (dst_ws, dst_proj) = destination.scope.as_tuple();
 
@@ -7244,6 +7726,47 @@ fn move_session_page_label(
 /// Guards, then the dry run or the real move of one planned session. The
 /// caller wraps the call in the pre/post checkpoints so a batch takes one
 /// pair, not one per session.
+/// Live-session guards. An open session may still receive events, and a
+/// queued consolidation would write the page under the old scope; both
+/// are the operator's call with `force`. A re-home leaves the row where
+/// it is, so an open session is no reason to refuse gathering its strays.
+async fn refuse_live_session_move(
+    state: &Arc<AdminState>,
+    req: &MoveSessionRequest,
+    sid: SessionId,
+    rehome: bool,
+) -> Result<(), MoveErr> {
+    if req.force {
+        return Ok(());
+    }
+    let (open, pending_job) = session_move_blockers(&state.reader, sid)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    if open && !rehome {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!(
+                    "session {sid} is still open (no session end recorded); \
+                     finish it or force the move (--force / force: true)"
+                )
+            })),
+        ));
+    }
+    if pending_job {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!(
+                    "session {sid} has a pending or running consolidation job; \
+                     wait for it or force the move (--force / force: true)"
+                )
+            })),
+        ));
+    }
+    Ok(())
+}
+
 async fn move_planned_session(
     state: &Arc<AdminState>,
     req: &MoveSessionRequest,
@@ -7252,39 +7775,7 @@ async fn move_planned_session(
     actor: &ai_memory_core::ActorContext,
 ) -> Result<MoveSessionReport, MoveErr> {
     let sid = plan.session_id;
-    let rehome = plan.is_rehome();
-
-    // Live-session guards. An open session may still receive events, and a
-    // queued consolidation would write the page under the old scope; both
-    // are the operator's call with `force`. A re-home leaves the row where
-    // it is, so an open session is no reason to refuse gathering its strays.
-    let (open, pending_job) = session_move_blockers(&state.reader, sid)
-        .await
-        .map_err(|e| internal_err(e.to_string()))?;
-    if !req.force {
-        if open && !rehome {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "error": format!(
-                        "session {sid} is still open (no session end recorded); \
-                         finish it or force the move (--force / force: true)"
-                    )
-                })),
-            ));
-        }
-        if pending_job {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "error": format!(
-                        "session {sid} has a pending or running consolidation job; \
-                         wait for it or force the move (--force / force: true)"
-                    )
-                })),
-            ));
-        }
-    }
+    refuse_live_session_move(state, req, sid, plan.is_rehome()).await?;
 
     state
         .wiki
@@ -7332,25 +7823,20 @@ async fn move_planned_session(
         }
     };
 
-    // A page file already at the destination blocks a page move; checked here
-    // too so the dry run predicts what the wiki re-checks under its lock. When
-    // the source scope IS the destination (single-form re-home) there is no
-    // file to move and the wiki skips the file step too.
+    // A page file already at the destination blocks a page move; planned here
+    // too so the dry run predicts what the wiki re-checks under its lock. The
+    // plan follows the page rows the store sweeps: for a re-home that
+    // includes stray scopes other than `plan.from`.
     state
         .wiki
         .validate_project_tree(to.0, to.1)
         .map_err(move_session_wiki_err)?;
-    let dst_file = state
+    let file_moves = !state
         .wiki
-        .project_root(to.0, to.1)
-        .join("sessions")
-        .join(&file_name);
-    let file_moves = plan.from != to && src_file.is_file();
-    if req.pages == PagesMode::Move && file_moves && dst_file.exists() {
-        return Err(move_session_wiki_err(WikiError::DestinationPageExists(
-            dst_file.display().to_string(),
-        )));
-    }
+        .plan_session_page_files(sid, plan.from, to, req.pages)
+        .await
+        .map_err(move_session_wiki_err)?
+        .is_empty();
 
     if !req.confirm {
         let summary = state
@@ -7473,6 +7959,10 @@ async fn move_single_session(
         plan.to_label.project
     );
     let warning = plan.to.manifest_warning();
+    // Refuse a live session before the pre-move checkpoint is written.
+    refuse_live_session_move(state, req, session_id, plan.is_rehome())
+        .await
+        .map_err(|error| with_manifest_warning(error, warning.as_ref()))?;
     let pre_checkpoint = checkpoint_or_500(&state.wiki, format!("pre-{label}"))
         .map_err(|error| with_manifest_warning(error, warning.as_ref()))?;
     let mut report = move_planned_session(state, req, plan, author_id, &actor)
@@ -7970,6 +8460,12 @@ async fn copy_purge_merge(
                 author_id: None,
                 actor: actor.clone(),
                 evidence: Vec::new(),
+                trust_class: state
+                    .reader
+                    .page_trust_class_by_path(src_ws, src_proj, &p.path_str)
+                    .await
+                    .ok()
+                    .flatten(),
             })
             .await
         {
@@ -8268,6 +8764,10 @@ async fn handle_merge_workspace(
             confirm: true,
             force: req.force,
             on_conflict: req.on_conflict,
+            // `merge-workspace` is the explicit merge command: the operator
+            // already asked for the two workspaces to be combined, so a
+            // same-named project is merged rather than refused (#1713).
+            allow_lossy_merge: true,
         };
         match move_project_core(&state, &move_req, actor.clone()).await {
             Ok(report) => merged.push(report),
@@ -8500,6 +9000,7 @@ async fn handle_write_page(
             author_id,
             actor,
             evidence: Vec::new(),
+            trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
         })
         .await
         .map_err(|e| {
@@ -8614,7 +9115,7 @@ async fn handle_delete_page(
     };
 
     let author_id = author_ext.map(|axum::Extension(u)| u);
-    state
+    let deleted = state
         .wiki
         .delete_page(ws, proj, &path, admission_ctx, author_id)
         .await
@@ -8634,7 +9135,7 @@ async fn handle_delete_page(
         Json(
             serde_json::to_value(DeletePageResponse {
                 path: path.to_string(),
-                deleted: true,
+                deleted,
                 pre_checkpoint,
                 checkpoint,
             })
@@ -9074,31 +9575,73 @@ async fn handle_revoke_api_credential(
 /// Names, not ids: this is what an operator types. `level` is required by
 /// grant — never defaulted — and ignored by revoke, which takes away whatever
 /// is held.
+///
+/// The target is one project (`project`) or every project of the workspace
+/// (`all_projects: true`), and exactly one of the two must be said: a request
+/// that left `project` out by mistake must not quietly become a grant on the
+/// whole workspace.
 #[derive(Debug, Deserialize)]
 struct UserGrantRequest {
     workspace: String,
-    project: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    all_projects: bool,
     #[serde(default)]
     level: Option<String>,
 }
 
-/// Resolve a grant's user and project to the ids the table keys on.
+/// What a grant or revoke request points at.
+#[derive(Debug, Clone, Copy)]
+enum GrantTarget {
+    /// One project's grant (`project_grants`).
+    Project(ProjectId),
+    /// The workspace grant covering every project of it (`workspace_grants`).
+    Workspace(WorkspaceId),
+}
+
+/// Resolve a grant's user and target to the ids the tables key on.
 ///
-/// The project is looked up, never created: granting access to a project that
-/// does not exist yet would be a typo that silently succeeds and then grants
-/// nothing anyone can reach.
+/// The project or workspace is looked up, never created: granting access to
+/// one that does not exist yet would be a typo that silently succeeds and then
+/// grants nothing anyone can reach.
 async fn grant_target(
     state: &AdminState,
     username: &str,
     request: &UserGrantRequest,
-) -> Result<(ai_memory_core::UserId, ProjectId), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(ai_memory_core::UserId, GrantTarget), (StatusCode, Json<serde_json::Value>)> {
+    let project = request
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|project| !project.is_empty());
+    if project.is_some() && request.all_projects {
+        return Err(validation_error(
+            "pass project for one project or all_projects for the whole workspace, not both".into(),
+        ));
+    }
+    if project.is_none() && !request.all_projects {
+        return Err(validation_error(
+            "project is required; pass all_projects: true to cover every project of the workspace"
+                .into(),
+        ));
+    }
     let user = lookup_user_by_username(state, username.trim()).await?;
-    let (_, project) =
-        lookup_ws_proj_no_create(state, request.workspace.trim(), request.project.trim()).await?;
-    Ok((user.id, project))
+    let target = match project {
+        Some(project) => {
+            let (_, project) =
+                lookup_ws_proj_no_create(state, request.workspace.trim(), project).await?;
+            GrantTarget::Project(project)
+        }
+        None => GrantTarget::Workspace(lookup_ws_no_create(state, request.workspace.trim()).await?),
+    };
+    Ok((user.id, target))
 }
 
-fn grants_json(grants: Vec<ai_memory_store::GrantListing>) -> Json<serde_json::Value> {
+fn grants_json(
+    grants: Vec<ai_memory_store::GrantListing>,
+    workspace_grants: Vec<ai_memory_store::WorkspaceGrantListing>,
+) -> Json<serde_json::Value> {
     let grants: Vec<_> = grants
         .into_iter()
         .map(|g| {
@@ -9110,11 +9653,23 @@ fn grants_json(grants: Vec<ai_memory_store::GrantListing>) -> Json<serde_json::V
             })
         })
         .collect();
-    Json(serde_json::json!({ "grants": grants }))
+    // A separate list, not rows with a null project: every existing reader of
+    // `grants` keeps the shape it parses.
+    let workspace_grants: Vec<_> = workspace_grants
+        .into_iter()
+        .map(|g| {
+            serde_json::json!({
+                "username": g.username,
+                "workspace": g.workspace,
+                "level": g.level.as_str(),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "grants": grants, "workspace_grants": workspace_grants }))
 }
 
-/// `GET /admin/users/{username}/grants` — every project one user holds a
-/// grant on.
+/// `GET /admin/users/{username}/grants` — every project and every workspace
+/// one user holds a grant on.
 async fn handle_list_user_grants(
     State(state): State<Arc<AdminState>>,
     axum::Extension(level): axum::Extension<ai_memory_core::AuthLevel>,
@@ -9127,7 +9682,12 @@ async fn handle_list_user_grants(
         .list_grants(ai_memory_store::GrantFilter::User(user.id))
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    Ok((StatusCode::OK, grants_json(grants)))
+    let workspace_grants = state
+        .reader
+        .list_workspace_grants(ai_memory_store::WorkspaceGrantFilter::User(user.id))
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    Ok((StatusCode::OK, grants_json(grants, workspace_grants)))
 }
 
 /// Query of `GET /admin/projects/grants`: both names for one project, or
@@ -9139,19 +9699,29 @@ struct ProjectGrantsQuery {
 }
 
 /// `GET /admin/projects/grants[?workspace=&project=]` — who holds a grant on
-/// one project, or every grant on the server.
+/// one project, or every grant on the server. For one project,
+/// `workspace_grants` lists the grants on its workspace, which reach it too —
+/// except for a private `_profile.<user_id>` scope, which workspace grants
+/// never reach.
 async fn handle_list_project_grants(
     State(state): State<Arc<AdminState>>,
     axum::Extension(level): axum::Extension<ai_memory_core::AuthLevel>,
     Query(query): Query<ProjectGrantsQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
-    let filter = match (query.workspace.as_deref(), query.project.as_deref()) {
-        (None, None) => ai_memory_store::GrantFilter::All,
+    let (filter, workspace_filter) = match (query.workspace.as_deref(), query.project.as_deref()) {
+        (None, None) => (
+            ai_memory_store::GrantFilter::All,
+            Some(ai_memory_store::WorkspaceGrantFilter::All),
+        ),
         (Some(workspace), Some(project)) => {
-            let (_, project) =
-                lookup_ws_proj_no_create(&state, workspace.trim(), project.trim()).await?;
-            ai_memory_store::GrantFilter::Project(project)
+            let trimmed_project = project.trim();
+            let (workspace, project_id) =
+                lookup_ws_proj_no_create(&state, workspace.trim(), trimmed_project).await?;
+            let ws_filter = (!trimmed_project
+                .starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX))
+            .then_some(ai_memory_store::WorkspaceGrantFilter::Workspace(workspace));
+            (ai_memory_store::GrantFilter::Project(project_id), ws_filter)
         }
         _ => {
             return Err(validation_error(
@@ -9164,11 +9734,19 @@ async fn handle_list_project_grants(
         .list_grants(filter)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    Ok((StatusCode::OK, grants_json(grants)))
+    let workspace_grants = match workspace_filter {
+        Some(workspace_filter) => state
+            .reader
+            .list_workspace_grants(workspace_filter)
+            .await
+            .map_err(|e| internal_err(e.to_string()))?,
+        None => Vec::new(),
+    };
+    Ok((StatusCode::OK, grants_json(grants, workspace_grants)))
 }
 
-/// `POST /admin/users/{username}/grant` — give a user a level on a project, or
-/// change the level they hold.
+/// `POST /admin/users/{username}/grant` — give a user a level on a project or
+/// on every project of a workspace, or change the level they hold.
 ///
 /// Returns what actually happened, so "already had that" is not reported as a
 /// change.
@@ -9191,17 +9769,23 @@ async fn handle_user_grant(
             ai_memory_store::GrantLevel::from_db(raw.trim())
                 .ok_or_else(|| validation_error(format!("unknown level {raw:?}: read or write")))
         })?;
-    let (user, project) = grant_target(&state, &username, &request).await?;
-    let outcome = state
-        .writer
-        .grant_memory(
-            user,
-            project,
-            grant_level,
-            operator.map(|axum::Extension(id)| id),
-        )
-        .await
-        .map_err(|e| internal_err(e.to_string()))?;
+    let (user, target) = grant_target(&state, &username, &request).await?;
+    let operator = operator.map(|axum::Extension(id)| id);
+    let outcome = match target {
+        GrantTarget::Project(project) => {
+            state
+                .writer
+                .grant_memory(user, project, grant_level, operator)
+                .await
+        }
+        GrantTarget::Workspace(workspace) => {
+            state
+                .writer
+                .grant_workspace(user, workspace, grant_level, operator)
+                .await
+        }
+    }
+    .map_err(|e| internal_err(e.to_string()))?;
     let (changed, previous) = match outcome {
         ai_memory_store::GrantOutcome::Granted => (true, None),
         ai_memory_store::GrantOutcome::LevelChanged { from } => (true, Some(from.as_str())),
@@ -9212,7 +9796,8 @@ async fn handle_user_grant(
         Json(serde_json::json!({
             "username": username.trim(),
             "workspace": request.workspace.trim(),
-            "project": request.project.trim(),
+            "project": request.project.as_deref().map(str::trim),
+            "all_projects": request.all_projects,
             "level": grant_level.as_str(),
             "changed": changed,
             "previous": previous,
@@ -9221,7 +9806,8 @@ async fn handle_user_grant(
 }
 
 /// `POST /admin/users/{username}/revoke` — take away whatever a user holds on
-/// a project.
+/// a project, or their grant on a whole workspace. Revoking the workspace
+/// grant leaves the user's project grants inside it in force.
 async fn handle_user_revoke(
     State(state): State<Arc<AdminState>>,
     axum::Extension(level): axum::Extension<ai_memory_core::AuthLevel>,
@@ -9230,18 +9816,25 @@ async fn handle_user_revoke(
     Json(request): Json<UserGrantRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
-    let (user, project) = grant_target(&state, &username, &request).await?;
-    let revoked = state
-        .writer
-        .revoke_memory(user, project, operator.map(|axum::Extension(id)| id))
-        .await
-        .map_err(|e| internal_err(e.to_string()))?;
+    let (user, target) = grant_target(&state, &username, &request).await?;
+    let operator = operator.map(|axum::Extension(id)| id);
+    let revoked = match target {
+        GrantTarget::Project(project) => state.writer.revoke_memory(user, project, operator).await,
+        GrantTarget::Workspace(workspace) => {
+            state
+                .writer
+                .revoke_workspace(user, workspace, operator)
+                .await
+        }
+    }
+    .map_err(|e| internal_err(e.to_string()))?;
     Ok((
         StatusCode::OK,
         Json(serde_json::json!({
             "username": username.trim(),
             "workspace": request.workspace.trim(),
-            "project": request.project.trim(),
+            "project": request.project.as_deref().map(str::trim),
+            "all_projects": request.all_projects,
             "revoked": revoked,
         })),
     ))
@@ -9266,6 +9859,7 @@ struct ProjectAccessRequest {
 async fn handle_project_access(
     State(state): State<Arc<AdminState>>,
     axum::Extension(level): axum::Extension<ai_memory_core::AuthLevel>,
+    operator: Option<axum::Extension<ai_memory_core::UserId>>,
     Json(request): Json<ProjectAccessRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
@@ -9298,7 +9892,7 @@ async fn handle_project_access(
     let (_, project_id) = lookup_ws_proj_no_create(&state, workspace, project).await?;
     let previous = state
         .writer
-        .set_access_mode(project_id, mode)
+        .set_access_mode_as(project_id, mode, operator.map(|axum::Extension(id)| id))
         .await
         .map_err(|e| internal_err(e.to_string()))?
         .ok_or_else(|| {
@@ -9376,12 +9970,60 @@ mod tests {
         ActorContext, AgentKind, IdentityKey, NewObservation, NewSession, ObservationKind,
     };
     use ai_memory_core::{Sanitized, Sanitizer};
-    use ai_memory_llm::{ChatRequest, ChatResponse, LlmOperationId, LlmResult, LlmWorkload};
+    use ai_memory_llm::{ChatRequest, ChatResponse, LlmOperationId, LlmProvider, LlmResult};
     use ai_memory_store::Store;
     use axum::body::to_bytes;
     use axum::http::Request;
     use tempfile::TempDir;
     use tower::ServiceExt;
+
+    fn bootstrap_gate_entries(gate: &BootstrapGate) -> usize {
+        gate.projects.lock().unwrap().len()
+    }
+
+    /// The per-project map only holds projects with a run in progress or
+    /// queued: a released permit forgets its entry, and a waiter keeps it
+    /// alive until it too is done.
+    #[tokio::test]
+    async fn bootstrap_gate_forgets_a_project_once_nobody_waits_on_it() {
+        let gate = BootstrapGate::new(4);
+        let (ws, proj) = (WorkspaceId::new(), ProjectId::new());
+
+        let first = gate.acquire(ws, proj).await.unwrap();
+        let waiter = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.acquire(ws, proj).await.unwrap() }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "a second run for the same project must wait"
+        );
+
+        drop(first);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the waiter gets its turn once the first run ends")
+            .unwrap();
+        assert_eq!(
+            bootstrap_gate_entries(&gate),
+            1,
+            "the waiter still holds it"
+        );
+
+        drop(second);
+        assert_eq!(bootstrap_gate_entries(&gate), 0);
+    }
+
+    /// A zero limit would admit nothing and hang every caller; it is
+    /// clamped to one run at a time instead.
+    #[tokio::test]
+    async fn bootstrap_gate_treats_a_zero_limit_as_one() {
+        let gate = BootstrapGate::new(0);
+        let permit = gate.acquire(WorkspaceId::new(), ProjectId::new()).await;
+        assert!(permit.is_ok());
+        assert_eq!(gate.slots.available_permits(), 0);
+    }
 
     async fn message_send_fixture(
         reject: bool,
@@ -9453,6 +10095,8 @@ mod tests {
             },
             events: vec![AdmissionOp::MessageSend],
             blocking: reject,
+            projects: Vec::new(),
+            headers: Vec::new(),
         }])
         .unwrap();
         let wiki = Wiki::new(tmp.path(), store.writer.clone())
@@ -9481,6 +10125,162 @@ mod tests {
                 .to_string(),
             ))
             .unwrap()
+    }
+
+    struct MessageTextHarness {
+        _tmp: TempDir,
+        store: Store,
+        router: Router,
+        workspace: WorkspaceId,
+        recipient: ProjectId,
+    }
+
+    impl MessageTextHarness {
+        async fn new() -> Self {
+            let tmp = TempDir::new().unwrap();
+            let store = Store::open(tmp.path()).unwrap();
+            let workspace = store
+                .writer
+                .get_or_create_workspace("default")
+                .await
+                .unwrap();
+            store
+                .writer
+                .get_or_create_project(workspace, "sender", None)
+                .await
+                .unwrap();
+            let recipient = store
+                .writer
+                .get_or_create_project(workspace, "recipient", None)
+                .await
+                .unwrap();
+            let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+            let router = admin_router(admin_state_for_store(&tmp, &store, wiki));
+            Self {
+                _tmp: tmp,
+                store,
+                router,
+                workspace,
+                recipient,
+            }
+        }
+
+        async fn send(
+            &self,
+            body: &str,
+            subject: &str,
+            evidence: &str,
+        ) -> ai_memory_core::AgentMessage {
+            let response = self.router.clone().oneshot(
+                Request::builder().method("POST").uri("/admin/messages/send")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({
+                        "from_workspace": "default", "from_project": "sender",
+                        "to_workspace": "default", "to_project": "recipient",
+                        "body": body, "subject": subject, "nature": "measured", "evidence": evidence,
+                    }).to_string())).unwrap()
+            ).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap();
+            let sent: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            self.store
+                .reader
+                .list_messages(
+                    self.workspace,
+                    self.recipient,
+                    ai_memory_core::MessageBox::Inbox,
+                    50,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|message| message.id.to_string() == sent["message_id"].as_str().unwrap())
+                .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_message_character_caps_preserve_multibyte_text() {
+        let h = MessageTextHarness::new().await;
+        let body = format!("{} SENTINEL", "界".repeat(3_000));
+        let subject = format!("{} SENTINEL", "界".repeat(100));
+        let evidence = format!("{} EVIDENCE", "界".repeat(500));
+        let stored = h.send(&body, &subject, &evidence).await;
+        assert_eq!(stored.body, body);
+        assert_eq!(stored.subject.as_deref(), Some(subject.as_str()));
+        assert_eq!(stored.evidence.as_deref(), Some(evidence.as_str()));
+
+        let max = "𝐀".repeat(crate::messages::MESSAGE_EVIDENCE_MAX_CHARS);
+        let stored_max = h.send("body", "subject", &max).await;
+        assert_eq!(stored_max.evidence.as_deref(), Some(max.as_str()));
+    }
+
+    #[tokio::test]
+    async fn admin_message_character_caps_keep_ascii_and_clip_oversized_text() {
+        let h = MessageTextHarness::new().await;
+        let body = "x".repeat(crate::messages::MESSAGE_BODY_MAX_CHARS);
+        let subject = "s".repeat(crate::messages::MESSAGE_SUBJECT_MAX_CHARS);
+        let evidence = "e".repeat(crate::messages::MESSAGE_EVIDENCE_MAX_CHARS);
+        let stored = h.send(&body, &subject, &evidence).await;
+        assert_eq!(stored.body, body);
+        assert_eq!(stored.subject.as_deref(), Some(subject.as_str()));
+        assert_eq!(stored.evidence.as_deref(), Some(evidence.as_str()));
+
+        let over_body = format!("{body}tail");
+        let over_evidence = format!("{evidence}tail");
+        let over_subject = "界".repeat(crate::messages::MESSAGE_SUBJECT_MAX_CHARS + 1);
+        let clipped = h.send(&over_body, &over_subject, &over_evidence).await;
+        assert_eq!(
+            clipped.body,
+            format!(
+                "{}…",
+                "x".repeat(crate::messages::MESSAGE_BODY_MAX_CHARS - 3)
+            )
+        );
+        assert_eq!(
+            clipped.evidence,
+            Some(format!(
+                "{}…",
+                "e".repeat(crate::messages::MESSAGE_EVIDENCE_MAX_CHARS - 3)
+            ))
+        );
+        assert_eq!(
+            clipped.subject,
+            Some(format!(
+                "{}…",
+                "界".repeat(crate::messages::MESSAGE_SUBJECT_MAX_CHARS - 1)
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_message_character_caps_scrub_before_truncating() {
+        let h = MessageTextHarness::new().await;
+        let fake_key = format!("sk-{}", "A".repeat(48));
+        let body = format!(
+            "{} {fake_key}",
+            "x".repeat(crate::messages::MESSAGE_BODY_MAX_CHARS - 10)
+        );
+        let subject = format!(
+            "{} {fake_key}",
+            "s".repeat(crate::messages::MESSAGE_SUBJECT_MAX_CHARS - 10)
+        );
+        let evidence = format!(
+            "{} {fake_key}",
+            "e".repeat(crate::messages::MESSAGE_EVIDENCE_MAX_CHARS - 10)
+        );
+        let stored = h.send(&body, &subject, &evidence).await;
+        for text in [
+            &stored.body,
+            stored.subject.as_ref().unwrap(),
+            stored.evidence.as_ref().unwrap(),
+        ] {
+            assert!(!text.contains("sk-"), "{text}");
+            assert!(!text.contains(&"A".repeat(6)), "{text}");
+            assert!(text.contains("[REDAC"), "{text}");
+        }
     }
 
     #[tokio::test]
@@ -9514,6 +10314,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_message_send_webhook_ctx_names_the_message() {
+        let (_tmp, _store, router, _ws, _recipient, mut rx, release, server) =
+            message_send_fixture(false).await;
+        let response = router.oneshot(message_send_request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let (payload, _) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ctx = &payload["ctx"];
+        assert_eq!(
+            ctx["message_id"], sent["message_id"],
+            "the id the send returned"
+        );
+        assert_eq!(ctx["from_workspace"], "default");
+        assert_eq!(ctx["from_project"], "sender");
+        assert!(ctx["to_agent"].is_null(), "admin sends shared mail: {ctx}");
+        assert!(
+            !payload.to_string().contains("Synthetic result"),
+            "observer must not copy message text"
+        );
+        release.notify_one();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn admin_message_send_reject_leaves_inbox_empty() {
         let (_tmp, store, router, ws, recipient, mut rx, _release, server) =
             message_send_fixture(true).await;
@@ -9521,6 +10351,53 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let (_, committed_count) = rx.recv().await.unwrap();
         assert_eq!(committed_count, 0);
+        assert!(
+            store
+                .reader
+                .list_messages(ws, recipient, ai_memory_core::MessageBox::Inbox, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        server.abort();
+    }
+
+    /// `/messages*` opened mail to database users; `/admin/messages*` must not
+    /// follow, because every `/admin/*` route is root-only in multi-user mode.
+    #[tokio::test]
+    async fn admin_message_routes_stay_root_only_for_a_database_user() {
+        let (_tmp, store, router, ws, recipient, _rx, _release, server) =
+            message_send_fixture(false).await;
+        store
+            .writer
+            .create_human_user(
+                ai_memory_core::NewUser {
+                    username: "alice".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        for (method, uri) in [
+            ("GET", "/admin/messages?workspace=default&project=recipient"),
+            ("POST", "/admin/messages/send"),
+            ("POST", "/admin/messages/pop"),
+            ("POST", "/admin/messages/cancel"),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .extension(ai_memory_core::AuthLevel::User)
+                .body(Body::from("{}"))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+        }
         assert!(
             store
                 .reader
@@ -9552,8 +10429,11 @@ mod tests {
                     from_owner_user: None,
                     to_workspace_id: ws,
                     to_project_id: recipient,
+                    to_agent: None,
                     subject: None,
                     body: "fixture".into(),
+                    nature: ai_memory_core::MessageNature::Unknown,
+                    evidence: None,
                 })
                 .await
                 .unwrap();
@@ -9566,6 +10446,148 @@ mod tests {
                 .is_err()
         );
         server.abort();
+    }
+
+    async fn message_id_request(
+        router: &Router,
+        action: &str,
+        input: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/messages/{action}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(input.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn assert_admin_blank_message_id_preserves_mail(action: &str, project: &str) {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        store
+            .writer
+            .get_or_create_project(ws, "sender", None)
+            .await
+            .unwrap();
+        let recipient = store
+            .writer
+            .get_or_create_project(ws, "recipient", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let router = admin_router(admin_state_for_store(&tmp, &store, wiki));
+        let mut ids = Vec::new();
+        for body in ["first request", "second request"] {
+            let (status, sent) = message_id_request(
+                &router,
+                "send",
+                serde_json::json!({
+                    "from_workspace": "default", "from_project": "sender",
+                    "to_workspace": "default", "to_project": "recipient", "body": body,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{sent}");
+            ids.push(sent["message_id"].as_str().unwrap().to_owned());
+        }
+        let pending = store
+            .reader
+            .list_messages(ws, recipient, ai_memory_core::MessageBox::Inbox, 50)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 2);
+        for message_id in ["", " \t\n ", "not-a-uuid"] {
+            let (status, refused) = message_id_request(
+                &router,
+                action,
+                serde_json::json!({
+                    "workspace": "default", "project": project, "message_id": message_id,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+            assert_eq!(refused["error"], "message_id must be a full UUID");
+            let untouched = store
+                .reader
+                .list_messages(ws, recipient, ai_memory_core::MessageBox::Inbox, 50)
+                .await
+                .unwrap();
+            assert_eq!(untouched.len(), 2);
+            for (actual, original) in untouched.iter().zip(&pending) {
+                assert_eq!(actual.id, original.id);
+                assert_eq!(actual.body, original.body);
+                assert_eq!(actual.state, original.state);
+            }
+        }
+        let (status, selected) = message_id_request(
+            &router,
+            action,
+            serde_json::json!({
+                "workspace": "default", "project": project, "message_id": format!(" {}\n", ids[1]),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{selected}");
+        if action == "pop" {
+            assert_eq!(selected["message"]["id"], ids[1]);
+        } else {
+            assert_eq!(selected["cancelled"], 1);
+        }
+        let remaining = store
+            .reader
+            .list_messages(ws, recipient, ai_memory_core::MessageBox::Inbox, 50)
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id.to_string(), ids[0]);
+        let (status, omitted) = message_id_request(
+            &router,
+            action,
+            serde_json::json!({
+                "workspace": "default", "project": project,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{omitted}");
+        if action == "pop" {
+            assert_eq!(omitted["message"]["id"], ids[0]);
+        } else {
+            assert_eq!(omitted["cancelled"], 1);
+        }
+        assert!(
+            store
+                .reader
+                .list_messages(ws, recipient, ai_memory_core::MessageBox::Inbox, 50)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_blank_message_pop_id_preserves_pending_mail() {
+        assert_admin_blank_message_id_preserves_mail("pop", "recipient").await;
+    }
+
+    #[tokio::test]
+    async fn admin_blank_message_cancel_id_preserves_pending_mail() {
+        assert_admin_blank_message_id_preserves_mail("cancel", "sender").await;
     }
 
     struct FakeAutoImproveLlm;
@@ -9635,7 +10657,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -9647,7 +10669,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: None,
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -9669,6 +10691,7 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["providers"]["llm"]["status"], "disabled");
         assert_eq!(json["providers"]["llm_workloads"], serde_json::json!([]));
+        assert!(json["providers"]["llm_workloads_started_ms"].is_null());
         assert_eq!(json["providers"]["embedding"]["status"], "disabled");
         // 2.0 item 7: the report carries the wedged-writer gauge and the
         // wiki-format state — a fresh store is natively conformant (no
@@ -9704,7 +10727,10 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: Some(llm),
+            llm_providers: LlmProviders {
+                default: Some(llm),
+                ..Default::default()
+            },
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -9716,7 +10742,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: None,
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -9738,6 +10764,13 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let workloads = json["providers"]["llm_workloads"].as_array().unwrap();
         assert_eq!(workloads.len(), LlmWorkload::ALL.len());
+        // #1981: the counters say since when they count.
+        assert!(
+            json["providers"]["llm_workloads_started_ms"]
+                .as_u64()
+                .is_some_and(|started| started > 0),
+            "{json}"
+        );
         let query_answer = workloads
             .iter()
             .find(|entry| entry["workload"] == "query-answer")
@@ -9779,7 +10812,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -9791,7 +10824,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49376".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: None,
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -9881,6 +10914,7 @@ mod tests {
                     agent_kind: agent,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -9896,6 +10930,7 @@ mod tests {
                     agent_kind: agent,
                     cwd: None,
                     actor_user: Some(IdentityKey::User(owner.into()).storage_key()),
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -9907,7 +10942,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -9919,7 +10954,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49375".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: None,
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -10119,6 +11154,7 @@ mod tests {
                     agent_kind: agent,
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -10135,6 +11171,7 @@ mod tests {
                     agent_kind: AgentKind::Codex,
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: Some(IdentityKey::User(user.into()).storage_key()),
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -10146,7 +11183,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -10158,7 +11195,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: None,
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -10332,6 +11369,7 @@ mod tests {
                     agent_kind,
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -10344,7 +11382,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -10356,7 +11394,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: None,
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -10569,7 +11607,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -10581,7 +11619,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: None,
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -10879,7 +11917,7 @@ mod tests {
     #[tokio::test]
     async fn export_okf_rewrites_local_wikilinks_to_relative_markdown_links() {
         let (tmp, router) = read_page_test_router();
-        post_write_page(&router, "default", "scratch", "notes/seed.md", "seed").await;
+        post_write_page(&router, "workshop", "scratch", "notes/seed.md", "seed").await;
         let proj_dir = scratch_project_dir(tmp.path());
         std::fs::create_dir_all(proj_dir.join("concepts")).unwrap();
         std::fs::create_dir_all(proj_dir.join("decisions")).unwrap();
@@ -10890,7 +11928,11 @@ mod tests {
         .unwrap();
         std::fs::write(
             proj_dir.join("concepts/a.md"),
-            "---\ntype: Concept\n---\n\nSee [[decisions/b.md]] and [[other-project:x.md]].\n",
+            concat!(
+                "---\ntype: Concept\n---\n\n",
+                "See [[decisions/b.md]] and [[workshop/scratch:decisions/b#details|details]].\n",
+                "Also [[other-project:x.md]] and [[default/scratch:decisions/b.md]].\n",
+            ),
         )
         .unwrap();
 
@@ -10899,7 +11941,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/admin/export-okf?workspace=default&project=scratch")
+                    .uri("/admin/export-okf?workspace=workshop&project=scratch")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -10923,6 +11965,16 @@ mod tests {
         assert!(
             parsed.body.contains("[decisions/b.md](../decisions/b.md)"),
             "{}",
+            parsed.body
+        );
+        assert!(
+            parsed.body.contains("[details](../decisions/b.md#details)"),
+            "same-bundle qualified wikilink must be portable: {}",
+            parsed.body
+        );
+        assert!(
+            parsed.body.contains("[[default/scratch:decisions/b.md]]"),
+            "cross-workspace wikilink must ship untouched: {}",
             parsed.body
         );
         assert!(
@@ -10986,6 +12038,14 @@ mod tests {
     async fn export_okf_tolerates_manifests_and_skips_pending() {
         let (tmp, router) = read_page_test_router();
         post_write_page(&router, "default", "scratch", "notes/a.md", "fine").await;
+        post_write_page(
+            &router,
+            "default",
+            "scratch",
+            "notes/_pending/manual.md",
+            "ordinary nested concept",
+        )
+        .await;
         let ws_dir = std::fs::read_dir(tmp.path().join("wiki"))
             .unwrap()
             .flatten()
@@ -11036,8 +12096,87 @@ mod tests {
             .collect();
         assert!(names.iter().any(|n| n == "_meta.md"), "{names:?}");
         assert!(
+            names.iter().any(|n| n == "notes/_pending/manual.md"),
+            "nested _pending directories contain ordinary concept pages: {names:?}"
+        );
+        assert!(
             !names.iter().any(|n| n.starts_with("_pending")),
             "pending sidecars must not ship: {names:?}"
+        );
+    }
+
+    /// A concept page may sit at a nested `index.md` (#1557), but OKF v0.2
+    /// §3.1 reserves `index.md` and `log.md` at every level. The export used
+    /// to skip such a page by basename and return 200, silently dropping
+    /// native content. It now refuses with the path so the operator can
+    /// rename it; a frontmatter-less ledger at the same name is still skipped,
+    /// and a project without the collision still exports (#2233).
+    #[tokio::test]
+    async fn export_okf_refuses_a_concept_at_a_reserved_filename() {
+        let (tmp, router) = read_page_test_router();
+        post_write_page(&router, "default", "scratch", "notes/kept.md", "ordinary").await;
+        post_write_page(
+            &router,
+            "default",
+            "scratch",
+            "notes/index.md",
+            "nested index concept",
+        )
+        .await;
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/export-okf?workspace=default&project=scratch")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let message = String::from_utf8_lossy(&body);
+        assert!(
+            message.contains("notes/index.md") && message.contains("OKF-reserved"),
+            "{message}"
+        );
+
+        // Control: a frontmatter-less file at the same reserved name is raw
+        // capture, not a concept, and is skipped — the export succeeds.
+        std::fs::remove_file(scratch_project_dir(tmp.path()).join("notes/index.md")).unwrap();
+        std::fs::write(
+            scratch_project_dir(tmp.path()).join("notes/log.md"),
+            "## [2026-08-01T00:00:00Z] note | no frontmatter here\n",
+        )
+        .unwrap();
+        let ok = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/export-okf?workspace=default&project=scratch")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(ok.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let dec = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes.to_vec()));
+        let names: Vec<String> = tar::Archive::new(dec)
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().display().to_string())
+            .collect();
+        assert!(names.iter().any(|n| n == "notes/kept.md"), "{names:?}");
+        assert!(
+            !names.iter().any(|n| n.ends_with("log.md")),
+            "the frontmatter-less reserved-name file is skipped: {names:?}"
         );
     }
 
@@ -11449,6 +12588,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        // The refusal names the nested path with forward slashes on every
+        // platform; a `Path::display()` here renders `notes\legacy.md` on
+        // Windows (#2233 twin site).
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let message = String::from_utf8_lossy(&body);
+        assert!(
+            message.contains("notes/legacy.md") && message.contains("not OKF-conformant"),
+            "{message}"
+        );
     }
 
     fn admin_state_for_store(tmp: &TempDir, store: &Store, wiki: Wiki) -> AdminState {
@@ -11467,7 +12617,10 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm,
+            llm_providers: LlmProviders {
+                default: llm,
+                ..Default::default()
+            },
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -11479,7 +12632,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: None,
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -11783,6 +12936,7 @@ mod tests {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -11798,6 +12952,7 @@ mod tests {
                 agent_kind: AgentKind::Other,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -11815,18 +12970,20 @@ mod tests {
                     title: "prompt".into(),
                     body: "focus changed and durable lesson".into(),
                     importance: 5,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
             .await
             .unwrap();
 
-        let router = admin_router(admin_state_for_store_with_llm(
-            &tmp,
-            &store,
-            wiki,
-            Some(Arc::new(FakeAutoImproveLlm)),
-        ));
+        let mut state = admin_state_for_store(&tmp, &store, wiki);
+        state
+            .llm_providers
+            .overrides
+            .insert(LlmWorkload::AutoImprove, Arc::new(FakeAutoImproveLlm));
+        let router = admin_router(state);
         let resp = router
             .oneshot(
                 Request::builder()
@@ -11941,6 +13098,7 @@ mod tests {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -11956,6 +13114,7 @@ mod tests {
                 agent_kind: AgentKind::Other,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -11973,6 +13132,8 @@ mod tests {
                     title: "prompt".into(),
                     body: "focus changed and durable lesson".into(),
                     importance: 5,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -12083,6 +13244,7 @@ mod tests {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -12098,6 +13260,7 @@ mod tests {
                 agent_kind: AgentKind::Other,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -12115,6 +13278,8 @@ mod tests {
                     title: "prompt".into(),
                     body: "focus changed and durable lesson".into(),
                     importance: 5,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -12203,6 +13368,7 @@ mod tests {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -12218,6 +13384,7 @@ mod tests {
                 agent_kind: AgentKind::Other,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -12235,6 +13402,8 @@ mod tests {
                     title: "prompt".into(),
                     body: "focus changed and durable lesson".into(),
                     importance: 5,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -12321,6 +13490,7 @@ mod tests {
                 agent_kind: AgentKind::Other,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -12338,6 +13508,8 @@ mod tests {
                     title: "prompt".into(),
                     body: "focus changed and durable lesson".into(),
                     importance: 5,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -12348,6 +13520,7 @@ mod tests {
         state.auto_improve_review_config.eval = ai_memory_consolidate::AutoImproveEvalConfig {
             enabled: true,
             command: String::new(),
+            builtin: String::new(),
             timeout_secs: 1,
             targets: vec!["notes".into()],
             min_delta: 0.0,
@@ -12476,6 +13649,7 @@ mod tests {
                 agent_kind: AgentKind::Other,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -12493,6 +13667,8 @@ mod tests {
                     title: "prompt".into(),
                     body: "durable lesson".into(),
                     importance: 5,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -12966,6 +14142,52 @@ mod tests {
         assert_eq!(page.body, "# Stored\n\nfrom stored proposal");
     }
 
+    /// Approving a proposal that was already decided (a double click on
+    /// `/web/pending`, two reviewers) conflicts with its state; the store
+    /// refuses it as `InvalidState` and the page keeps the first approval.
+    #[tokio::test]
+    async fn pending_write_approve_of_a_decided_proposal_returns_409() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let (ws, proj, proposal_id) =
+            stage_pending_write(&store, "default", "scratch", "notes/twice.md", "# Twice\n").await;
+        let router = admin_router(admin_state_for_store(&tmp, &store, wiki));
+        let approve = || {
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/admin/pending-writes/{proposal_id}/approve?workspace=default&project=scratch"
+                ))
+                .extension(ai_memory_core::ActorContext {
+                    user: Some("reviewer".into()),
+                    ..ai_memory_core::ActorContext::default()
+                })
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let first = router.clone().oneshot(approve()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = router.oneshot(approve()).await.unwrap();
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+        let page = store
+            .reader
+            .page_body_by_ids(ws, proj, "notes/twice.md")
+            .await
+            .unwrap()
+            .expect("the first approval stays");
+        assert_eq!(page.body, "# Twice\n");
+        let on_disk =
+            std::fs::read_to_string(scratch_project_dir(tmp.path()).join("notes/twice.md"));
+        assert!(
+            on_disk.is_ok_and(|text| text.contains("# Twice")),
+            "the refused approval must not remove the approved file"
+        );
+    }
+
     /// #1205: a `POST /admin/pending-writes/{id}/approve` whose `id` does
     /// not exist in the requested workspace (or belongs to a different
     /// one) must answer `404 Not Found`, not `500 Internal Server Error`.
@@ -13058,6 +14280,42 @@ mod tests {
             "reject of an unknown id must be 404, not 500 (regression for #1205): {}",
             resp.status(),
         );
+    }
+
+    /// Rejecting a proposal that was already decided (a double click on
+    /// `/web/pending`, two reviewers) is a conflict with its state, the
+    /// 409 the store's `InvalidState` maps to elsewhere, not a server error.
+    #[tokio::test]
+    async fn pending_write_reject_of_a_decided_proposal_returns_409() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let (_ws, _proj, proposal_id) =
+            stage_pending_write(&store, "default", "scratch", "notes/twice.md", "# Twice\n").await;
+        let router = admin_router(admin_state_for_store(&tmp, &store, wiki));
+        let reject = || {
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/admin/pending-writes/{proposal_id}/reject?workspace=default&project=scratch"
+                ))
+                .header("content-type", "application/json")
+                .extension(ai_memory_core::ActorContext {
+                    user: Some("reviewer".into()),
+                    ..ai_memory_core::ActorContext::default()
+                })
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({"reason":"not now"})).unwrap(),
+                ))
+                .unwrap()
+        };
+
+        let first = router.clone().oneshot(reject()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = router.oneshot(reject()).await.unwrap();
+        assert_eq!(second.status(), StatusCode::CONFLICT);
     }
 
     /// #1205: an id that exists in another workspace must still be 404
@@ -13354,6 +14612,8 @@ mod tests {
             failure_policy: FailurePolicy::Ignore,
             events: vec![AdmissionOp::WritePage, AdmissionOp::PurgeProject],
             blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
         }])
         .unwrap();
         let wiki = Wiki::new(tmp.path(), store.writer.clone())
@@ -13366,7 +14626,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -13378,7 +14638,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: None,
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -13467,6 +14727,8 @@ mod tests {
             failure_policy: FailurePolicy::Ignore,
             events: vec![AdmissionOp::WritePage, AdmissionOp::PurgeProject],
             blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
         }])
         .unwrap();
         let wiki = Wiki::new(tmp.path(), store.writer.clone())
@@ -13479,7 +14741,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -13491,7 +14753,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: None,
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -13573,6 +14835,8 @@ mod tests {
             failure_policy: FailurePolicy::Reject,
             events: vec![AdmissionOp::PurgeProject],
             blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
         }])
         .unwrap();
         let wiki = Wiki::new(tmp.path(), store.writer.clone())
@@ -13585,7 +14849,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -13597,7 +14861,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: None,
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -13685,6 +14949,8 @@ mod tests {
             failure_policy: FailurePolicy::Reject,
             events: vec![AdmissionOp::WritePage, AdmissionOp::PurgeProject],
             blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
         }])
         .unwrap();
         let wiki = Wiki::new(tmp.path(), store.writer.clone())
@@ -13697,7 +14963,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -13709,7 +14975,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: None,
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -13753,7 +15019,7 @@ mod tests {
                             "from_workspace": "src",
                             "project": "merged",
                             "to_workspace": "dst",
-                            "confirm": true,
+                            "confirm": true, "allow_lossy_merge": true,
                         }))
                         .unwrap(),
                     ))
@@ -13807,7 +15073,7 @@ mod tests {
             "from_workspace": "src",
             "project": "live",
             "to_workspace": "dst",
-            "confirm": true,
+            "confirm": true, "allow_lossy_merge": true,
         });
         let guarded = router
             .clone()
@@ -13827,7 +15093,7 @@ mod tests {
             "from_workspace": "src",
             "project": "live",
             "to_workspace": "dst",
-            "confirm": true,
+            "confirm": true, "allow_lossy_merge": true,
             "force": true,
         });
         let moved = router
@@ -14211,7 +15477,7 @@ mod tests {
                             "from_workspace": "src",
                             "project": "merged",
                             "to_workspace": "dst",
-                            "confirm": true,
+                            "confirm": true, "allow_lossy_merge": true,
                             "force": true,
                         }))
                         .unwrap(),
@@ -14248,7 +15514,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -14260,7 +15526,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: Some(pepper),
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -14317,7 +15583,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -14329,7 +15595,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: Some(pepper.clone()),
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -14458,6 +15724,7 @@ mod tests {
                 serde_json::json!({"workspace": "default", "project": "scratch"}),
             ),
             ("GET", "/admin/status", serde_json::Value::Null),
+            ("POST", "/admin/llm-test", serde_json::Value::Null),
             ("GET", "/admin/metrics", serde_json::Value::Null),
             (
                 "GET",
@@ -14557,12 +15824,21 @@ mod tests {
             ),
             (
                 "POST",
+                "/admin/adopt-project-identity",
+                serde_json::json!({
+                    "workspace": "default",
+                    "project_id": "01a19c51-63d5-7dc2-8dc1-90201095ba96",
+                    "from_project_id": "01a19da2-094f-7830-9807-1d32f2fdb464"
+                }),
+            ),
+            (
+                "POST",
                 "/admin/move-project",
                 serde_json::json!({
                     "from_workspace": "default",
                     "to_workspace": "archive",
                     "project": "scratch",
-                    "confirm": true
+                    "confirm": true, "allow_lossy_merge": true
                 }),
             ),
             (
@@ -15010,7 +16286,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -15022,7 +16298,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: Some(ai_memory_store::TokenPepper::new("test-pepper-admin")),
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -15145,7 +16421,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: missing_db_reader,
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -15157,7 +16433,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: Some(ai_memory_store::TokenPepper::new("test-pepper-admin")),
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -15837,6 +17113,143 @@ mod tests {
         assert_eq!(json["revoked"], false, "revoking twice reports honestly");
     }
 
+    /// A workspace grant over HTTP, as `ai-memory user grant --all-projects`
+    /// drives it. The target is said, never inferred: a body with no
+    /// `project` is refused instead of widening to the whole workspace.
+    #[tokio::test]
+    async fn a_workspace_grant_is_explicit_listed_apart_and_revoked_by_itself() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let _ = post_create_human_user(
+            &router,
+            "root-token",
+            serde_json::json!({"username": "alice"}),
+        )
+        .await;
+        write_fixture_page(&router, "acme", "api", "notes/a.md").await;
+        let grant = |body: serde_json::Value| {
+            let router = router.clone();
+            async move {
+                admin_call(
+                    &router,
+                    "POST",
+                    "/admin/users/alice/grant",
+                    "root-token",
+                    Some(body),
+                )
+                .await
+            }
+        };
+
+        // The violation this guards: no `project` and no `all_projects` must
+        // not become a workspace grant, and nothing is written by the refusal.
+        let (status, _) = grant(serde_json::json!({"workspace": "acme", "level": "write"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = grant(serde_json::json!({
+            "workspace": "acme", "project": "  ", "level": "write",
+        }))
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "an empty project is not all projects"
+        );
+        let (status, _) = grant(serde_json::json!({
+            "workspace": "acme", "project": "api", "all_projects": true, "level": "write",
+        }))
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "one project and all of them"
+        );
+        let (_, listing) =
+            admin_call(&router, "GET", "/admin/projects/grants", "root-token", None).await;
+        assert_eq!(listing["grants"], serde_json::json!([]));
+        assert_eq!(listing["workspace_grants"], serde_json::json!([]));
+
+        // A typo in the workspace is a 404 and does not create it.
+        for _ in 0..2 {
+            let (status, _) = grant(serde_json::json!({
+                "workspace": "acmee", "all_projects": true, "level": "read",
+            }))
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        // A level is still required. (`only_root_may_touch_grants` covers the
+        // caller: the root check runs before the body is read.)
+        let (status, _) =
+            grant(serde_json::json!({"workspace": "acme", "all_projects": true})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // The legitimate request.
+        let (status, json) = grant(serde_json::json!({
+            "workspace": "acme", "all_projects": true, "level": "read",
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["changed"], true);
+        assert_eq!(json["all_projects"], true);
+        assert!(json["project"].is_null());
+        let (_, json) = grant(serde_json::json!({
+            "workspace": "acme", "all_projects": true, "level": "write",
+        }))
+        .await;
+        assert_eq!(json["previous"], "read");
+
+        // Listed apart from the project grants, from every angle, so the
+        // `grants` array keeps the shape its readers parse.
+        let expected = serde_json::json!([{
+            "username": "alice", "workspace": "acme", "level": "write",
+        }]);
+        for uri in [
+            "/admin/projects/grants",
+            "/admin/users/alice/grants",
+            "/admin/projects/grants?workspace=acme&project=api",
+        ] {
+            let (status, json) = admin_call(&router, "GET", uri, "root-token", None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(json["grants"], serde_json::json!([]), "{uri}");
+            assert_eq!(json["workspace_grants"], expected, "{uri}");
+        }
+        // A project of another workspace does not list it.
+        write_fixture_page(&router, "default", "client-work", "notes/a.md").await;
+        let (_, json) = admin_call(
+            &router,
+            "GET",
+            "/admin/projects/grants?workspace=default&project=client-work",
+            "root-token",
+            None,
+        )
+        .await;
+        assert_eq!(json["workspace_grants"], serde_json::json!([]));
+
+        // Revoking one project's grant does not touch the workspace grant;
+        // revoking the workspace grant does, once.
+        let revoke = |body: serde_json::Value| {
+            let router = router.clone();
+            async move {
+                admin_call(
+                    &router,
+                    "POST",
+                    "/admin/users/alice/revoke",
+                    "root-token",
+                    Some(body),
+                )
+                .await
+                .1
+            }
+        };
+        let json = revoke(serde_json::json!({"workspace": "acme", "project": "api"})).await;
+        assert_eq!(json["revoked"], false);
+        let (_, listing) =
+            admin_call(&router, "GET", "/admin/projects/grants", "root-token", None).await;
+        assert_eq!(listing["workspace_grants"], expected);
+        let json = revoke(serde_json::json!({"workspace": "acme", "all_projects": true})).await;
+        assert_eq!(json["revoked"], true);
+        let json = revoke(serde_json::json!({"workspace": "acme", "all_projects": true})).await;
+        assert_eq!(json["revoked"], false);
+    }
+
     async fn write_fixture_page(router: &Router, workspace: &str, project: &str, path: &str) {
         let (status, json) = admin_call(
             router,
@@ -15934,7 +17347,7 @@ mod tests {
                 "from_workspace": "team-a",
                 "project": "shared",
                 "to_workspace": "team-b",
-                "confirm": true,
+                "confirm": true, "allow_lossy_merge": true,
             })),
         )
         .await;
@@ -16030,8 +17443,77 @@ mod tests {
         let (_, json) = call("root-token", restrict.clone()).await;
         assert_eq!(json["changed"], false, "repeating a mode is not a change");
 
-        let (status, _) = call("not-root", restrict).await;
+        let (status, _) = call(
+            "not-root",
+            serde_json::json!({"workspace": "default", "project": "client-work", "mode": "open"}),
+        )
+        .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        let db = rusqlite::Connection::open(_tmp.path().join("db/memory.sqlite")).unwrap();
+        let (mode, audit_count): (String, i64) = db.query_row(
+            "SELECT access_mode, (SELECT COUNT(*) FROM audit_log WHERE op = 'set_project_access') \
+             FROM projects WHERE name = 'client-work'",
+            [], |row| Ok((row.get(0)?, row.get(1)?))
+        ).unwrap();
+        assert_eq!(
+            mode, "restricted",
+            "the non-root request must not reopen the project"
+        );
+        assert_eq!(
+            audit_count, 1,
+            "repeats and refused requests do not record a change"
+        );
+    }
+
+    #[tokio::test]
+    async fn project_access_records_the_authenticated_operator() {
+        let (_tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let operator = store
+            .writer
+            .create_human_user(
+                ai_memory_core::NewUser {
+                    username: "operator".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::Root,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let router = router.layer(axum::Extension(operator));
+        write_fixture_page(&router, "team", "client-work", "notes/a.md").await;
+        let (status, json) = admin_call(
+            &router, "POST", "/admin/projects/access", "root-token",
+            Some(serde_json::json!({"workspace": "team", "project": "client-work", "mode": "restricted"})),
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let (actor, workspace, project, detail) = db
+            .query_row(
+                "SELECT a.author_id, w.name, p.name, a.detail FROM audit_log a \
+             JOIN projects p ON p.id = a.project_id \
+             JOIN workspaces w ON w.id = a.workspace_id \
+             WHERE a.op = 'set_project_access'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(actor, operator.as_bytes());
+        assert_eq!(workspace, "team");
+        assert_eq!(project, "client-work");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&detail).unwrap(),
+            serde_json::json!({"previous": "open", "mode": "restricted"})
+        );
     }
 
     #[tokio::test]
@@ -16118,7 +17600,7 @@ mod tests {
             writer: store.writer.clone(),
             reader: store.reader.clone(),
             wiki,
-            llm: None,
+            llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
             auto_improve_review_config: Default::default(),
             embedder: None,
@@ -16130,7 +17612,7 @@ mod tests {
             db_path: store.db_path().to_path_buf(),
             bind: "127.0.0.1:49374".to_string(),
             home_dir: None,
-            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_gate: BootstrapGate::default(),
             token_pepper: None,
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
@@ -16494,8 +17976,10 @@ mod tests {
 
     /// `Wiki::delete_page` is idempotent for a path that doesn't exist
     /// inside an EXISTING (workspace, project) — the file is just not there
-    /// to quarantine. The handler reports `deleted: true` (i.e. "the call
-    /// succeeded") rather than 404, matching the documented MCP semantics.
+    /// to quarantine, so the call still succeeds with 200 rather than 404.
+    /// It reports `deleted: false` because nothing was removed, so a caller
+    /// (`ai-memory profile forget`) can tell a real deletion from a no-op
+    /// instead of always being told it succeeded (#2181).
     #[tokio::test]
     async fn delete_page_idempotent_for_missing_file_in_existing_scope() {
         let (_tmp, router) = read_page_test_router();
@@ -16506,7 +17990,7 @@ mod tests {
         let (status, json) =
             post_delete_page(&router, "default", "audit", "notes/never-existed.md").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["deleted"], true);
+        assert_eq!(json["deleted"], false);
     }
 
     #[tokio::test]

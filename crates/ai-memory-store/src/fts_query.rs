@@ -131,8 +131,7 @@ pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
         || raw
             .split_whitespace()
             .any(|t| matches!(t, "OR" | "AND" | "NOT" | "NEAR"));
-    let tokens: Vec<String> = raw
-        .split_whitespace()
+    let tokens: Vec<String> = fts5_query_tokens(raw)
         // Bare natural-language queries drop stopwords before the
         // OR-join: with no tokenizer-level stopword list, "the/of/a"
         // match nearly every page and BM25 term frequency lets a page
@@ -207,12 +206,32 @@ pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
         .join(" OR ")
 }
 
-/// Terms stored in the auxiliary CJK index.
+fn fts5_query_tokens(raw: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut quotes_left = raw.bytes().filter(|byte| *byte == b'"').count();
+    raw.split(move |ch: char| {
+        if ch == '"' {
+            // Leave an unclosed quote to the existing invalid-query fallback.
+            // Doubled FTS5 quote escapes toggle twice, keeping the phrase open.
+            if quoted || quotes_left > 1 {
+                quoted = !quoted;
+            }
+            quotes_left -= 1;
+        }
+        ch.is_whitespace() && !quoted
+    })
+    .filter(|token| !token.is_empty())
+}
+
+/// Terms stored in the auxiliary CJK/Arabic index.
 ///
 /// Each maximal Han/Kana/Hangul run contributes its scalar values and its
-/// overlapping bigrams. Splitting only those runs keeps punctuation and Latin
-/// text out of the derived index, while the bigrams retain enough adjacency
-/// to avoid the very broad matches a character-only index would produce.
+/// overlapping bigrams. Each maximal Arabic-script or Arabic-Indic numeral run
+/// contributes its normalized form (tashkeel/tatweel/BiDi stripped, letter
+/// variants folded, Arabic-Indic digits mapped to ASCII). Splitting on
+/// punctuation and keeping only CJK/Arabic runs keeps Latin text out of the
+/// derived index, while the bigrams retain enough adjacency to avoid the very
+/// broad matches a character-only index would produce.
 #[must_use]
 pub(crate) fn cjk_index_terms(raw: &str) -> String {
     let mut terms = Vec::new();
@@ -225,14 +244,19 @@ pub(crate) fn cjk_index_terms(raw: &str) -> String {
         }
     }
     append_cjk_terms(&mut terms, &mut run);
+    append_arabic_terms(raw, &mut terms, None);
     terms.join(" ")
 }
 
-/// A MATCH expression for the CJK portion of a bounded user query.
+/// A MATCH expression for the CJK/Arabic portion of a bounded user query.
 ///
 /// `None` is the important common case: callers then execute the existing SQL
-/// byte-for-byte. A multi-scalar run becomes an exact phrase of overlapping
-/// bigrams; a single scalar uses the unigram fallback.
+/// byte-for-byte. A multi-scalar CJK run becomes an exact phrase of overlapping
+/// bigrams; a single scalar uses the unigram fallback. Arabic-script and
+/// Arabic-Indic numeral runs become normalized terms; ASCII digit runs are also
+/// carried alongside an Arabic query so cross-script numeral queries (such as
+/// `"ادارة 2026"` against `"٢٠٢٦"`) hit the normalized index without adding
+/// sidecar queries on Latin-only searches.
 ///
 /// `None` also covers a query carrying `AND` / `NOT` / `NEAR`. This stream is
 /// auxiliary: callers UNION it into the primary stream, so a run-based
@@ -242,6 +266,8 @@ pub(crate) fn cjk_index_terms(raw: &str) -> String {
 /// rebuilding the expression is the real fix; declining the stream meanwhile
 /// restores the pre-#1433 answer instead of an inverted one. `OR` stays,
 /// because the expander reproduces it faithfully.
+/// Quoted queries also stay on the primary stream: extracting each CJK run
+/// independently would discard the phrase's order and adjacency constraints.
 ///
 /// A leading `title:` / `body:` qualifier is carried onto the run's phrase.
 /// This stream is auxiliary — callers UNION it into the primary stream — so a
@@ -252,14 +278,22 @@ pub(crate) fn cjk_index_terms(raw: &str) -> String {
 #[must_use]
 pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
     let bounded = bounded_query_text(raw);
-    if bounded
-        .split_whitespace()
-        .any(|t| matches!(t, "AND" | "NOT" | "NEAR"))
+    if bounded.contains('"')
+        || bounded
+            .split_whitespace()
+            .any(|t| matches!(t, "AND" | "NOT" | "NEAR"))
     {
         return None;
     }
     let mut phrases = Vec::new();
+    let mut arabic_terms = Vec::new();
+    let mut ascii_digit_phrases = Vec::new();
+    let mut has_arabic_query = false;
     for token in bounded.split_whitespace() {
+        // Grouping must not turn `(title:term)` into an unqualified match.
+        // Like prepare_fts5_token, peel opening parentheses before the column:
+        // https://www.sqlite.org/fts5.html#fts5_column_filters
+        let token = token.trim_start_matches('(');
         let (column, text) = match token.split_once(':') {
             Some((column @ ("title" | "body"), text)) => (Some(column), text),
             _ => (None, token),
@@ -273,8 +307,122 @@ pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
             }
         }
         append_cjk_query(&mut phrases, &mut run, column);
+
+        let prefix = column.map_or_else(String::new, |c| format!("{c}:"));
+        let mut ascii_digits = Vec::new();
+        append_arabic_terms(text, &mut arabic_terms, Some(&mut ascii_digits));
+        if !arabic_terms.is_empty() {
+            has_arabic_query = true;
+            for norm in arabic_terms.drain(..) {
+                phrases.push(format!("{prefix}\"{norm}\""));
+            }
+        }
+        for digits in ascii_digits {
+            ascii_digit_phrases.push(format!("{prefix}\"{digits}\""));
+        }
+    }
+    if has_arabic_query {
+        phrases.extend(ascii_digit_phrases);
     }
     (!phrases.is_empty()).then(|| phrases.join(" OR "))
+}
+
+fn is_arabic_block(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0600..=0x06FF
+            | 0x0750..=0x077F
+            | 0x08A0..=0x08FF
+            | 0xFB50..=0xFDFF
+            | 0xFE70..=0xFEFF
+    )
+}
+
+fn is_arabic_ignorable(ch: char) -> bool {
+    matches!(
+        ch,
+        // Arabic Tashkeel (harakat), Tatweel (kashida), and BiDi controls
+        '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}'
+            | '\u{0640}'
+            | '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn is_arabic_or_indic_digit(ch: char) -> bool {
+    ch != '\u{0640}' && ch.is_alphanumeric() && is_arabic_block(ch)
+}
+
+fn is_arabic_run_char(ch: char) -> bool {
+    is_arabic_ignorable(ch) || (ch.is_alphanumeric() && !is_cjk(ch))
+}
+
+fn normalize_arabic_char(ch: char) -> Option<char> {
+    if is_arabic_ignorable(ch) {
+        return None;
+    }
+    match ch {
+        // Normalize Alef variants to bare Alef
+        'أ' | 'إ' | 'آ' | 'ٱ' => Some('ا'),
+        // Normalize Alef Maksura to Yeh, Teh Marbuta to Heh, Hamza carriers
+        'ى' | 'ئ' => Some('ي'),
+        'ة' => Some('ه'),
+        'ؤ' => Some('و'),
+        // Convert Eastern Arabic-Indic (٠-٩) and Extended Arabic-Indic (۰-۹) digits to ASCII
+        '\u{0660}'..='\u{0669}' => {
+            let d = (ch as u32) - 0x0660;
+            Some(char::from_u32(u32::from(b'0') + d).unwrap_or(ch))
+        }
+        '\u{06F0}'..='\u{06F9}' => {
+            let d = (ch as u32) - 0x06F0;
+            Some(char::from_u32(u32::from(b'0') + d).unwrap_or(ch))
+        }
+        c if c.is_alphanumeric() => Some(c),
+        _ => None,
+    }
+}
+
+fn append_arabic_terms(
+    text: &str,
+    terms: &mut Vec<String>,
+    mut ascii_digits: Option<&mut Vec<String>>,
+) {
+    let mut buf = String::new();
+    let mut has_arabic = false;
+
+    let flush = |buf: &mut String,
+                 has_arabic: &mut bool,
+                 terms: &mut Vec<String>,
+                 ascii_digits: &mut Option<&mut Vec<String>>| {
+        if !buf.is_empty() {
+            if *has_arabic {
+                terms.push(std::mem::take(buf));
+            } else if let Some(digits) = ascii_digits.as_deref_mut()
+                && buf.bytes().all(|b| b.is_ascii_digit())
+            {
+                digits.push(std::mem::take(buf));
+            } else {
+                buf.clear();
+            }
+        }
+        *has_arabic = false;
+    };
+
+    for ch in text.chars() {
+        if is_arabic_run_char(ch) {
+            has_arabic |= is_arabic_or_indic_digit(ch);
+            if let Some(norm) = normalize_arabic_char(ch) {
+                buf.push(norm);
+            }
+        } else {
+            flush(&mut buf, &mut has_arabic, terms, &mut ascii_digits);
+        }
+    }
+    flush(&mut buf, &mut has_arabic, terms, &mut ascii_digits);
 }
 
 fn append_cjk_terms(terms: &mut Vec<String>, run: &mut Vec<char>) {
@@ -304,7 +452,7 @@ fn append_cjk_query(phrases: &mut Vec<String>, run: &mut Vec<char>, column: Opti
     run.clear();
 }
 
-fn is_cjk(ch: char) -> bool {
+pub(crate) fn is_cjk(ch: char) -> bool {
     ch.is_alphanumeric()
         && matches!(
         ch as u32,
@@ -373,7 +521,10 @@ fn fts5_query_parses(query: &str) -> bool {
         static PROBE: Option<rusqlite::Connection> = {
             let conn = rusqlite::Connection::open_in_memory().ok();
             if let Some(c) = &conn
-                && c.execute_batch("CREATE VIRTUAL TABLE fts_probe USING fts5(title, body)")
+                && c.execute_batch(
+                    "CREATE VIRTUAL TABLE fts_probe \
+                     USING fts5(title, body, title_parts, body_parts)",
+                )
                     .is_err()
             {
                 None
@@ -419,25 +570,44 @@ fn prepare_fts5_token(token: &str) -> Vec<String> {
     }
 
     // A known column filter keeps its column when its term needs quoting:
-    // `title:ai-memory` becomes `title:("ai-memory" OR "ai memory")`, not a
-    // quoted phrase that also searches for the literal word `title`.
-    // A second colon in the term (`title:10:30`) needs that same quoting:
-    // left bare, FTS5 reads the inner `10` as a column name and rejects the
-    // whole expression, so the query degrades to the bag of words — which
-    // drops the filter and searches every column for the word `title`.
-    if !token.contains('"')
-        && let Some((column, term)) = token.split_once(':')
-        && matches!(column, "title" | "body")
+    // `title:ai-memory` becomes `{title title_parts}:("ai-memory" OR "ai
+    // memory")`, not a quoted phrase that also searches for the literal word
+    // `title`. A second colon in the term (`title:10:30`) needs that same
+    // quoting: left bare, FTS5 reads the inner `10` as a column name and
+    // rejects the whole expression, so the query degrades to the bag of words
+    // — which drops the filter and searches every column for the word `title`.
+    if let Some((column, term)) = token.split_once(':')
+        && let Some(columns) = content_column_set(column)
         && !term.is_empty()
-        && (should_quote_fts5_token(term) || term.contains(':'))
     {
-        return vec![format!("{column}:{}", quote_fts5_token(term))];
+        let term = if !token.contains('"') && (should_quote_fts5_token(term) || term.contains(':'))
+        {
+            quote_fts5_token(term)
+        } else {
+            term.to_owned()
+        };
+        return vec![format!("{columns}:{term}")];
     }
 
     if should_quote_fts5_token(token) {
         vec![quote_fts5_token(token)]
     } else {
         vec![token.to_string()]
+    }
+}
+
+/// The FTS5 column set a user-facing `title:` / `body:` filter searches.
+///
+/// Since V100 (#2013) each content column has a `_parts` twin that indexes
+/// the same text with `-` and `_` turned into spaces. A filter naming only the
+/// original column would miss the parts of a hyphenated word there, so
+/// `title:gateway` would not find a `my-payment-gateway` title that a bare
+/// `gateway` finds. Both `pages_fts` and `observations_fts` carry the twins.
+fn content_column_set(column: &str) -> Option<&'static str> {
+    match column {
+        "title" => Some("{title title_parts}"),
+        "body" => Some("{body body_parts}"),
+        _ => None,
     }
 }
 
@@ -449,7 +619,8 @@ fn has_unknown_bare_column(token: &str) -> bool {
 }
 
 fn should_quote_fts5_token(token: &str) -> bool {
-    if token.starts_with('"') && token.ends_with('"') {
+    let phrase = token.strip_suffix('*').unwrap_or(token);
+    if phrase.starts_with('"') && phrase.ends_with('"') {
         return false;
     }
     // Quote any token carrying ASCII punctuation so FTS5 treats it as a literal
@@ -472,11 +643,11 @@ fn quote_fts5_token(token: &str) -> String {
     // Otherwise emit BOTH the whole token and a punctuation-stripped sub-token
     // phrase, OR'd, because the content tokenizer and the path index disagree
     // on punctuation:
-    //   tokenize = "unicode61 remove_diacritics 2 tokenchars '/_-'"
-    // keeps `/ _ -` INSIDE tokens (so a body mention of `ai-memory` indexes as
+    //   tokenize = "unicode61 remove_diacritics 2 tokenchars '_-'"
+    // keeps `_ -` INSIDE tokens (so a body mention of `ai-memory` indexes as
     // the single token `ai-memory`), while `ops::path_search_text` pre-expands
     // `/ . - _` to spaces in the path index (so a path `ui-refresh-…` indexes
-    // the sub-tokens `ui`, `refresh`, …). `.` is a separator either way.
+    // the sub-tokens `ui`, `refresh`, …). `/` and `.` are separators either way.
     // Neither form alone matches both: `"ai-memory"` matches the content token
     // but not the split path index; `"ai memory"` matches the path but not the
     // content token. OR-ing the two makes a search for `ai-memory` / `ui-refresh`
@@ -484,6 +655,12 @@ fn quote_fts5_token(token: &str) -> String {
     // punctuation that would otherwise be FTS5 query grammar — the original
     // `current.md` → `syntax error` bug.) With no punctuation the two coincide
     // and we emit a single phrase.
+    //
+    // Since V100 (#2013) the content index carries both surfaces too: the
+    // `*_parts` generated columns hold `-`/`_` turned into spaces, so `"ai
+    // memory"` also reaches a body that writes `ai-memory`, and a search for
+    // one part (`alpha`) reaches `zebrafinch-marker-alpha`. The OR below stays
+    // as is — it now hits on either column instead of only on the path index.
     //
     // A trailing `*` is the FTS5 prefix operator. Inside a quoted string it is
     // only a separator, so it moves outside each closing quote instead:
@@ -557,6 +734,8 @@ mod tests {
         assert_eq!(prepare_cjk_fts5_query("東京 NOT 大阪"), None);
         assert_eq!(prepare_cjk_fts5_query("東京 AND 大阪"), None);
         assert_eq!(prepare_cjk_fts5_query("東京 NEAR 大阪"), None);
+        assert_eq!(prepare_cjk_fts5_query("\"東京 大阪\""), None);
+        assert_eq!(prepare_cjk_fts5_query("title:\"東京 大阪\""), None);
         // Control: `OR` is the one operator the run expander reproduces, so
         // the auxiliary stream still runs for it — and a lowercase `not` is
         // not FTS5 syntax, so it must not suppress the stream either.
@@ -571,9 +750,22 @@ mod tests {
         let title = prepare_cjk_fts5_query("title:支付服务").unwrap();
         assert_eq!(title, "title:\"支付 付服 服务\"");
         assert_parses(&title);
+        for query in ["(title:支付服务)", "((title:支付服务))"] {
+            let grouped = prepare_cjk_fts5_query(query).unwrap();
+            assert_eq!(grouped, title, "query={query}");
+            assert_parses(&grouped);
+        }
         let body = prepare_cjk_fts5_query("body:支付服务").unwrap();
         assert_eq!(body, "body:\"支付 付服 服务\"");
         assert_parses(&body);
+        for query in ["(body:支付服务)", "((body:支付服务))"] {
+            let grouped = prepare_cjk_fts5_query(query).unwrap();
+            assert_eq!(grouped, body, "query={query}");
+            assert_parses(&grouped);
+        }
+        let alternatives = prepare_cjk_fts5_query("((title:支付服务) OR (body:支付服务))").unwrap();
+        assert_eq!(alternatives, format!("{title} OR {body}"));
+        assert_parses(&alternatives);
         let single = prepare_cjk_fts5_query("title:支").unwrap();
         assert_eq!(single, "title:\"支\"");
         assert_parses(&single);
@@ -613,12 +805,48 @@ mod tests {
         assert_parses(&query);
     }
 
+    #[test]
+    fn arabic_index_and_queries_split_on_punctuation_and_preserve_latin_guard() {
+        assert_eq!(cjk_index_terms("إدارة/المعرفة"), "اداره المعرفه");
+        assert_eq!(cjk_index_terms("العربية،الإنجليزية"), "العربيه الانجليزيه");
+        assert_eq!(cjk_index_terms("أحمد-المنصور"), "احمد المنصور");
+        assert_eq!(cjk_index_terms("plain latin 2026"), "");
+        assert_eq!(cjk_index_terms("hello؟ worldـ"), "");
+
+        let slash = prepare_cjk_fts5_query("إدارة/المعرفة").unwrap();
+        assert_eq!(slash, "\"اداره\" OR \"المعرفه\"");
+        assert_parses(&slash);
+
+        let comma = prepare_cjk_fts5_query("العربية،الإنجليزية").unwrap();
+        assert_eq!(comma, "\"العربيه\" OR \"الانجليزيه\"");
+        assert_parses(&comma);
+
+        let hyphen = prepare_cjk_fts5_query("title:أحمد-المنصور").unwrap();
+        assert_eq!(hyphen, "title:\"احمد\" OR title:\"المنصور\"");
+        assert_parses(&hyphen);
+
+        // Latin/ASCII-only queries (including digits) stay None so no extra
+        // sidecar SQL runs on the common path.
+        assert_eq!(prepare_cjk_fts5_query("latin 2026"), None);
+        assert_eq!(prepare_cjk_fts5_query("2026"), None);
+
+        // Eastern/Extended Arabic-Indic digits normalize to ASCII digits, and
+        // ASCII digits alongside an Arabic query are also carried.
+        assert_eq!(prepare_cjk_fts5_query("٢٠٢٦"), Some("\"2026\"".to_string()));
+        assert_eq!(prepare_cjk_fts5_query("۲۰۲۶"), Some("\"2026\"".to_string()));
+        let mixed = prepare_cjk_fts5_query("ادارة 2026").unwrap();
+        assert_eq!(mixed, "\"اداره\" OR \"2026\"");
+        assert_parses(&mixed);
+    }
+
     /// The engine, not this module, is the judge of validity: every
     /// prepared query must MATCH without error on a real FTS5 table.
     fn assert_parses(prepared: &str) {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE VIRTUAL TABLE t USING fts5(title, body)")
-            .unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE t USING fts5(title, body, title_parts, body_parts)",
+        )
+        .unwrap();
         let res = conn.query_row(
             "SELECT count(*) FROM t WHERE t MATCH ?1",
             [prepared],
@@ -732,13 +960,13 @@ mod tests {
     fn deliberate_well_formed_syntax_is_preserved() {
         let prepared = prepare_fts5_query("title:handoff OR body:deploy");
         assert_parses(&prepared);
-        assert_eq!(prepared, "title:handoff OR body:deploy");
-        // Quoted phrases were re-tokenized into escaped-quote form long
-        // before the validation fallback existed; the contract here is
-        // "still valid FTS5 with AND preserved", not byte identity.
+        assert_eq!(
+            prepared,
+            "{title title_parts}:handoff OR {body body_parts}:deploy"
+        );
         let phrase = prepare_fts5_query("\"exact phrase\" AND deploy");
         assert_parses(&phrase);
-        assert!(phrase.contains(" AND deploy"), "{phrase}");
+        assert_eq!(phrase, "\"exact phrase\" AND deploy");
     }
 
     #[test]
@@ -888,16 +1116,25 @@ mod tests {
     /// A query containing a quoted phrase is treated as explicit FTS5
     /// syntax — `"exact phrase" baz` must not become
     /// `"exact" OR "phrase" OR baz` (which destroys the phrase semantics).
-    /// The exact assertion is "space-joined, not OR-joined"; what the
-    /// individual tokens look like after `prepare_fts5_token` is a
-    /// separate concern (and unchanged from pre-#58 behaviour).
     #[test]
     fn quoted_phrase_query_is_not_or_joined() {
         let q = prepare_fts5_query("\"exact phrase\" baz");
-        assert!(
-            !q.contains(" OR "),
-            "explicit quoted-phrase query must not get OR-joined; got {q}"
-        );
+        assert_eq!(q, "\"exact phrase\" baz");
+    }
+
+    #[test]
+    fn quoted_phrases_keep_filters_groups_escapes_and_prefixes() {
+        for (raw, expected) in [
+            ("title:\"alpha beta\"", "{title title_parts}:\"alpha beta\""),
+            ("body:\"alpha beta\"*", "{body body_parts}:\"alpha beta\"*"),
+            ("(\"alpha beta\") OR gamma", "(\"alpha beta\") OR gamma"),
+            ("\"say \"\"hello\"\" now\"", "\"say \"\"hello\"\" now\""),
+            ("\"alpha beta\"*", "\"alpha beta\"*"),
+            ("\"alpha\tbeta\" gamma", "\"alpha\tbeta\" gamma"),
+        ] {
+            assert_eq!(prepare_fts5_query(raw), expected, "{raw}");
+            assert_parses(expected);
+        }
     }
 
     /// Same escape-hatch logic for parenthesised sub-expressions —
@@ -917,7 +1154,10 @@ mod tests {
 
     #[test]
     fn known_columns_are_preserved() {
-        assert_eq!(prepare_fts5_query("title:handoff"), "title:handoff");
+        assert_eq!(
+            prepare_fts5_query("title:handoff"),
+            "{title title_parts}:handoff"
+        );
     }
 
     /// A known column filter whose term carries punctuation keeps the filter
@@ -927,11 +1167,11 @@ mod tests {
     fn known_column_filter_survives_quoting_of_its_term() {
         assert_eq!(
             prepare_fts5_query("title:ai-memory"),
-            r#"title:("ai-memory" OR "ai memory")"#
+            r#"{title title_parts}:("ai-memory" OR "ai memory")"#
         );
         assert_eq!(
             prepare_fts5_query("body:current.md OR title:handoff"),
-            r#"body:("current.md" OR "current md") OR title:handoff"#
+            r#"{body body_parts}:("current.md" OR "current md") OR {title title_parts}:handoff"#
         );
         for raw in ["title:ai-memory", "body:a.b c", "title:-", "title:a:b"] {
             let prepared = prepare_fts5_query(raw);
@@ -951,7 +1191,7 @@ mod tests {
     fn known_column_filter_survives_a_second_colon_in_its_term() {
         assert_eq!(
             prepare_fts5_query("title:10:30"),
-            r#"title:("10:30" OR "10 30")"#
+            r#"{title title_parts}:("10:30" OR "10 30")"#
         );
         assert_parses(&prepare_fts5_query("title:10:30"));
     }
@@ -961,14 +1201,17 @@ mod tests {
     /// then searched as the literal word "title".
     #[test]
     fn grouped_known_column_filter_keeps_its_column() {
-        assert_eq!(prepare_fts5_query("(title:handoff)"), "(title:handoff)");
+        assert_eq!(
+            prepare_fts5_query("(title:handoff)"),
+            "({title title_parts}:handoff)"
+        );
         assert_eq!(
             prepare_fts5_query("(title:handoff OR body:deploy)"),
-            "(title:handoff OR body:deploy)"
+            "({title title_parts}:handoff OR {body body_parts}:deploy)"
         );
         assert_eq!(
             prepare_fts5_query("(title:ai-memory) AND deploy"),
-            r#"(title:("ai-memory" OR "ai memory")) AND deploy"#
+            r#"({title title_parts}:("ai-memory" OR "ai memory")) AND deploy"#
         );
         for raw in [
             "(title:handoff)",

@@ -15,8 +15,13 @@ use clap_complete::Shell;
 /// after the harness keeps the public no-delimiter UX and makes all existing
 /// wrapper-after-harness recovery (`--yolo`, `--fresh`, etc.) explicit in the
 /// run command rather than dependent on clap's option-name knowledge.
-pub(crate) fn parse_process() -> Cli {
-    try_parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+pub(crate) fn parse_process(env: &crate::config::RuntimeEnv) -> Cli {
+    let mut args = std::env::args_os().collect::<Vec<_>>();
+    delimit_run_native_args(&mut args);
+    let language =
+        crate::localization::language_hint(&args, env.var_os("AI_MEMORY_LANGUAGE").as_deref());
+    let i18n = ai_memory_core::i18n::Localizer::new(language);
+    try_parse_localized(args, &i18n).unwrap_or_else(|error| crate::localization::exit(error, &i18n))
 }
 
 pub(crate) fn try_parse_from<I, T>(args: I) -> Result<Cli, clap::Error>
@@ -26,7 +31,16 @@ where
 {
     let mut args = args.into_iter().map(Into::into).collect::<Vec<_>>();
     delimit_run_native_args(&mut args);
-    let matches = <Cli as clap::CommandFactory>::command().try_get_matches_from(args)?;
+    let language = crate::localization::language_hint(&args, None);
+    try_parse_localized(args, &ai_memory_core::i18n::Localizer::new(language))
+}
+
+fn try_parse_localized(
+    args: Vec<OsString>,
+    i18n: &ai_memory_core::i18n::Localizer,
+) -> Result<Cli, clap::Error> {
+    let command = <Cli as clap::CommandFactory>::command();
+    let matches = crate::localization::command(command, "root", i18n).try_get_matches_from(args)?;
     let mut cli = Cli::from_arg_matches(&matches)?;
     if let Command::Run(run) = &mut cli.command {
         // The value parser collapses every `claude*` spelling onto
@@ -49,11 +63,14 @@ fn delimit_run_native_args(args: &mut Vec<OsString>) {
         let Some(raw) = args.get(index).and_then(|arg| arg.to_str()) else {
             return;
         };
-        if matches!(raw, "--data-dir" | "--config") {
+        if matches!(raw, "--data-dir" | "--config" | "--language") {
             index += 2;
             continue;
         }
-        if raw.starts_with("--data-dir=") || raw.starts_with("--config=") {
+        if raw.starts_with("--data-dir=")
+            || raw.starts_with("--config=")
+            || raw.starts_with("--language=")
+        {
             index += 1;
             continue;
         }
@@ -63,6 +80,7 @@ fn delimit_run_native_args(args: &mut Vec<OsString>) {
         return;
     };
 
+    let value_flags = run_value_flags();
     index = run_index + 1;
     while index < args.len() {
         let Some(raw) = args[index].to_str() else {
@@ -71,20 +89,7 @@ fn delimit_run_native_args(args: &mut Vec<OsString>) {
         if raw == "--" {
             return;
         }
-        let key = raw.split_once('=').map_or(raw, |(key, _)| key);
-        let takes_separate_value = matches!(
-            key,
-            "--workspace"
-                | "--project"
-                | "--workstream"
-                | "--new"
-                | "--executable"
-                | "--profile"
-                | "--env"
-                | "--env-file"
-                | "--data-dir"
-                | "--config"
-        ) && !raw.contains('=');
+        let takes_separate_value = !raw.contains('=') && value_flags.iter().any(|flag| flag == raw);
         if takes_separate_value {
             index += 2;
             continue;
@@ -102,10 +107,31 @@ fn delimit_run_native_args(args: &mut Vec<OsString>) {
     }
 }
 
+/// The `--long` options of `run` (including the global ones) that take their
+/// value as the next token, read from the clap definition itself so a new
+/// value-taking flag can never be mistaken for the harness (#1998). An option
+/// with `require_equals` (`--jail`) takes its value only after `=`.
+fn run_value_flags() -> Vec<String> {
+    let root = <Cli as clap::CommandFactory>::command();
+    let run_args = root
+        .find_subcommand("run")
+        .map(|run| run.get_arguments().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    root.get_arguments()
+        .cloned()
+        .chain(run_args)
+        .filter(|arg| arg.get_action().takes_values() && !arg.is_require_equals_set())
+        .filter_map(|arg| arg.get_long().map(|long| format!("--{long}")))
+        .collect()
+}
+
 /// Top-level CLI for the `ai-memory` binary.
 #[derive(Debug, Parser)]
 #[command(name = "ai-memory", version, about, long_about = None)]
 pub struct Cli {
+    /// Language for human output (en or pt-BR).
+    #[arg(long, global = true)]
+    pub language: Option<ai_memory_core::i18n::Language>,
     /// Override the data directory.
     ///
     /// Defaults to a platform path under `dirs::data_local_dir()`. The
@@ -192,6 +218,10 @@ pub enum Command {
     /// Accepts either `--path` (exact path) or a positional query that
     /// searches FTS5 and fetches the top matching page.
     ReadPage(ReadPageArgs),
+    /// Call one MCP tool of the configured server from the shell, or list the
+    /// tools and their input schemas when no tool is named. For agents that
+    /// cannot load MCP.
+    Call(CallArgs),
     /// Write or update a wiki page atomically (also indexes it in the store).
     WritePage(WritePageArgs),
     /// Delete a single wiki page. The server routes scope resolution
@@ -352,6 +382,11 @@ pub enum Command {
     /// Useful after renaming the project's directory on disk so the hook
     /// router keeps writing into the same logical project.
     RenameProject(RenameProjectArgs),
+    /// Join a checkout split in two by its git remote's arrival: move the
+    /// empty remote-named project's repository identity onto the project that
+    /// holds the sessions, and keep the empty one under an archive name.
+    /// Nothing is deleted.
+    RepairSplit(RepairSplitArgs),
     /// Move a project into another workspace. A fresh destination is a
     /// lossless TRUE MOVE (re-stamp workspace_id, keep project_id, rename the
     /// dir) — sessions/observations/handoffs and history all survive. A
@@ -359,6 +394,9 @@ pub enum Command {
     /// copy+purge (only durable pages migrate, source purged). Either way the
     /// operation is irreversible — requires `--confirm`.
     MoveProject(MoveProjectArgs),
+    /// Losslessly merge one project into another inside the same workspace.
+    /// Without `--confirm`, prints an exact server-side dry run.
+    MergeProject(MergeProjectArgs),
     /// Move one session (or every session of a project) to another project,
     /// re-stamping its observations, handoffs, consolidation jobs and its
     /// `sessions/<id>.md` page in one transaction. Without `--confirm` it
@@ -374,6 +412,9 @@ pub enum Command {
     /// installs keep using the shell wrapper's `upgrade` (image pull);
     /// package-managed installs (Homebrew, AUR, …) are refused.
     Upgrade(UpgradeArgs),
+    /// Re-render installed hooks from the replacement binary during upgrade.
+    #[command(hide = true, name = "upgrade-refresh-hooks")]
+    UpgradeRefreshHooks,
     /// Manage optional upstream LLM provider authentication.
     Auth(AuthArgs),
     /// Manage human users and their project grants. All subcommands
@@ -392,8 +433,8 @@ pub enum Command {
     /// file. Requires the root bearer token on a multi-user server.
     Profile(ProfileArgs),
     /// Manage local server profiles, which a repository's `.ai-memory.toml`
-    /// selects with `server = "<name>"` to route its hook capture to a
-    /// different ai-memory server.
+    /// selects with `server = "<name>"` to route its hook capture, and the
+    /// project-scoped commands run there, to a different ai-memory server.
     Server(ServerArgs),
     /// Print a shell-completion script to stdout. Generated from this
     /// binary's own command tree, so it never drifts from the real CLI
@@ -411,30 +452,39 @@ pub struct RunArgs {
     #[arg(long)]
     pub workspace: Option<String>,
     /// Project override. Defaults to the current repository project.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "project_id")]
     pub project: Option<String>,
+    /// Select an existing project by ID and remember it for this checkout.
+    /// Requires a server supporting managed project-ID selection.
+    #[arg(long, conflicts_with = "project")]
+    pub project_id: Option<ai_memory_core::ProjectId>,
     /// Select an existing named workstream instead of the current one.
     #[arg(long, conflicts_with = "new_workstream")]
     pub workstream: Option<String>,
     /// Create and select a fresh named workstream.
     #[arg(long = "new", conflicts_with = "workstream")]
     pub new_workstream: Option<String>,
+    /// With `--workstream NAME`: create NAME as `--new NAME` would when it does
+    /// not exist yet, instead of failing. An existing NAME resumes as usual.
+    #[arg(
+        long = "or-new",
+        requires = "workstream",
+        conflicts_with = "new_workstream"
+    )]
+    pub or_new: bool,
     /// Override the native harness executable path.
     #[arg(long)]
     pub executable: Option<PathBuf>,
     /// Disable native permission prompts using the selected harness's
-    /// equivalent dangerous-mode option.
+    /// equivalent dangerous-mode option; for Claude also force
+    /// `bypassPermissions` over a settings `defaultMode`.
     #[arg(long)]
     pub yolo: bool,
-    /// Everything `--yolo` does, plus — for Claude — forcing
-    /// `bypassPermissions` via `--settings` over any settings `defaultMode`.
-    /// Claude still honors your own explicit `ask` rules in every mode. For
-    /// every other harness it is interchangeable with `--yolo`; passing both
-    /// is redundant but fine. Off by default; `[claude_true_yolo]` in
-    /// config.toml applies the same Claude extra to an explicit `--yolo`
-    /// launch. Best paired with ai-jail — see
-    /// `docs/design-yolo-safety-ai-jail.md`.
-    #[arg(long = "true-yolo")]
+    /// Deprecated alias of `--yolo`
+    // Hidden: one `--yolo` now does what `--true-yolo` did (for Claude it also
+    // forces `bypassPermissions`). Kept so 3.4.x aliases, scripts and printed
+    // next-run lines, and a jail re-exec of such a launch, keep working.
+    #[arg(long = "true-yolo", hide = true)]
     pub true_yolo: bool,
     /// Re-run this session inside ai-jail without asking. Bare `--jail` uses
     /// the smart defaults (credentials present on this host, SSH for an SSH
@@ -460,6 +510,14 @@ pub struct RunArgs {
     /// `--yolo` warning itself still shows).
     #[arg(long)]
     pub no_jail: bool,
+    /// Mount this folder read-only inside ai-jail (repeatable), e.g. a
+    /// sibling project to study. Refuses your home, credential folders and
+    /// ai-memory's data dir. Needs a jailed run; ignored inside ai-jail.
+    #[arg(long = "jail-map", value_name = "DIR")]
+    pub jail_map: Vec<PathBuf>,
+    /// Like `--jail-map`, but read-write, so the agent can change it.
+    #[arg(long = "jail-rw-map", value_name = "DIR")]
+    pub jail_rw_map: Vec<PathBuf>,
     /// Start a new native session in the selected workstream instead of
     /// resuming or adopting an existing harness session.
     #[arg(long)]
@@ -476,6 +534,11 @@ pub struct RunArgs {
     /// `AI_MEMORY_RUN_AUTOWIRE=false`) to launch without touching harness config.
     #[arg(long)]
     pub no_autowire: bool,
+    /// Return to the shell after the harness exits without offering the
+    /// switch/rerun menu. Also set with `[run] exit_prompt = false` in
+    /// config.toml or `AI_MEMORY_RUN_EXIT_PROMPT=false`.
+    #[arg(long)]
+    pub no_exit_prompt: bool,
     /// Refuse to launch when the ai-memory server is unreachable, restoring
     /// the pre-degraded-launch fail-closed behavior. Without this flag an
     /// unreachable server downgrades the launch: the harness still starts
@@ -569,6 +632,9 @@ pub enum RunHarnessChoice {
     /// here the way `install-mcp --client copilot` does.
     #[value(name = "copilot", alias = "copilot-cli")]
     Copilot,
+    /// Google Gemini CLI (`gemini`).
+    #[value(name = "gemini", alias = "gemini-cli")]
+    Gemini,
 }
 
 /// Parses the `run` harness positional, additionally wildcarding every
@@ -658,8 +724,9 @@ pub struct ShowArgs {
     /// equivalent dangerous-mode option. Forwarded to `run`.
     #[arg(long)]
     pub yolo: bool,
-    /// Claude-only true-yolo (see `RunArgs::true_yolo`). Forwarded to `run`.
-    #[arg(long = "true-yolo")]
+    /// Deprecated alias of `--yolo`
+    // Hidden, like `RunArgs::true_yolo`. Forwarded to `run`.
+    #[arg(long = "true-yolo", hide = true)]
     pub true_yolo: bool,
     /// Start a new native session instead of resuming or adopting an existing
     /// harness session. Forwarded to `run`.
@@ -684,8 +751,9 @@ pub struct ContinueArgs {
     /// equivalent dangerous-mode option. Forwarded to `run`.
     #[arg(long)]
     pub yolo: bool,
-    /// Claude-only true-yolo (see `RunArgs::true_yolo`). Forwarded to `run`.
-    #[arg(long = "true-yolo")]
+    /// Deprecated alias of `--yolo`
+    // Hidden, like `RunArgs::true_yolo`. Forwarded to `run`.
+    #[arg(long = "true-yolo", hide = true)]
     pub true_yolo: bool,
     /// Start a new native session instead of resuming the linked one.
     /// Forwarded to `run`.
@@ -718,8 +786,9 @@ pub struct ResumeArgs {
     /// equivalent dangerous-mode option. Forwarded to `run`.
     #[arg(long)]
     pub yolo: bool,
-    /// Claude-only true-yolo (see `RunArgs::true_yolo`). Forwarded to `run`.
-    #[arg(long = "true-yolo")]
+    /// Deprecated alias of `--yolo`
+    // Hidden, like `RunArgs::true_yolo`. Forwarded to `run`.
+    #[arg(long = "true-yolo", hide = true)]
     pub true_yolo: bool,
     /// Start a new native session instead of resuming the linked one.
     /// Forwarded to `run`.
@@ -796,6 +865,12 @@ pub struct MessageSendArgs {
     /// Optional one-line subject.
     #[arg(long)]
     pub subject: Option<String>,
+    /// How the sender knows the claim.
+    #[arg(long, default_value = "unknown", value_parser = ["unknown", "measured", "reported", "inferred"])]
+    pub nature: String,
+    /// Supporting evidence. Required by the server for `--nature measured`.
+    #[arg(long)]
+    pub evidence: Option<String>,
     /// Message body. Omitted reads the full body from stdin.
     pub body: Option<String>,
     /// Sender workspace (defaults to the resolved scope).
@@ -832,6 +907,9 @@ pub struct MessageListArgs {
 /// Arguments for `message pop`.
 #[derive(Debug, Args)]
 pub struct MessagePopArgs {
+    /// Receive mail addressed to this harness (for example codex or claude-code).
+    #[arg(long)]
+    pub agent: Option<String>,
     /// Workspace to pop from (defaults to the resolved scope).
     #[arg(long)]
     pub workspace: Option<String>,
@@ -874,8 +952,11 @@ pub struct WorkstreamsArgs {
     #[arg(long)]
     pub workspace: Option<String>,
     /// Project override. Defaults to the current repository project.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "project_id")]
     pub project: Option<String>,
+    /// Select an existing project by ID instead of a name or cached binding.
+    #[arg(long, conflicts_with = "project")]
+    pub project_id: Option<ai_memory_core::ProjectId>,
     /// Maximum workstreams to return, current first then newest activity.
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u8).range(1..=100))]
     pub limit: u8,
@@ -946,9 +1027,13 @@ pub struct UserGrantArgs {
     /// The workspace the project lives in.
     #[arg(long, default_value = "default")]
     pub workspace: String,
-    /// The project, by name.
-    #[arg(long)]
-    pub project: String,
+    /// The project, by name. Required unless `--all-projects` is given.
+    #[arg(long, required_unless_present = "all_projects")]
+    pub project: Option<String>,
+    /// Grant every project of the workspace, present and future, instead of
+    /// one project. Never implied: leaving `--project` out is an error.
+    #[arg(long, conflicts_with = "project")]
+    pub all_projects: bool,
     /// `read` or `write`. Required: a level left unsaid is not guessed at.
     #[arg(long)]
     pub level: String,
@@ -963,9 +1048,13 @@ pub struct UserRevokeArgs {
     /// The workspace the project lives in.
     #[arg(long, default_value = "default")]
     pub workspace: String,
-    /// The project, by name.
-    #[arg(long)]
-    pub project: String,
+    /// The project, by name. Required unless `--all-projects` is given.
+    #[arg(long, required_unless_present = "all_projects")]
+    pub project: Option<String>,
+    /// Revoke the grant on the whole workspace instead of one project's.
+    /// Project grants the user holds inside the workspace stay in force.
+    #[arg(long, conflicts_with = "project")]
+    pub all_projects: bool,
 }
 
 /// Arguments for `user grants`.
@@ -1017,17 +1106,18 @@ pub enum ProfileCommand {
     Status(ProfileScopeArgs),
     /// List the profile's entries.
     List(ProfileScopeArgs),
-    /// Print one entry (`profile/` prefix optional).
+    /// Print one entry (`profile/` prefix and `.md` suffix optional).
     Show {
-        /// Entry path, e.g. `tools/pnpm.md`.
+        /// Entry path, e.g. `tools/pnpm` or `tools/pnpm.md`.
         path: String,
         #[command(flatten)]
         scope: ProfileScopeArgs,
     },
-    /// Remove one entry (`profile/` prefix optional). Git keeps its history,
-    /// and the harvester leaves the topic alone until you state it again.
+    /// Remove one entry (`profile/` prefix and `.md` suffix optional). Git
+    /// keeps its history, and the harvester leaves the topic alone until you
+    /// state it again.
     Forget {
-        /// Entry path, e.g. `tools/pnpm.md`.
+        /// Entry path, e.g. `tools/pnpm` or `tools/pnpm.md`.
         path: String,
         #[command(flatten)]
         scope: ProfileScopeArgs,
@@ -1140,11 +1230,13 @@ pub enum UserCommand {
     Enable(UserEnableArgs),
     /// Update display name, email, and/or role (`root` or `user`).
     Patch(UserPatchArgs),
-    /// Grant a user `read` or `write` on a project, or change the level they
-    /// hold (#708). Grants decide access to `restricted` projects; an `open`
-    /// project admits every user — see `ai-memory project access`.
+    /// Grant a user `read` or `write` on a project, or with `--all-projects`
+    /// on every project of a workspace, or change the level they hold (#708).
+    /// Grants decide access to `restricted` projects; an `open` project admits
+    /// every user — see `ai-memory project access`.
     Grant(UserGrantArgs),
-    /// Take away whatever a user holds on a project.
+    /// Take away whatever a user holds on a project, or with `--all-projects`
+    /// their grant on the whole workspace.
     Revoke(UserRevokeArgs),
     /// List grants: one user's with `--user`, else every grant on the server.
     Grants(UserGrantsArgs),
@@ -1663,6 +1755,25 @@ pub struct RenameProjectArgs {
     pub to: String,
 }
 
+/// Arguments for `repair-split`.
+#[derive(Debug, Args)]
+pub struct RepairSplitArgs {
+    /// Workspace name. Defaults to the nearest `.ai-memory.toml` marker's
+    /// `workspace`, else `default`.
+    #[arg(long)]
+    pub workspace: Option<String>,
+    /// The project that holds the checkout's sessions (UUID).
+    #[arg(long)]
+    pub project_id: String,
+    /// The empty project that holds the repository identity (UUID).
+    #[arg(long)]
+    pub from_project_id: String,
+    /// Name for the empty project when it held the remote-derived name.
+    /// Defaults to `<name>-split-<YYYYMMDD>`.
+    #[arg(long)]
+    pub archive_name: Option<String>,
+}
+
 /// Arguments for `move-project`.
 #[derive(Debug, Args)]
 pub struct MoveProjectArgs {
@@ -1703,6 +1814,39 @@ pub struct MoveProjectArgs {
     /// lands under a de-duplicated path).
     #[arg(long, value_parser = ["block", "overwrite", "duplicate"], default_value = "block")]
     pub on_conflict: String,
+    /// Allow the copy+purge merge when the destination workspace already holds
+    /// a project of the same name.
+    ///
+    /// That path is not a move: it copies the source's latest pages and
+    /// deletes the project with its sessions, observations, handoffs and older
+    /// page versions. Without this flag the server refuses and reports the
+    /// counts it would discard (#1713).
+    #[arg(long)]
+    pub allow_lossy_merge: bool,
+}
+
+/// Arguments for `merge-project`.
+#[derive(Debug, Args)]
+pub struct MergeProjectArgs {
+    /// Workspace containing both projects. Defaults to the nearest marker's
+    /// workspace, then `default`.
+    #[arg(long)]
+    pub workspace: Option<String>,
+    /// Source project name. Mutually exclusive with `--from-project-id`.
+    #[arg(long, conflicts_with = "from_project_id")]
+    pub from: Option<String>,
+    /// Source project UUID, for an ambiguous legacy name.
+    #[arg(long)]
+    pub from_project_id: Option<String>,
+    /// Target project name. Mutually exclusive with `--into-project-id`.
+    #[arg(long, conflicts_with = "into_project_id")]
+    pub into: Option<String>,
+    /// Target project UUID, for an ambiguous legacy name.
+    #[arg(long)]
+    pub into_project_id: Option<String>,
+    /// Apply the merge. Omit for an exact dry-run preview.
+    #[arg(long)]
+    pub confirm: bool,
 }
 
 /// Arguments for `move-session`.
@@ -1820,7 +1964,8 @@ pub enum InstallSkillsAgent {
     ClaudeCode,
     /// Cross-agent `.agents/skills` directory.
     Agents,
-    /// Devin's `.devin/skills` directory.
+    /// Devin's `.devin/skills` (project) or `~/.config/devin/skills` /
+    /// `%APPDATA%\devin\skills` (global) directory.
     Devin,
     /// Grok Build CLI's `.grok/skills` directory.
     Grok,
@@ -1834,6 +1979,9 @@ pub enum InstallSkillsAgent {
     /// `~/.gemini/antigravity-cli/skills` (CLI).
     #[value(alias = "antigravity-cli", alias = "agy")]
     Antigravity,
+    /// Tencent WorkBuddy's `.workbuddy/skills` directory.
+    #[value(name = "workbuddy", alias = "work-buddy")]
+    WorkBuddy,
     /// Install into both Claude Code and `.agents` skill directories.
     Both,
 }
@@ -2060,6 +2208,10 @@ pub struct SetupArgs {
     /// holds the write end, so the page goes away with the app.
     #[arg(long, requires = "web", hide = true)]
     pub stop_on_stdin_eof: bool,
+    /// Write the absolute, shell-quoted exe and data dir into the hook commands
+    /// that `setup` installs, instead of the `"$HOME/..."` form.
+    #[arg(long)]
+    pub absolute_paths: bool,
 }
 
 /// Arguments for `status`.
@@ -2258,6 +2410,27 @@ pub struct ReadPageArgs {
     pub json: bool,
 }
 
+/// Arguments for `call`.
+#[derive(Debug, Args)]
+pub struct CallArgs {
+    /// MCP tool name (e.g. `memory_query`). Omit to list the server's tools
+    /// with their input schemas.
+    pub tool: Option<String>,
+    /// The tool's arguments as one JSON object (e.g. '{"query":"wal mode"}').
+    /// A call that names no `workspace`, `project`, `project_id` or `global`
+    /// gets the current project's scope when the tool accepts one.
+    #[arg(value_parser = parse_json_object)]
+    pub arguments: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+fn parse_json_object(raw: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    match serde_json::from_str(raw) {
+        Ok(serde_json::Value::Object(object)) => Ok(object),
+        Ok(_) => Err("expected a JSON object".to_owned()),
+        Err(error) => Err(format!("invalid JSON: {error}")),
+    }
+}
+
 /// Arguments for `delete-page`.
 #[derive(Debug, Args)]
 pub struct DeletePageArgs {
@@ -2398,8 +2571,12 @@ pub struct RestorePageArgs {
     #[arg(long)]
     pub path: String,
     /// Git checkpoint/revision to restore from.
-    #[arg(long)]
-    pub from: String,
+    #[arg(long, conflicts_with = "page_id", required_unless_present = "page_id")]
+    pub from: Option<String>,
+    /// Retained page-version UUID to restore, including a version preserved by
+    /// `merge-project`. Mutually exclusive with `--from`.
+    #[arg(long, conflicts_with = "from", required_unless_present = "from")]
+    pub page_id: Option<String>,
     /// Workspace name. Defaults to the nearest `.ai-memory.toml` marker's
     /// `workspace`, else `default`.
     #[arg(long)]
@@ -2469,7 +2646,8 @@ pub enum AgentChoice {
     /// via the MCP `memory_handoff_accept` tool.
     Zero,
     /// Devin CLI — JSON-config hooks in
-    /// `~/.devin/hooks.v1.json` or `~/.devin/config.json` hooks key.
+    /// `~/.config/devin/config.json` (`%APPDATA%\devin\config.json` on Windows)
+    /// under the `"hooks"` key, or project-level `.devin/hooks.v1.json`.
     /// Native `ai-memory hook --event` integration using Devin-specific
     /// hook scripts. Devin consumes the handoff via
     /// `hookSpecificOutput.additionalContext` on `SessionStart`.
@@ -2512,7 +2690,8 @@ pub enum AgentChoice {
     #[value(alias = "zai")]
     Zcode,
     /// Hermes Agent (Nous Research) — lifecycle hooks declared in the `hooks:`
-    /// block of `~/.hermes/config.yaml`. Hermes runs each `command` through
+    /// block of the Hermes home's `config.yaml` (`$HERMES_HOME`, else
+    /// `%LOCALAPPDATA%\hermes` on Windows and `~/.hermes` elsewhere). Hermes runs each `command` through
     /// `shlex.split` with the event JSON on stdin and **no shell**, so
     /// ai-memory's native `hook` subcommand is invoked directly (exec form,
     /// like Zero and ZCode). ai-memory wires the tool events and the session
@@ -2522,7 +2701,7 @@ pub enum AgentChoice {
     /// including after resuming an old native session. When the community
     /// memory-provider plugin is installed under `$HERMES_HOME/plugins`, only
     /// the tool events are wired, since the plugin owns the rest.
-    /// `~/.hermes/config.yaml` is NOT written: it is YAML the installer would
+    /// That `config.yaml` is NOT written: it is YAML the installer would
     /// have to splice, and Hermes gates user hooks behind its own acceptance
     /// prompt (`hooks_auto_accept`), so `install-hooks --agent hermes` prints
     /// the ready-to-paste block.
@@ -2568,6 +2747,15 @@ pub enum AgentChoice {
     /// stdout (`hookSpecificOutput.additionalContext`) carries the handoff.
     #[value(name = "codebuddy", alias = "code-buddy")]
     CodeBuddy,
+    /// Tencent WorkBuddy (`workbuddy`) — lifecycle hooks merged into the
+    /// `hooks` key of `~/.workbuddy/settings.json`. WorkBuddy takes CodeBuddy's
+    /// Claude Code-shaped hook payloads on stdin, so each entry runs
+    /// ai-memory's native `hook` command directly; there is no script bundle.
+    /// SessionStart stdout (`hookSpecificOutput.additionalContext`) carries
+    /// the handoff. WorkBuddy fires no `SessionEnd`, so a finished session
+    /// closes with `ai-memory finalize-session --agent workbuddy`.
+    #[value(name = "workbuddy", alias = "work-buddy")]
+    WorkBuddy,
     /// IBM Bob IDE — lifecycle hooks merged into the `hooks` key of
     /// `~/.bob/settings/settings.json`. Bob sends Claude Code-shaped payloads
     /// and injects plain `SessionStart` stdout into the model context.
@@ -2598,6 +2786,10 @@ pub enum AgentChoice {
     /// Qwen's own `SessionEnd` closes the session.
     #[value(name = "qwen-code", alias = "qwen", alias = "qwencode")]
     QwenCode,
+    /// Qoder CLI and IDE — lifecycle hooks merged into the `hooks` key of
+    /// `~/.qoder/settings.json`. Qoder sends Claude Code-shaped JSON on stdin
+    /// and consumes `SessionStart` additional context.
+    Qoder,
 }
 
 impl AgentChoice {
@@ -2632,10 +2824,12 @@ impl AgentChoice {
             Self::Droid => AgentKind::Droid,
             Self::Muse => AgentKind::Muse,
             Self::CodeBuddy => AgentKind::CodeBuddy,
+            Self::WorkBuddy => AgentKind::WorkBuddy,
             Self::IbmBob => AgentKind::IbmBob,
             Self::Dsh => AgentKind::Dsh,
             Self::Cline => AgentKind::Cline,
             Self::QwenCode => AgentKind::QwenCode,
+            Self::Qoder => AgentKind::Qoder,
         }
     }
 
@@ -2658,9 +2852,11 @@ impl AgentChoice {
             | Self::Droid
             | Self::Muse
             | Self::CodeBuddy
+            | Self::WorkBuddy
             | Self::IbmBob
             | Self::Cline
             | Self::QwenCode => None,
+            Self::Qoder => None,
             _ => Some(self.kind().as_str()),
         }
     }
@@ -2831,7 +3027,7 @@ pub enum McpClient {
     /// entry schema is strict: unknown keys make it drop the server
     /// silently, so the generated entry carries nothing else.
     Zcode,
-    /// Devin CLI — `~/.devin/config.json`.
+    /// Devin CLI — `~/.config/devin/mcp_config.json` (`%APPDATA%\devin\mcp_config.json` on Windows).
     Devin,
     /// xAI Grok Build CLI — `~/.grok/config.toml` under
     /// `[mcp_servers.<name>]` with native HTTP `url` + `headers`.
@@ -2862,6 +3058,15 @@ pub enum McpClient {
     /// capture and `SessionStart` handoff delivery.
     #[value(name = "qwen-code", alias = "qwen", alias = "qwencode")]
     QwenCode,
+    /// Qoder CLI and IDE — user-level `~/.qoder/settings.json`, with a
+    /// stdio `ai-memory mcp-bridge --no-session-id` entry under `mcpServers`.
+    Qoder,
+    /// Tencent WorkBuddy (`workbuddy`) — user-level `~/.workbuddy/mcp.json`,
+    /// servers under the root `mcpServers` map with `type: "http"` + `url`
+    /// and an optional `headers` bearer, the shape Claude Code uses. Pair
+    /// with `install-hooks --agent workbuddy` for lifecycle capture.
+    #[value(name = "workbuddy", alias = "work-buddy")]
+    WorkBuddy,
     /// GitHub Copilot CLI — `$COPILOT_HOME/mcp-config.json` (default
     /// `~/.copilot/mcp-config.json`), servers under the root `mcpServers` map
     /// with `type: "http"` + `url` + optional `headers` (#1040). Pair with
@@ -2928,8 +3133,8 @@ pub enum McpClient {
     /// installed separately with `install-hooks --agent dsh`.
     #[value(alias = "deepseek-harness", alias = "deepseek_harness")]
     Dsh,
-    /// Hermes Agent (Nous Research) — the `mcp_servers:` map of
-    /// `~/.hermes/config.yaml`. Print-only (--apply is refused): ai-memory has
+    /// Hermes Agent (Nous Research) — the `mcp_servers:` map of the Hermes
+    /// home's `config.yaml`. Print-only (--apply is refused): ai-memory has
     /// no YAML editor for that file, which the operator also edits. The entry
     /// is a stdio `ai-memory mcp-bridge --no-session-id`, so it carries no
     /// token. Lifecycle capture is installed separately with `install-hooks
@@ -2972,6 +3177,8 @@ pub enum LlmProviderChoice {
     Openai,
     /// Google Gemini (Generative Language API).
     Gemini,
+    /// Google Gemini through Vertex AI (Google Cloud billing, `gcloud` credentials).
+    Vertex,
     /// OpenAI-compatible local (Ollama, vLLM, LM Studio).
     OpenaiCompat,
     /// OpenAI ChatGPT/Codex OAuth backend.
@@ -3188,15 +3395,29 @@ pub struct PendingWriteRejectArgs {
 /// Arguments for `llm-test`.
 #[derive(Debug, Args)]
 pub struct LlmTestArgs {
+    /// Probe the server's own configured provider instead of building one
+    /// from this shell's environment.
+    ///
+    /// The retry hint the server and `/web` print uses this form: a server in
+    /// a container or on another host holds the keys, so a client-side
+    /// `llm-test` fails while the server is healthy (#1639). Takes no
+    /// `--provider`/`--model`/`--prompt`/`--base-url`/`--api-key`: the probe
+    /// runs what the server is configured with, and a client cannot point it
+    /// at another URL or hand it a key.
+    #[arg(
+        long,
+        conflicts_with_all = ["provider", "model", "prompt", "structured", "base_url", "api_key"]
+    )]
+    pub server: bool,
     /// Provider to test.
-    #[arg(long, value_enum)]
-    pub provider: LlmProviderChoice,
+    #[arg(long, value_enum, required_unless_present = "server")]
+    pub provider: Option<LlmProviderChoice>,
     /// Model identifier (e.g. `claude-haiku-4-5`, `gpt-5.4-mini`, `llama3.1:8b`).
-    #[arg(long)]
-    pub model: String,
+    #[arg(long, required_unless_present = "server")]
+    pub model: Option<String>,
     /// Prompt to send.
-    #[arg(long)]
-    pub prompt: String,
+    #[arg(long, required_unless_present = "server")]
+    pub prompt: Option<String>,
     /// Request a small JSON-schema response instead of plain text.
     #[arg(long)]
     pub structured: bool,
@@ -3273,15 +3494,8 @@ pub struct HookArgs {
     #[arg(long, default_value = "")]
     pub server_url: String,
     /// Optional bearer token (`Authorization: Bearer <token>`).
-    #[arg(long, env = "AI_MEMORY_AUTH_TOKEN", hide_env_values = true)]
+    #[arg(long, hide_env_values = true)]
     pub auth_token: Option<String>,
-    /// Read the bearer token from a process-only file or pipe path.
-    #[arg(long, env = "AI_MEMORY_AUTH_TOKEN_FILE", conflicts_with = "auth_token")]
-    pub auth_token_file: Option<PathBuf>,
-    /// Optional deployment pool identity. When set, the identity is persisted
-    /// with the event and must match the pool-specific drainer.
-    #[arg(long, env = "AI_MEMORY_HOOK_POOL")]
-    pub pool_id: Option<String>,
     /// Default project strategy baked in by `install-hooks
     /// --project-strategy`. Applies only when a `.ai-memory.toml`
     /// marker does not pin its own `project_strategy`.
@@ -3303,34 +3517,23 @@ pub struct HookArgs {
     /// `capture_assistant`. No effect on other events (#196).
     #[arg(long)]
     pub capture_assistant: bool,
+    /// Fail closed unless this repository resolves to exactly this server
+    /// profile. A generated plugin that forwards a server-profile repository to
+    /// the native hook (rather than dropping it) passes the profile name it
+    /// read from the marker here; the native hook re-resolves the route from the
+    /// cwd and, if it is not exactly this profile, emits nothing rather than
+    /// delivering to the install default or a different profile (#2122, #992). A
+    /// value is a validated profile name, never a token.
+    #[arg(long)]
+    pub expected_profile: Option<String>,
 }
 
 /// Arguments for hidden `hook-drain`.
 #[derive(Debug, Args)]
 pub struct HookDrainArgs {
-    /// Trusted base URL. Queued URLs supply only the hook query, never the destination.
-    #[arg(
-        long,
-        env = "AI_MEMORY_SERVER_URL",
-        default_value_t = crate::config::DEFAULT_SERVER_URL.to_string()
-    )]
-    pub server_url: String,
-    /// Runtime-only static bearer. Never serialized into the spool or command arguments.
-    #[arg(long, env = "AI_MEMORY_AUTH_TOKEN", hide_env_values = true)]
-    pub auth_token: Option<String>,
-    /// Read the bearer token from a process-only file or pipe path.
-    #[arg(
-        long,
-        env = "AI_MEMORY_AUTH_TOKEN_FILE",
-        conflicts_with_all = ["auth_token", "auth_token_stdin"]
-    )]
-    pub auth_token_file: Option<PathBuf>,
-    /// Read the bearer token from stdin. Reserved for the detached drainer.
-    #[arg(long, hide = true, conflicts_with = "auth_token")]
+    /// Read the transient bearer from stdin, used only by the detached drainer.
+    #[arg(long, hide = true)]
     pub auth_token_stdin: bool,
-    /// Pool identity accepted by this drainer. Entries from another pool stay queued.
-    #[arg(long, env = "AI_MEMORY_HOOK_POOL")]
-    pub pool_id: Option<String>,
 }
 
 /// Arguments for hidden `service-host`.
@@ -3456,6 +3659,11 @@ pub struct InstallHooksArgs {
     /// `PI_PROFILE`; `default` selects the default profile.
     #[arg(long)]
     pub profile: Option<String>,
+    /// Write the absolute, shell-quoted exe and data dir into hook commands
+    /// instead of the `"$HOME/..."` form. `AI_MEMORY_HOOK_ABSOLUTE_PATHS=1`
+    /// opts out the same way.
+    #[arg(long)]
+    pub absolute_paths: bool,
 }
 
 /// Arguments for `install-mcp`.
@@ -3530,35 +3738,79 @@ pub struct InstallMcpArgs {
 /// Arguments for the internal stdio-to-HTTP MCP bridge.
 #[derive(Debug, Clone, Args)]
 pub struct McpBridgeArgs {
-    /// Never forward an inherited lifecycle session identity.
-    #[arg(long)]
-    pub no_session_id: bool,
-    /// Harness whose lifecycle session identity is forwarded.
-    #[arg(long, value_enum, default_value_t = BridgeAgent::ClaudeCode)]
-    pub agent: BridgeAgent,
     /// Remote ai-memory base URL or full `/mcp` endpoint.
     #[arg(long)]
     pub server_url: Option<String>,
-    /// Workspace that every scope-capable MCP request must target. Must be
-    /// supplied together with `--project`.
-    #[arg(long)]
+    /// Pin every scoped tool call to this workspace and project.
+    #[arg(long, requires_all = ["project"])]
     pub workspace: Option<String>,
-    /// Project that every scope-capable MCP request must target. Must be
-    /// supplied together with `--workspace`.
-    #[arg(long)]
+    /// Pin every scoped tool call to this project.
+    #[arg(long, requires_all = ["workspace"])]
     pub project: Option<String>,
-    /// Refuse to start unless both `--workspace` and `--project` pin the
-    /// bridge to one exact scope.
+    /// Require an exact workspace and project pin.
     #[arg(long)]
     pub require_scope_pin: bool,
-    /// Additional project in the pinned workspace that read-only query/page
-    /// tools may access. Repeat for an explicit allowlist. Writes and all other
-    /// tools remain pinned to the exact `--project`.
+    /// Additional projects allowed for read-only queries and page reads.
     #[arg(long, requires_all = ["workspace", "project"])]
     pub read_project: Vec<String>,
-    /// Restrict the exposed MCP tools to an operator-selected capability set.
+    /// Limit the MCP tools exposed by the bridge.
     #[arg(long, value_enum, default_value_t = McpToolProfile::Full)]
     pub tool_profile: McpToolProfile,
+    /// Run as a plain stdio-to-HTTP bridge that forwards no session identity,
+    /// for MCP clients other than Claude Code and Muse Code. Without it the
+    /// bridge forwards the session id of the `--agent` that launched it and
+    /// refuses to start when it is missing.
+    #[arg(long)]
+    pub no_session_id: bool,
+    /// The harness that launches this session-aware bridge, which names the
+    /// one variable its session id is read from: `claude-code` (the default)
+    /// reads `CLAUDE_CODE_SESSION_ID`, `muse` reads `MUSE_SESSION_ID`. The
+    /// other variable is never consulted, so an id inherited from a
+    /// different harness's terminal is not forwarded.
+    #[arg(long, value_enum, default_value_t = BridgeAgent::ClaudeCode)]
+    pub agent: BridgeAgent,
+    /// Opt the bridge into one push channel for the launching session.
+    /// `inbox` declares Claude's experimental `claude/channel` capability and
+    /// pushes a count-only pending-mail notice into the running session when
+    /// the count changes. Off by default: Claude channels are a research
+    /// preview, and this bridge is not on Claude's allowlist, so it only loads
+    /// with `--dangerously-load-development-channels server:<name>`; the flag
+    /// is explicit.
+    #[arg(long, value_enum)]
+    pub channel: Option<BridgeChannel>,
+}
+
+/// Capability profile exposed by a managed MCP bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum McpToolProfile {
+    /// All approved tools, subject to scope pinning.
+    #[default]
+    Full,
+    /// Recall and read-only inspection only.
+    Recall,
+    /// Recall plus scoped page writes and session handoffs.
+    Session,
+}
+
+impl std::fmt::Display for McpToolProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}",
+            match self {
+                Self::Full => "full",
+                Self::Recall => "recall",
+                Self::Session => "session",
+            }
+        )
+    }
+}
+
+/// A push channel the bridge may declare and emit (#1942).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum BridgeChannel {
+    /// Count-only pending-inbox notices as `notifications/claude/channel`.
+    Inbox,
 }
 
 /// The harness a session-aware `mcp-bridge` forwards the session id of.
@@ -3580,29 +3832,6 @@ impl BridgeAgent {
             Self::ClaudeCode => "CLAUDE_CODE_SESSION_ID",
             Self::Muse => "MUSE_SESSION_ID",
         }
-    }
-}
-
-/// Capability profiles exposed by the stdio-to-HTTP MCP bridge.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum McpToolProfile {
-    /// Preserve the upstream tool surface. Scope pinning still applies.
-    #[default]
-    Full,
-    /// Expose only memory recall and read-only inspection tools.
-    Recall,
-    /// Expose recall plus scoped page writes, feedback, and handoffs.
-    Session,
-}
-
-impl std::fmt::Display for McpToolProfile {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let value = match self {
-            Self::Full => "full",
-            Self::Recall => "recall",
-            Self::Session => "session",
-        };
-        formatter.write_str(value)
     }
 }
 
@@ -3690,15 +3919,15 @@ pub struct ServeArgs {
     /// --enable-web is set.
     #[arg(long, env = "AI_MEMORY_WEB_UI_DIR")]
     pub web_ui_dir: Option<PathBuf>,
-    /// Base path the whole HTTP surface is served under. Empty (default)
-    /// keeps every route at the host root — byte-identical to previous
-    /// behaviour. Set e.g. `/wiki` to host ai-memory under a URL subpath
+    /// Base path the whole HTTP surface is served under (default: from config).
+    /// Empty (the configuration default) keeps every route at the host root.
+    /// Set e.g. `/wiki` to host ai-memory under a URL subpath
     /// behind a reverse proxy that preserves the prefix; then `/mcp`,
     /// `/api/v1`, `/hook` and the web UI all live under it (`/wiki/mcp`,
     /// `/wiki/api/v1`, …). The value is normalised to `/<core>` (leading
     /// slash, no trailing); `/` and `` both mean root.
-    #[arg(long, env = "AI_MEMORY_BASE_PATH", default_value = "")]
-    pub base_path: String,
+    #[arg(long, env = "AI_MEMORY_BASE_PATH")]
+    pub base_path: Option<String>,
     /// Slug the web UI is mounted at, WITHIN `--base-path`. Default `/web`
     /// (the read-only `/api/v1` API always stays at `<base>/api/v1`). Set
     /// `/` to serve the UI at the base root itself (e.g. `/wiki` instead of
@@ -3775,6 +4004,44 @@ mod tests {
     /// dotenv spelling `KEY = value` used to produce a key with a trailing
     /// space — an entry no shell and no harness can read, so the override
     /// silently did nothing.
+    /// The folder flags take one value each and combine in any order
+    /// before the harness (#1998).
+    #[test]
+    fn run_jail_folder_flags_repeat_and_combine_before_the_harness() {
+        let parse = |argv: &[&str]| {
+            let cli =
+                try_parse_from(argv.iter().copied()).unwrap_or_else(|error| panic!("{error}"));
+            let Command::Run(args) = cli.command else {
+                panic!("not run")
+            };
+            args
+        };
+        let args = parse(&[
+            "ai-memory",
+            "run",
+            "--jail=none",
+            "--jail-map",
+            "../ai-jail",
+            "--jail-rw-map",
+            "/srv/tap",
+            "--jail-map",
+            "../docs",
+            "claude",
+            "--model",
+            "opus",
+        ]);
+        assert_eq!(
+            args.jail_map,
+            [PathBuf::from("../ai-jail"), PathBuf::from("../docs")]
+        );
+        assert_eq!(args.jail_rw_map, [PathBuf::from("/srv/tap")]);
+        assert_eq!(args.harness, Some(RunHarnessChoice::Claude));
+        assert_eq!(
+            args.native_args,
+            ["--model", "opus"].map(std::ffi::OsString::from)
+        );
+    }
+
     #[test]
     fn env_entries_with_a_whitespace_key_are_refused() {
         for raw in [
@@ -4014,11 +4281,12 @@ mod tests {
             (
                 args.user.as_str(),
                 args.workspace.as_str(),
-                args.project.as_str(),
+                args.project.as_deref(),
                 args.level.as_str()
             ),
-            ("alice", "acme", "api", "write")
+            ("alice", "acme", Some("api"), "write")
         );
+        assert!(!args.all_projects);
         assert!(
             Cli::try_parse_from([
                 "ai-memory",
@@ -4049,6 +4317,47 @@ mod tests {
             Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
         }
         assert!(Cli::try_parse_from(["ai-memory", "grant", "list"]).is_err());
+    }
+
+    /// A workspace grant is asked for by name. Leaving `--project` out must
+    /// stay an error, or a forgotten flag would widen a grant from one
+    /// project to every project of the workspace.
+    #[test]
+    fn a_workspace_grant_needs_all_projects_and_never_follows_a_missing_project() {
+        let grant = |tail: &[&'static str]| {
+            let mut argv = vec!["ai-memory", "user", "grant", "--user", "alice"];
+            argv.extend_from_slice(tail);
+            Cli::try_parse_from(argv)
+        };
+        let parsed = grant(&["--workspace", "acme", "--all-projects", "--level", "read"])
+            .expect("a workspace grant parses");
+        let Command::User(UserArgs {
+            command: UserCommand::Grant(args),
+        }) = parsed.command
+        else {
+            panic!("expected user grant");
+        };
+        assert!(args.all_projects);
+        assert_eq!(args.project, None);
+        assert_eq!(args.workspace, "acme");
+
+        assert!(
+            grant(&["--workspace", "acme", "--level", "read"]).is_err(),
+            "no --project and no --all-projects is refused"
+        );
+        assert!(
+            grant(&["--project", "api", "--all-projects", "--level", "read"]).is_err(),
+            "one project and every project together is refused"
+        );
+
+        let revoke = |tail: &[&'static str]| {
+            let mut argv = vec!["ai-memory", "user", "revoke", "--user", "alice"];
+            argv.extend_from_slice(tail);
+            Cli::try_parse_from(argv)
+        };
+        assert!(revoke(&["--workspace", "acme", "--all-projects"]).is_ok());
+        assert!(revoke(&["--workspace", "acme"]).is_err());
+        assert!(revoke(&["--project", "api", "--all-projects"]).is_err());
     }
 
     #[test]
@@ -4325,39 +4634,6 @@ mod tests {
         assert!(args.session_aware);
         assert!(args.apply);
         assert!(matches!(args.client, McpClient::ClaudeCode));
-    }
-
-    #[test]
-    fn mcp_bridge_scope_pin_flags_parse() {
-        let cli = Cli::try_parse_from([
-            "ai-memory",
-            "mcp-bridge",
-            "--server-url",
-            "http://127.0.0.1:49374/mcp",
-            "--workspace",
-            "personal",
-            "--project",
-            "agent-system",
-            "--require-scope-pin",
-            "--read-project",
-            "rws-shared",
-            "--tool-profile",
-            "session",
-        ])
-        .unwrap();
-
-        let Command::McpBridge(args) = cli.command else {
-            panic!("expected mcp-bridge command");
-        };
-        assert_eq!(
-            args.server_url.as_deref(),
-            Some("http://127.0.0.1:49374/mcp")
-        );
-        assert_eq!(args.workspace.as_deref(), Some("personal"));
-        assert_eq!(args.project.as_deref(), Some("agent-system"));
-        assert!(args.require_scope_pin);
-        assert_eq!(args.read_project, vec!["rws-shared"]);
-        assert_eq!(args.tool_profile, McpToolProfile::Session);
     }
 
     #[test]
@@ -4754,7 +5030,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode2_aliases_parse_to_the_beta_variants() {
+    fn opencode2_aliases_parse_to_the_v2_compatibility_variants() {
         for alias in ["opencode2", "opencode-v2", "open-code2"] {
             let cli = Cli::try_parse_from([
                 "ai-memory",
@@ -4917,6 +5193,48 @@ mod tests {
             error.to_string().contains("KEY must not be empty"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn run_or_new_requires_workstream_and_conflicts_with_new() {
+        // The happy path: `--or-new` rides on `--workstream NAME`.
+        let cli = Cli::try_parse_from([
+            "ai-memory",
+            "run",
+            "--workstream",
+            "401",
+            "--or-new",
+            "claude",
+        ])
+        .expect("--workstream NAME --or-new parses");
+        let Command::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert_eq!(args.workstream.as_deref(), Some("401"));
+        assert!(args.or_new, "--or-new sets the flag");
+        assert!(args.new_workstream.is_none());
+
+        // `--or-new` alone has no workstream to fall back on.
+        let error = Cli::try_parse_from(["ai-memory", "run", "--or-new", "claude"])
+            .expect_err("--or-new without --workstream must be rejected");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        // `--or-new` and `--new` name two different create intents.
+        let error = Cli::try_parse_from([
+            "ai-memory",
+            "run",
+            "--workstream",
+            "401",
+            "--or-new",
+            "--new",
+            "402",
+            "claude",
+        ])
+        .expect_err("--or-new must conflict with --new");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -5170,6 +5488,27 @@ mod tests {
     }
 
     #[test]
+    fn workbuddy_install_hooks_and_mcp_parse_with_both_aliases() {
+        for alias in ["workbuddy", "work-buddy"] {
+            let hooks = Cli::try_parse_from(["ai-memory", "install-hooks", "--agent", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallHooks(args) = hooks.command else {
+                panic!("expected install-hooks");
+            };
+            assert_eq!(args.agent, AgentChoice::WorkBuddy);
+            assert_eq!(args.agent.kind(), ai_memory_core::AgentKind::WorkBuddy);
+            assert_eq!(args.agent.script_hook_subdir(), None);
+
+            let mcp = Cli::try_parse_from(["ai-memory", "install-mcp", "--client", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallMcp(args) = mcp.command else {
+                panic!("expected install-mcp");
+            };
+            assert_eq!(args.client, McpClient::WorkBuddy);
+        }
+    }
+
+    #[test]
     fn qwen_code_install_hooks_and_mcp_parse_with_both_aliases() {
         for alias in ["qwen-code", "qwen", "qwencode"] {
             let hooks = Cli::try_parse_from(["ai-memory", "install-hooks", "--agent", alias])
@@ -5188,6 +5527,24 @@ mod tests {
             };
             assert_eq!(args.client, McpClient::QwenCode);
         }
+    }
+
+    #[test]
+    fn qoder_install_hooks_and_mcp_parse() {
+        let hooks =
+            Cli::try_parse_from(["ai-memory", "install-hooks", "--agent", "qoder"]).unwrap();
+        let Command::InstallHooks(args) = hooks.command else {
+            panic!("expected install-hooks");
+        };
+        assert_eq!(args.agent, AgentChoice::Qoder);
+        assert_eq!(args.agent.kind(), ai_memory_core::AgentKind::Qoder);
+        assert_eq!(args.agent.script_hook_subdir(), None);
+
+        let mcp = Cli::try_parse_from(["ai-memory", "install-mcp", "--client", "qoder"]).unwrap();
+        let Command::InstallMcp(args) = mcp.command else {
+            panic!("expected install-mcp");
+        };
+        assert_eq!(args.client, McpClient::Qoder);
     }
 
     #[test]
@@ -5639,9 +5996,13 @@ mod tests {
         let Command::LlmTest(args) = cli.command else {
             panic!("expected llm-test command");
         };
-        assert!(matches!(args.provider, LlmProviderChoice::AnthropicOauth));
-        assert_eq!(args.model, "claude-sonnet-4-6");
-        assert_eq!(args.prompt, "ping");
+        assert!(matches!(
+            args.provider,
+            Some(LlmProviderChoice::AnthropicOauth)
+        ));
+        assert_eq!(args.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(args.prompt.as_deref(), Some("ping"));
+        assert!(!args.server);
     }
 
     #[test]
@@ -5662,8 +6023,41 @@ mod tests {
         let Command::LlmTest(args) = cli.command else {
             panic!("expected llm-test command");
         };
-        assert!(matches!(args.provider, LlmProviderChoice::Codex));
+        assert!(matches!(args.provider, Some(LlmProviderChoice::Codex)));
         assert!(args.structured);
+    }
+
+    /// `--server` runs the probe on the server, so none of the client-side
+    /// provider flags apply and passing one is a parse error rather than a
+    /// silently ignored key (#1639).
+    #[test]
+    fn llm_test_server_takes_no_client_side_provider_flags() {
+        let cli = Cli::try_parse_from(["ai-memory", "llm-test", "--server"]).unwrap();
+        let Command::LlmTest(args) = cli.command else {
+            panic!("expected llm-test command");
+        };
+        assert!(args.server);
+        assert!(args.provider.is_none() && args.model.is_none() && args.prompt.is_none());
+
+        for flag in [
+            "--provider",
+            "--model",
+            "--prompt",
+            "--api-key",
+            "--base-url",
+        ] {
+            let mut argv = vec!["ai-memory", "llm-test", "--server", flag];
+            let value = match flag {
+                "--provider" => "anthropic",
+                "--api-key" => "sk-x",
+                _ => "x",
+            };
+            argv.push(value);
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "`{flag}` must conflict with --server"
+            );
+        }
     }
 
     #[test]
@@ -5709,6 +6103,36 @@ mod tests {
     /// ambiguous request never reaches the server to be guessed at.
     #[test]
     fn project_id_flags_parse_and_conflict_with_their_name_flags() {
+        let managed_id = ai_memory_core::ProjectId::new();
+        let id_text = managed_id.to_string();
+        let cli =
+            Cli::try_parse_from(["ai-memory", "run", "--project-id", &id_text, "claude"]).unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(run.project_id, Some(managed_id));
+        let cli =
+            Cli::try_parse_from(["ai-memory", "workstreams", "--project-id", &id_text]).unwrap();
+        let Command::Workstreams(workstreams) = cli.command else {
+            panic!("expected workstreams");
+        };
+        assert_eq!(workstreams.project_id, Some(managed_id));
+        for command in ["run", "workstreams"] {
+            assert!(
+                Cli::try_parse_from([
+                    "ai-memory",
+                    command,
+                    "--project",
+                    "api",
+                    "--project-id",
+                    &id_text
+                ])
+                .is_err()
+            );
+            assert!(
+                Cli::try_parse_from(["ai-memory", command, "--project-id", "not-a-uuid"]).is_err()
+            );
+        }
         let id = "11111111-2222-3333-4444-555555555555";
 
         let cli = Cli::try_parse_from(["ai-memory", "purge-project", "--project-id", id]).unwrap();
@@ -5786,6 +6210,66 @@ mod tests {
             ])
             .is_err(),
             "--project and --project-id must not both be accepted"
+        );
+
+        let cli = Cli::try_parse_from([
+            "ai-memory",
+            "merge-project",
+            "--workspace",
+            "default",
+            "--from-project-id",
+            id,
+            "--into",
+            "canonical",
+        ])
+        .unwrap();
+        let Command::MergeProject(args) = cli.command else {
+            panic!("expected merge-project");
+        };
+        assert_eq!(args.from_project_id.as_deref(), Some(id));
+        assert_eq!(args.into.as_deref(), Some("canonical"));
+        assert!(
+            Cli::try_parse_from([
+                "ai-memory",
+                "merge-project",
+                "--from",
+                "old",
+                "--from-project-id",
+                id,
+                "--into",
+                "new",
+            ])
+            .is_err(),
+            "--from and --from-project-id must not both be accepted"
+        );
+
+        let cli = Cli::try_parse_from([
+            "ai-memory",
+            "restore-page",
+            "--path",
+            "notes/example.md",
+            "--page-id",
+            id,
+        ])
+        .unwrap();
+        let Command::RestorePage(args) = cli.command else {
+            panic!("expected restore-page");
+        };
+        assert_eq!(args.page_id.as_deref(), Some(id));
+        assert!(args.from.is_none());
+        assert!(
+            Cli::try_parse_from([
+                "ai-memory",
+                "restore-page",
+                "--path",
+                "notes/example.md",
+                "--from",
+                "HEAD",
+                "--page-id",
+                id,
+            ])
+            .is_err(),
+            "--from and --page-id must not both be accepted"
         );
     }
 }

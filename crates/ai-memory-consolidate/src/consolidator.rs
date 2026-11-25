@@ -5,7 +5,7 @@
 //! [`Wiki::write_page`] so the supersession chain + git auto-commit
 //! kicks in automatically.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,9 +14,8 @@ use ai_memory_llm::{
     ChatMessage, ChatRequest, LlmError, LlmOperationId, LlmProvider, Role,
     complete_structured_with_operation_id,
 };
-use ai_memory_store::{ReaderPool, StoreError, WriterHandle};
-use ai_memory_wiki::{AdmissionContext, AdmissionOp, Wiki, WritePageRequest};
-use sha2::{Digest, Sha256};
+use ai_memory_store::{PagePrecondition, ReaderPool, StoreError, WriterHandle};
+use ai_memory_wiki::{AdmissionContext, AdmissionOp, ConditionalWrite, Wiki, WritePageRequest};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
@@ -65,6 +64,12 @@ pub enum ConsolidatorError {
     /// Session had no observations to consolidate.
     #[error("session {0} has no observations")]
     EmptySession(SessionId),
+
+    /// The session page kept changing under a conditional write
+    /// ([`Consolidator::consolidate_session_keeping_agent_page`]); nothing was
+    /// written and the job can be retried.
+    #[error("session {0} page kept changing during consolidation")]
+    SessionPageContended(SessionId),
 }
 
 impl From<serde_json::Error> for ConsolidatorError {
@@ -95,6 +100,7 @@ pub fn redacted_error_summary(error: &ConsolidatorError) -> String {
         ConsolidatorError::Serde(_) => ("serde", None),
         ConsolidatorError::SessionNotFound(_) => ("session-not-found", None),
         ConsolidatorError::EmptySession(_) => ("empty-session", None),
+        ConsolidatorError::SessionPageContended(_) => ("session-page-contended", None),
     };
     format!(
         "consolidation failed: class={class} status={}",
@@ -109,10 +115,93 @@ pub type ConsolidatorResult<T> = Result<T, ConsolidatorError>;
 
 /// Maximum attempts (initial + retries) for one consolidation LLM call.
 const CONSOLIDATION_LLM_MAX_ATTEMPTS: u32 = 3;
+
+/// Conditional writes [`Consolidator::consolidate_session_keeping_agent_page`]
+/// tries before giving the job back to the queue. Each retry follows a
+/// non-agent version that landed during the previous one.
+const SESSION_PAGE_WRITE_ATTEMPTS: usize = 3;
+
+/// What [`Consolidator::consolidate_session_keeping_agent_page`] did.
+#[derive(Debug)]
+pub enum SessionPageConsolidation {
+    /// The server's provider compiled the page and it was written.
+    Consolidated(ConsolidationOutcome),
+    /// The agent wrote the session page itself; it was kept and nothing was
+    /// written.
+    AgentPageKept,
+}
+
+/// A session page the completion produced, ready to write.
+struct PreparedSessionPage {
+    path: PagePath,
+    page: ConsolidatedPage,
+    frontmatter: serde_json::Value,
+    /// Exactly the observations the prompt carried, not the whole session:
+    /// the projection omits rows on a long session (#2164).
+    source_ids: Vec<ai_memory_core::ObservationId>,
+}
+
+impl PreparedSessionPage {
+    fn write_request(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        actor: ai_memory_core::ActorContext,
+        author_id: Option<ai_memory_core::UserId>,
+    ) -> WritePageRequest {
+        WritePageRequest {
+            workspace_id,
+            project_id,
+            path: self.path.clone(),
+            frontmatter: self.frontmatter.clone(),
+            body: self.page.body_markdown.clone(),
+            tier: Tier::Episodic,
+            pinned: false,
+            title: None,
+            admission_ctx: Some(AdmissionContext {
+                op: AdmissionOp::Consolidate,
+                actor: actor.clone(),
+                ..Default::default()
+            }),
+            author_id,
+            actor,
+            evidence: vec![ai_memory_core::PageEvidence {
+                kind: ai_memory_core::PageEvidenceKind::Session,
+                source_id: session_id.to_string(),
+                // Exactly what the prompt carried, not the whole session:
+                // the projection omits rows on a long session (#2164).
+                observations: ai_memory_core::SourceObservations::Listed(self.source_ids.clone()),
+            }],
+            trust_class: None,
+        }
+    }
+}
+
+/// Where [`Consolidator::prepare_session_page`] left a session consolidation.
+enum SessionPagePlan {
+    /// A dry run: the plan, with nothing compiled.
+    DryRun(ConsolidationOutcome),
+    /// A compiled page to write.
+    Write(PreparedSessionPage),
+}
 /// Fixed, short delay between consolidation retries. Deliberately not
 /// tenacity-style escalating backoff — see the cognee #2840 lesson in
 /// `ai-memory-llm`; the same policy `bootstrap.rs` applies to its chunks.
 const CONSOLIDATION_LLM_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Ceiling on a provider-requested wait, the same one the remote embedders
+/// apply to `Retry-After` (#1397) and `bootstrap.rs` applies to its chunks
+/// (#1889), so one bad hint cannot park consolidation.
+const CONSOLIDATION_LLM_MAX_RETRY_AFTER: Duration = Duration::from_secs(32);
+
+/// Wait before retrying consolidation after `err`. A provider that names its
+/// own delay is waited for, up to [`CONSOLIDATION_LLM_MAX_RETRY_AFTER`]:
+/// retrying sooner than a rate-limited provider asked only spends the attempt
+/// on another `429`. Without a hint the fixed `fallback` applies, as before.
+fn consolidation_retry_wait(err: &LlmError, fallback: Duration) -> Duration {
+    err.retry_after()
+        .map_or(fallback, |hint| hint.min(CONSOLIDATION_LLM_MAX_RETRY_AFTER))
+}
 
 /// Run one consolidation structured call with a short, bounded retry.
 ///
@@ -134,20 +223,24 @@ where
 {
     let mut attempt = 1;
     loop {
-        match complete_structured_with_operation_id::<T>(llm, request.clone(), operation_id).await {
+        match complete_structured_with_operation_id::<T>(llm, request.clone(), operation_id.clone())
+            .await
+        {
             Ok(value) => return Ok(value),
             Err(e) if attempt < CONSOLIDATION_LLM_MAX_ATTEMPTS && e.is_transient() => {
+                let wait = consolidation_retry_wait(&e, retry_delay);
                 // Redacted fields only: this log line is on the consolidation
                 // path, and the `Display` of a provider failure carries the
                 // response body while an HTTP error's can carry the URL.
                 warn!(
                     attempt,
                     max = CONSOLIDATION_LLM_MAX_ATTEMPTS,
+                    wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
                     error_class = %e.class(),
                     error_status = ?e.http_status(),
                     "consolidation hit a transient LLM error; retrying shortly",
                 );
-                tokio::time::sleep(retry_delay).await;
+                tokio::time::sleep(wait).await;
                 attempt += 1;
             }
             Err(e) => return Err(e),
@@ -170,6 +263,8 @@ pub struct Consolidator {
     per_user_slots: bool,
     /// Include bounded literal tokens from omitted prompt observations.
     verbatim_residue: bool,
+    /// Operator-fixed output language for generated prose (#2185).
+    output_language: Option<String>,
     /// Prompt input/output limits derived from `[consolidation]`.
     budgets: PromptBudgets,
 }
@@ -195,6 +290,7 @@ impl Consolidator {
             project_id,
             per_user_slots: false,
             verbatim_residue: false,
+            output_language: None,
             budgets: PromptBudgets::default(),
         }
     }
@@ -241,6 +337,14 @@ impl Consolidator {
         self
     }
 
+    /// Force the natural language of generated prose (`[consolidation]
+    /// output_language`); `None` follows the input's dominant language.
+    #[must_use]
+    pub fn with_output_language(mut self, lang: Option<String>) -> Self {
+        self.output_language = lang;
+        self
+    }
+
     /// Consolidate a single session into a refreshed
     /// `sessions/<id>.md` page.
     ///
@@ -256,10 +360,167 @@ impl Consolidator {
         instructions: Option<&str>,
     ) -> ConsolidatorResult<ConsolidationOutcome> {
         // Resolve the target from where the observations landed (see
-        // `resolve_target`): the bounded reads below gate on the session
-        // holding at least one observation in THAT scope — the (possibly
-        // stale) `sessions` row is not consulted.
+        // `resolve_target`), then consolidate bound to exactly that scope.
         let (ws, proj) = self.resolve_target(session_id).await?;
+        self.consolidate_session_in_scope(
+            ws,
+            proj,
+            session_id,
+            dry_run,
+            actor,
+            author_id,
+            instructions,
+        )
+        .await
+    }
+
+    /// [`Self::consolidate_session`] bound to a caller-supplied scope instead
+    /// of re-resolving it from the session.
+    ///
+    /// A session id reaches consolidation without naming a repository, so an
+    /// authorizing caller (`memory_consolidate`) resolves the write target
+    /// once, authorizes it, and passes it here. That closes the window in
+    /// which a concurrent observation landing in another project could flip
+    /// [`Self::resolve_target`] between the grant check and the write, so the
+    /// page lands in — and, with the scoped snapshot reads, is built only
+    /// from — the scope the caller was granted (GHSA-xfgc-hc4c-wj7h). The
+    /// bounded reads below still gate on the session holding at least one
+    /// observation in THAT scope.
+    ///
+    /// # Errors
+    /// Returns [`ConsolidatorError`] for any store, wiki, or LLM failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn consolidate_session_in_scope(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        dry_run: bool,
+        actor: ai_memory_core::ActorContext,
+        author_id: Option<ai_memory_core::UserId>,
+        instructions: Option<&str>,
+    ) -> ConsolidatorResult<ConsolidationOutcome> {
+        let prepared = match self
+            .prepare_session_page(
+                workspace_id,
+                project_id,
+                session_id,
+                dry_run,
+                &actor,
+                instructions,
+            )
+            .await?
+        {
+            SessionPagePlan::DryRun(outcome) => return Ok(outcome),
+            SessionPagePlan::Write(prepared) => prepared,
+        };
+        let request =
+            prepared.write_request(workspace_id, project_id, session_id, actor, author_id);
+        let id = self.wiki.write_page(request).await?;
+        Ok(self.finish_session_page(session_id, prepared, id))
+    }
+
+    /// The SessionEnd worker's consolidation: [`Self::consolidate_session`],
+    /// except that a session page the agent wrote itself
+    /// ([`Wiki::session_page_written_by_agent`]) is kept, whether it was there
+    /// before the job started or landed while the completion ran.
+    ///
+    /// The page version is read before the agent check, and the write is
+    /// conditional on that version ([`Wiki::write_page_if`]). A version that
+    /// lands after the read makes the write back off, so a page the agent
+    /// wrote during the completion is never superseded by the server's. On a
+    /// mismatch the page is checked again: the agent's page ends the job
+    /// without a write; any other page is replaced, as an unconditional
+    /// consolidation would, conditional on the version just seen.
+    ///
+    /// # Errors
+    /// As [`Self::consolidate_session`], plus
+    /// [`ConsolidatorError::SessionPageContended`] when the page keeps moving
+    /// under the write.
+    pub async fn consolidate_session_keeping_agent_page(
+        &self,
+        session_id: SessionId,
+        actor: ai_memory_core::ActorContext,
+    ) -> ConsolidatorResult<SessionPageConsolidation> {
+        let (ws, proj) = self.resolve_target(session_id).await?;
+        // The version first, the agent check second: an agent write landing
+        // between the two reads is either seen by the check or changes the
+        // version the write is conditional on.
+        let mut precondition = match self
+            .reader
+            .latest_page_id_by_ids(ws, proj, format!("sessions/{session_id}.md"))
+            .await?
+        {
+            Some(seen) => PagePrecondition::Latest(seen),
+            None => PagePrecondition::Absent,
+        };
+        // An agent may have written the session page with its own model
+        // while the session was still open, before this job existed. Leave
+        // that page alone: the agent's own tool call, the Stop and the
+        // SessionEnd always land after it, so no observation count can tell
+        // a stale page from a current one.
+        match self
+            .wiki
+            .session_page_written_by_agent(ws, proj, session_id)
+        {
+            Ok(true) => return Ok(SessionPageConsolidation::AgentPageKept),
+            Ok(false) => {}
+            Err(error) => warn!(
+                %error,
+                session = %session_id,
+                "could not read the session page before queued consolidation; consolidating",
+            ),
+        }
+        let prepared = match self
+            .prepare_session_page(ws, proj, session_id, false, &actor, None)
+            .await?
+        {
+            SessionPagePlan::DryRun(outcome) => {
+                return Ok(SessionPageConsolidation::Consolidated(outcome));
+            }
+            SessionPagePlan::Write(prepared) => prepared,
+        };
+        let request = prepared.write_request(ws, proj, session_id, actor, None);
+        for _ in 0..SESSION_PAGE_WRITE_ATTEMPTS {
+            match self
+                .wiki
+                .write_page_if(request.clone(), precondition)
+                .await?
+            {
+                ConditionalWrite::Written(id) => {
+                    return Ok(SessionPageConsolidation::Consolidated(
+                        self.finish_session_page(session_id, prepared, id),
+                    ));
+                }
+                ConditionalWrite::Mismatch { current } => {
+                    if self
+                        .wiki
+                        .session_page_written_by_agent(ws, proj, session_id)?
+                    {
+                        return Ok(SessionPageConsolidation::AgentPageKept);
+                    }
+                    precondition = match current {
+                        Some(current) => PagePrecondition::Latest(current),
+                        None => PagePrecondition::Absent,
+                    };
+                }
+            }
+        }
+        Err(ConsolidatorError::SessionPageContended(session_id))
+    }
+
+    /// Everything [`Self::consolidate_session_in_scope`] does before the page
+    /// write: the gates, the completion and the link guard.
+    async fn prepare_session_page(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        dry_run: bool,
+        actor: &ai_memory_core::ActorContext,
+        instructions: Option<&str>,
+    ) -> ConsolidatorResult<SessionPagePlan> {
+        let (ws, proj) = (workspace_id, project_id);
 
         // Bounded gate: count and span only, no row is materialised. A
         // session with no observations in its consolidation scope — a
@@ -296,14 +557,14 @@ impl Consolidator {
         // return the resolved plan. Callers wanting the actual rewritten body
         // run a real (non-dry) consolidation.
         if dry_run {
-            return Ok(ConsolidationOutcome {
+            return Ok(SessionPagePlan::DryRun(ConsolidationOutcome {
                 path,
                 dry_run: true,
                 new_title: String::new(),
                 new_body_markdown: String::new(),
                 page_id: None,
                 tags: Vec::new(),
-            });
+            }));
         }
 
         let current_body = self
@@ -312,9 +573,7 @@ impl Consolidator {
             .map(|md| md.body)
             .unwrap_or_default();
         let instructions = self.resolve_instructions(ws, proj, instructions).await;
-        let existing_titles = self
-            .existing_page_titles(ws, proj, &actor, session_id)
-            .await;
+        let existing_titles = self.existing_page_titles(ws, proj, actor, session_id).await;
         // The prefix and its budget are known now; only the observation
         // dump is read from the store — bounded: a full read while the
         // session fits the selection cap, otherwise one streaming scan
@@ -347,8 +606,13 @@ impl Consolidator {
         // session id) is shared by every attempt of this invocation; a
         // re-entry after a crash or a new queue claim is a NEW operation
         // with a new id.
-        let operation_id = LlmOperationId::for_workload(ai_memory_llm::LlmWorkload::Consolidation);
-        let request = assemble_single_request(&plan, &projected, self.budgets);
+        let operation_id = LlmOperationId::for_workload(ai_memory_llm::LlmWorkload::Consolidation)
+            .with_subject(self.llm_subject(ws, proj, session_id).await);
+        let mut request = assemble_single_request(&plan, &projected, self.budgets);
+        request.system = Some(crate::with_output_language(
+            SYSTEM_PROMPT,
+            self.output_language.as_deref(),
+        ));
         debug!(
             session = %session_id,
             provider = self.llm.name(),
@@ -394,30 +658,22 @@ impl Consolidator {
             crate::link_guard::delink_body(&page.body_markdown, &path, &unresolved.body)
                 .into_owned();
         crate::link_guard::prune_relations(&mut frontmatter, &unresolved.relations);
-        let id = self
-            .wiki
-            .write_page(WritePageRequest {
-                workspace_id: ws,
-                project_id: proj,
-                path: path.clone(),
-                frontmatter,
-                body: page.body_markdown.clone(),
-                tier: Tier::Episodic,
-                pinned: false,
-                title: None,
-                admission_ctx: Some(AdmissionContext {
-                    op: AdmissionOp::Consolidate,
-                    actor: actor.clone(),
-                    ..Default::default()
-                }),
-                author_id,
-                actor,
-                evidence: vec![ai_memory_core::PageEvidence {
-                    kind: ai_memory_core::PageEvidenceKind::Session,
-                    source_id: session_id.to_string(),
-                }],
-            })
-            .await?;
+        Ok(SessionPagePlan::Write(PreparedSessionPage {
+            path,
+            page,
+            frontmatter,
+            source_ids: projected.source_ids.clone(),
+        }))
+    }
+
+    /// Commit and report a written session page.
+    fn finish_session_page(
+        &self,
+        session_id: SessionId,
+        prepared: PreparedSessionPage,
+        id: ai_memory_core::PageId,
+    ) -> ConsolidationOutcome {
+        let PreparedSessionPage { path, page, .. } = prepared;
         // Auto-commit the result so the supersession lands in git.
         let _ = self
             .wiki
@@ -435,14 +691,14 @@ impl Consolidator {
             page = %id,
             "session consolidated via LLM",
         );
-        Ok(ConsolidationOutcome {
+        ConsolidationOutcome {
             path,
             dry_run: false,
             new_title: page.title,
             new_body_markdown: page.body_markdown,
             page_id: Some(id),
             tags: page.tags,
-        })
+        }
     }
 
     /// Borrow the underlying writer (used by the MCP tool to ack the
@@ -479,6 +735,22 @@ impl Consolidator {
             .unwrap_or((self.workspace_id, self.project_id)))
     }
 
+    /// The scope a consolidation reads and the session's owner, for the
+    /// opt-in request metadata. The owner, not the caller: an operator
+    /// consolidating someone else's session still summarises that person's
+    /// work.
+    async fn llm_subject(
+        &self,
+        ws: WorkspaceId,
+        proj: ProjectId,
+        session_id: SessionId,
+    ) -> ai_memory_llm::LlmSubject {
+        ai_memory_llm::LlmSubject {
+            user: crate::llm_subject::session_owner(&self.reader, session_id).await,
+            ..crate::llm_subject::scope(&self.reader, ws, Some(proj)).await
+        }
+    }
+
     /// The repository a consolidation of `session_id` would write into, or
     /// `None` when the session has neither observations nor a row.
     ///
@@ -504,24 +776,6 @@ impl Consolidator {
             return Ok(Some(scope));
         }
         Ok(self.reader.session_project_ids(session_id).await?)
-    }
-
-    /// Whether the calling agent wrote the session page through
-    /// `memory_write_page` ([`Wiki::session_page_written_by_agent`]). The
-    /// SessionEnd worker then leaves the page alone instead of replacing it
-    /// with a completion from the server's provider, however many
-    /// observations arrived after it.
-    ///
-    /// # Errors
-    /// Propagates store and wiki errors other than a missing page.
-    pub async fn session_page_written_by_agent(
-        &self,
-        session_id: SessionId,
-    ) -> ConsolidatorResult<bool> {
-        let (ws, proj) = self.resolve_target(session_id).await?;
-        Ok(self
-            .wiki
-            .session_page_written_by_agent(ws, proj, session_id)?)
     }
 
     /// Resolve the session's creating harness from the persisted session row.
@@ -564,6 +818,58 @@ impl Consolidator {
     /// request carries no pin of its own, so writing it would replace the
     /// body and drop the pin. `_slots/` are pinned automatically and keep
     /// the state/invariant regime above, so they are not skipped here.
+    /// #1943 gave mixed-script rule titles a `-<8 hex>` slug suffix, so a
+    /// rule written before it lives at the unsuffixed `_rules/<slug>.md`.
+    /// When that page exists and holds this rule's own title, keep writing
+    /// there instead of forking a second live copy at the new path. A page
+    /// there with a different title (the collision #1943 fixed) is left
+    /// alone and the rule keeps its digested path.
+    fn keep_legacy_rule_path(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        req: &mut WritePageRequest,
+        outcome: &mut ConsolidationOutcome,
+    ) {
+        if !is_rule_request(req) {
+            return;
+        }
+        let Some(title) = req.frontmatter.get("title").and_then(|t| t.as_str()) else {
+            return;
+        };
+        let Some(legacy) = legacy_rule_slug(title)
+            .and_then(|slug| PagePath::new(format!("_rules/{slug}.md")).ok())
+        else {
+            return;
+        };
+        let same_rule = match self.wiki.read_page(workspace_id, project_id, &legacy) {
+            Ok(md) => md
+                .frontmatter
+                .get("title")
+                .and_then(|t| t.as_str())
+                .is_some_and(|existing| {
+                    title_collision_key(existing) == title_collision_key(title)
+                }),
+            Err(ai_memory_wiki::WikiError::Io(err))
+                if err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                false
+            }
+            Err(err) => {
+                warn!(
+                    path = %legacy.as_str(),
+                    error = %err,
+                    "could not read the pre-#1943 rule path; writing the rule at its new path",
+                );
+                false
+            }
+        };
+        if same_rule {
+            req.path = legacy.clone();
+            outcome.path = legacy;
+        }
+    }
+
     fn should_skip_pinned_page_update(
         &self,
         workspace_id: WorkspaceId,
@@ -714,10 +1020,41 @@ impl Consolidator {
         instructions: Option<&str>,
     ) -> ConsolidatorResult<Vec<ConsolidationOutcome>> {
         // Resolve the target from where the observations landed — see
-        // `resolve_target` / `consolidate_session` for the rationale. The
-        // bounded reads gate on the session holding at least one
-        // observation in that scope.
+        // `resolve_target` / `consolidate_session` for the rationale — then
+        // consolidate bound to exactly that scope.
         let (ws, proj) = self.resolve_target(session_id).await?;
+        self.consolidate_session_multi_in_scope(
+            ws,
+            proj,
+            session_id,
+            dry_run,
+            actor,
+            author_id,
+            instructions,
+        )
+        .await
+    }
+
+    /// [`Self::consolidate_session_multi`] bound to a caller-supplied scope
+    /// instead of re-resolving it. See [`Self::consolidate_session_in_scope`]
+    /// for why an authorizing caller resolves and authorizes the target once,
+    /// then passes it here (GHSA-xfgc-hc4c-wj7h).
+    ///
+    /// # Errors
+    /// Returns [`ConsolidatorError`] for any store, wiki, or LLM failure. On
+    /// error, no pages are written and no files moved.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn consolidate_session_multi_in_scope(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        dry_run: bool,
+        actor: ai_memory_core::ActorContext,
+        author_id: Option<ai_memory_core::UserId>,
+        instructions: Option<&str>,
+    ) -> ConsolidatorResult<Vec<ConsolidationOutcome>> {
+        let (ws, proj) = (workspace_id, project_id);
 
         // Bounded gate (see `consolidate_session`): count only, no row is
         // materialised; a session with no observations in its consolidation
@@ -782,10 +1119,14 @@ impl Consolidator {
             &existing_titles,
         );
         let cfg = batch_projection_cfg(plan.observation_chars, self.verbatim_residue);
-        let projected = self
+        let projected_and_trust = self
             .reader
             .read_session_observations_in_scope(ws, proj, session_id, move |snap| {
-                Ok(project_session_observations(snap, &cfg)?.map(|(projected, _stats)| projected))
+                let Some((projected, _stats)) = project_session_observations(snap, &cfg)? else {
+                    return Ok(None);
+                };
+                let tool_result_only = snap.sources_are_tool_result_only(&projected.source_ids)?;
+                Ok(Some((projected, tool_result_only)))
             })
             .await
             .map_err(|e| match e {
@@ -794,15 +1135,20 @@ impl Consolidator {
                 StoreError::SessionCollision => ConsolidatorError::EmptySession(session_id),
                 other => other.into(),
             })?;
-        let Some(projected) = projected else {
+        let Some((projected, tool_result_only)) = projected_and_trust else {
             return Err(ConsolidatorError::EmptySession(session_id));
         };
         // One LLM operation, one identity (see `consolidate_session`): the
         // fresh id is shared by every attempt of this invocation; a
         // re-entry after a crash or a new queue claim is a new operation
         // with a new id.
-        let operation_id = LlmOperationId::for_workload(ai_memory_llm::LlmWorkload::Consolidation);
-        let request = assemble_batch_request(&plan, &projected, self.budgets);
+        let operation_id = LlmOperationId::for_workload(ai_memory_llm::LlmWorkload::Consolidation)
+            .with_subject(self.llm_subject(ws, proj, session_id).await);
+        let mut request = assemble_batch_request(&plan, &projected, self.budgets);
+        request.system = Some(crate::with_output_language(
+            BATCH_SYSTEM_PROMPT,
+            self.output_language.as_deref(),
+        ));
         debug!(
             session = %session_id,
             provider = self.llm.name(),
@@ -820,6 +1166,7 @@ impl Consolidator {
         // update here is a real write.
         let mut requests = Vec::with_capacity(batch.updates.len());
         let mut outcomes_preview = Vec::with_capacity(batch.updates.len());
+        let mut proposed_paths = Vec::with_capacity(batch.updates.len());
         for upd in &batch.updates {
             // A path `slugify_page_path` cannot repair (a leading slash, an
             // empty or dot segment) fails `PagePath::new` inside
@@ -839,15 +1186,46 @@ impl Consolidator {
                 }
                 Err(e) => return Err(e),
             };
+            // Step 3 (#2164): refuse `_rules/` emission when every supporting
+            // source observation is `tool_result` (no `operator_authored` or
+            // `model_generated` rule backing). Downgrade to `gotchas/` so the
+            // note is still searchable without entering the always-on rule
+            // surface; restating the rule in a `user-prompt` lifts the gate.
+            if tool_result_only
+                && (upd.kind == crate::types::PageKind::Rule
+                    || req.path.as_str().starts_with("_rules/"))
+            {
+                let slug = slugify_for_rule(&outcome.new_title);
+                let downgraded = PagePath::new(format!("gotchas/{slug}.md"))?;
+                warn!(
+                    session = %session_id,
+                    original_path = %req.path.as_str(),
+                    downgraded_path = %downgraded.as_str(),
+                    "refused _rules/ emission from tool_result-only observations; downgraded to gotchas/",
+                );
+                req.path = downgraded.clone();
+                outcome.path = downgraded;
+                if let Some(obj) = req.frontmatter.as_object_mut() {
+                    obj.insert(
+                        "kind".into(),
+                        serde_json::Value::String(crate::types::PageKind::Gotcha.as_str().into()),
+                    );
+                }
+            }
             if req.path == anchor {
                 stamp_session_origin(&mut req.frontmatter, session_id, agent_kind);
                 // Deterministic backstop for the title-uniqueness prompt
                 // rule — see the matching block in `consolidate_session`.
                 disambiguate_anchor_title(&mut req, &mut outcome, &existing_titles, session_id);
             }
+            // Every page of the batch came out of the one prompt, so each
+            // names the observations that prompt carried (#2164).
             req.evidence = vec![ai_memory_core::PageEvidence {
                 kind: ai_memory_core::PageEvidenceKind::Session,
                 source_id: session_id.to_string(),
+                observations: ai_memory_core::SourceObservations::Listed(
+                    projected.source_ids.clone(),
+                ),
             }];
             // A slot the engine writes belongs to the operator whose session
             // produced it, and `build_update` keeps the model's path verbatim
@@ -901,6 +1279,7 @@ impl Consolidator {
                     }
                 }
             }
+            self.keep_legacy_rule_path(ws, proj, &mut req, &mut outcome);
             if self.should_skip_high_resistance_slot_update(ws, proj, &req)? {
                 warn!(
                     path = %req.path.as_str(),
@@ -932,6 +1311,47 @@ impl Consolidator {
             }
             requests.push(req);
             outcomes_preview.push(outcome);
+            // The path the model proposed for this page, kept beside the
+            // built request so the redirect pass below can repoint sibling
+            // links when the final path moved (#1943).
+            proposed_paths.push(upd.path.clone());
+        }
+
+        // #1943: two different rules in one batch can slug to the same
+        // `_rules/<slug>.md` (two long titles truncating into one 60-char
+        // window, or any other pair the slugger maps together). Both
+        // writes would land on one path and the second would supersede
+        // the first, silently dropping a rule. Rename the contested pages
+        // before anything is written; identical titles keep the shared
+        // path, so a restated rule still updates its own page.
+        resolve_rule_path_collisions(&mut requests, &mut outcomes_preview);
+
+        // #1943, second half: a page whose final path moved away from the
+        // model's proposal (Rule routing to `_rules/<slug>`, the collision
+        // rename above, path sanitization) leaves every same-batch
+        // wikilink to the proposed path pointing at a page that never
+        // exists, and same-project links are by design allowed to dangle,
+        // so no later pass repairs them. Repoint them at the final path
+        // now, while the whole batch is still in memory. Keys normalise
+        // through the same wikilink fold the rewriter matches with.
+        let redirects: BTreeMap<String, String> = requests
+            .iter()
+            .zip(proposed_paths.iter())
+            .filter_map(|(req, proposed)| {
+                let key = ai_memory_wiki::normalize_wikilink_path(proposed)?;
+                (key.as_str() != req.path.as_str())
+                    .then(|| (key.as_str().to_owned(), req.path.as_str().to_owned()))
+            })
+            .collect();
+        if !redirects.is_empty() {
+            for (req, outcome) in requests.iter_mut().zip(outcomes_preview.iter_mut()) {
+                let rewritten =
+                    ai_memory_wiki::rewrite_wikilink_targets(&req.body, &req.path, &redirects);
+                if rewritten != req.body {
+                    req.body = rewritten.clone();
+                    outcome.new_body_markdown = rewritten;
+                }
+            }
         }
 
         // #1218: same cross-scope link guard as the single-page path, run
@@ -1105,6 +1525,7 @@ fn build_update(
         author_id,
         actor: actor.clone(),
         evidence: Vec::new(),
+        trust_class: None,
     };
     let outcome = ConsolidationOutcome {
         path,
@@ -1115,6 +1536,96 @@ fn build_update(
         tags: upd.tags.clone(),
     };
     Ok((req, outcome))
+}
+
+/// Same-batch guard for rule paths (#1943). `slugify_for_rule` already
+/// digests mixed-script titles apart, but two different titles can still
+/// meet on one slug: two long titles truncating into the same 60-char
+/// window, or a crafted ASCII title echoing another page's digest. Left
+/// alone, `Wiki::apply_batch` writes both and the second supersedes the
+/// first, silently dropping a rule.
+///
+/// Every page on a path claimed by more than one distinct title is
+/// renamed to `<slug>-<8 hex>` of its own title key, so the names stay
+/// pairwise distinct and stable whatever order the model emitted them
+/// in. Identical titles (same collision key) take the same new name and
+/// keep superseding each other, so a restated rule updates its own page
+/// instead of forking it. Non-rule pages are not touched: their path is
+/// the model's own, and two updates aimed at one model path are the
+/// supersession chain's business.
+fn resolve_rule_path_collisions(
+    requests: &mut [WritePageRequest],
+    outcomes: &mut [ConsolidationOutcome],
+) {
+    // path -> the distinct title keys claiming it, rules only. The kind
+    // and title are read from the built frontmatter because that is where
+    // `build_update` normalizes both (empty-title fallback included).
+    let mut claimants: std::collections::BTreeMap<&PagePath, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for req in requests.iter() {
+        if is_rule_request(req)
+            && let Some(title) = req.frontmatter.get("title").and_then(|t| t.as_str())
+        {
+            claimants
+                .entry(&req.path)
+                .or_default()
+                .insert(title_collision_key(title));
+        }
+    }
+    let contested: HashSet<String> = claimants
+        .into_iter()
+        .filter(|(_, keys)| keys.len() > 1)
+        .map(|(path, _)| path.as_str().to_owned())
+        .collect();
+    if contested.is_empty() {
+        return;
+    }
+    let mut taken: HashSet<String> = requests
+        .iter()
+        .map(|r| r.path.as_str().to_owned())
+        .collect();
+    for (req, outcome) in requests.iter_mut().zip(outcomes.iter_mut()) {
+        if !contested.contains(req.path.as_str()) {
+            continue;
+        }
+        let Some(title) = req.frontmatter.get("title").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        let Some(hex) = crate::slug_digest::title_digest_key(title)
+            .as_deref()
+            .map(crate::slug_digest::digest_hex8)
+        else {
+            continue;
+        };
+        let stem = req
+            .path
+            .as_str()
+            .strip_suffix(".md")
+            .unwrap_or(req.path.as_str());
+        // Another page in the batch could already own the digested name
+        // (a model path built to match, or a rule whose own slug ends in
+        // the same hex). Number the newcomer until the name is free, the
+        // same deterministic fallback `profile::unique_path` uses.
+        let mut candidate = format!("{stem}-{hex}.md");
+        let mut n = 2;
+        while taken.contains(&candidate) {
+            candidate = format!("{stem}-{hex}-{n}.md");
+            n += 1;
+        }
+        let Ok(path) = PagePath::new(candidate.clone()) else {
+            continue;
+        };
+        taken.insert(candidate);
+        req.path = path.clone();
+        outcome.path = path;
+    }
+}
+
+/// Whether a built request is a rule page, per the frontmatter `build_update`
+/// stamps for every Rule update.
+fn is_rule_request(req: &WritePageRequest) -> bool {
+    req.frontmatter.get("kind").and_then(|k| k.as_str())
+        == Some(crate::types::PageKind::Rule.as_str())
 }
 
 const fn tier_as_str(t: Tier) -> &'static str {
@@ -1668,7 +2179,7 @@ const CHARS_PER_TOKEN: usize = 3;
 
 /// Approximate chat-envelope overhead not represented by message content or
 /// the structured-output schema itself (roles, separators, provider framing).
-const PROMPT_ENVELOPE_RESERVE_CHARS: usize = 1_024;
+pub(crate) const PROMPT_ENVELOPE_RESERVE_CHARS: usize = 1_024;
 
 /// If JSON-schema serialization unexpectedly fails while sizing a prompt,
 /// consume a conservative part of the budget instead of treating the schema
@@ -2020,76 +2531,113 @@ fn indent_for_prompt(s: &str) -> String {
 /// each accented letter is a non-ASCII scalar that the run-collapse turns
 /// into a `-`, splitting the word. The truncation cuts at the last hyphen
 /// within the 60-char budget so a long title ends on a whole word rather
-/// than mid-word. Non-decomposable Latin-1 letters (ß, ø, æ) still fall to
-/// `-`, which is acceptable; all pt-BR letters decompose to ASCII.
+/// than mid-word. Non-decomposable Latin-1 letters (ß, ø, æ) still fall
+/// to `-` and count as dropped letters below; all pt-BR letters decompose
+/// to ASCII.
+///
+/// A title that mixes scripts keeps its ASCII words but loses the rest to
+/// the fold, so `ACME 客户周报` and `ACME 其他报告` would both slug to
+/// `acme` and each overwrite the other's page (#1943). When the fold
+/// drops any letter or digit, a `-<8 hex>` digest of the title key (the
+/// same mechanism as the `rule-<hex>` fallback) is appended: different
+/// titles cannot share a path, a restated title keeps updating its own
+/// page, and a pure-ASCII title keeps its exact old slug.
 fn slugify_for_rule(title: &str) -> String {
+    fold_rule_slug(title, true)
+}
+
+/// The slug a rule title took before #1943 added the fold-loss digest, when
+/// it differs from today's. An upgrade must not fork an existing rule onto
+/// a second path, so a write whose legacy page holds the same title keeps
+/// updating that page (see `Consolidator::keep_legacy_rule_path`).
+fn legacy_rule_slug(title: &str) -> Option<String> {
+    let legacy = fold_rule_slug(title, false);
+    (legacy != slugify_for_rule(title)).then_some(legacy)
+}
+
+fn fold_rule_slug(title: &str, digest_fold_loss: bool) -> String {
     // NFD decomposition splits `é` into `e` + U+0301 (combining acute),
     // `ç` into `c` + U+0327, etc. Reuses ai-memory-core's icu_normalizer.
     let decomposed = icu_normalizer::DecomposingNormalizer::new_nfd().normalize(title);
     let mut out = String::with_capacity(decomposed.len());
     let mut prev_dash = true; // leading dashes get folded
+    let mut dropped_alnum = false;
     for c in decomposed.chars() {
         // Drop the combining marks NFD left behind (the Combining
         // Diacritical Marks block), rather than folding them to a `-`,
         // so the base letter stands alone: `e` + U+0301 -> `e`.
-        if ('\u{0300}'..='\u{036F}').contains(&c) {
+        if crate::slug_digest::is_combining_mark(c) {
             continue;
         }
         let lower = c.to_ascii_lowercase();
         if lower.is_ascii_alphanumeric() {
             out.push(lower);
             prev_dash = false;
-        } else if !prev_dash {
-            out.push('-');
-            prev_dash = true;
+        } else {
+            dropped_alnum |= crate::slug_digest::is_fold_lost_alnum(c);
+            if !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
         }
     }
     while out.ends_with('-') {
         out.pop();
     }
+    // The digest names the whole title, ASCII words included, so two
+    // titles that share ASCII words but differ elsewhere part ways, and
+    // composed/decomposed spellings of one title (same NFD form) agree.
+    // `dropped_alnum` guarantees the key exists whenever it is needed.
+    let digest = crate::slug_digest::title_digest_key(title)
+        .as_deref()
+        .map(crate::slug_digest::digest_hex8);
     if out.is_empty() {
         // A title with no ASCII letter or digit (Cyrillic, CJK, ...) would
         // share one name with every other such title, and each rule would
         // overwrite the last. Name it after the title instead. A title with
-        // no letter or digit at all has nothing to name it by. The hash takes
-        // the same fold as the ASCII slug (lower-cased words, separators
-        // collapsed) so a restated rule updates its own page; combining
-        // marks stay with their letter so `й` and `и` remain distinct.
-        let in_word = |c: char| c.is_alphanumeric() || ('\u{0300}'..='\u{036F}').contains(&c);
-        let key = decomposed
-            .split(|c: char| !in_word(c))
-            .filter(|word| !word.is_empty())
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>()
-            .join("-");
-        if key.chars().any(char::is_alphanumeric) {
-            let digest = Sha256::digest(key.as_bytes());
-            let hex: String = digest
-                .iter()
-                .take(4)
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            return format!("rule-{hex}");
-        }
-        return "rule".into();
+        // no letter or digit at all has nothing to name it by.
+        return match digest {
+            Some(hex) => format!("rule-{hex}"),
+            None => "rule".into(),
+        };
     }
-    if out.len() > 60 {
-        // `out` is ASCII here, so byte index 60 is a char boundary. Cut at
+    // The suffix rides inside the 60-char cap, so the ASCII part folds to
+    // a 51-char budget when one is coming.
+    let suffix = if dropped_alnum && digest_fold_loss {
+        digest.map(|hex| format!("-{hex}"))
+    } else {
+        None
+    };
+    let cap = 60 - suffix.as_deref().map_or(0, str::len);
+    if out.len() > cap {
+        // `out` is ASCII here, so a byte index is a char boundary. Cut at
         // the last hyphen inside the window to end on a whole word; only
-        // hard-cut at 60 when the window holds no hyphen (one long token).
-        // The window includes index 60: a hyphen there means the first 60
-        // chars are whole words, and they all fit. A hyphen in the first
-        // half does not count, because cutting there would throw most of
-        // the title away (a short first word before one long token).
-        match out[..=60].rfind('-').filter(|&idx| idx >= 30) {
+        // hard-cut when the window holds no hyphen (one long token). The
+        // window includes the cap index: a hyphen there means the first
+        // `cap` chars are whole words, and they all fit. A hyphen in the
+        // first half does not count, because cutting there would throw
+        // most of the title away (a short first word before one long
+        // token).
+        match out[..=cap].rfind('-').filter(|&idx| idx >= cap / 2) {
             Some(idx) => out.truncate(idx),
-            None => out.truncate(60),
+            None => out.truncate(cap),
         }
         while out.ends_with('-') {
             out.pop();
         }
     }
-    out
+    let slug = match suffix {
+        Some(suffix) => format!("{out}{suffix}"),
+        None => out,
+    };
+    // A device stem (`con`, `nul`, `com1`) fails `ensure_portable`, which
+    // would abort the whole batch; a trailing `-` keeps it a plain name, as
+    // `make_component_portable` does for the non-rule paths.
+    if ai_memory_core::is_dos_device_name(&slug) {
+        format!("{slug}-")
+    } else {
+        slug
+    }
 }
 
 fn short_id(s: &str) -> String {
@@ -2109,7 +2657,7 @@ const EXISTING_TITLES_PROMPT_LIMIT: usize = 15;
 /// Case-insensitive, whitespace-collapsed title key — the same grouping
 /// the M8 duplicate-title lint uses, so "collides here" means "the lint
 /// flags it there".
-fn title_collision_key(title: &str) -> String {
+pub(crate) fn title_collision_key(title: &str) -> String {
     title
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -2298,6 +2846,30 @@ pub(crate) const SYSTEM_PROMPT: &str = crate::prompt_template::prompt_with_wikil
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_language_override_extends_system_prompt_only_when_set() {
+        assert_eq!(
+            crate::with_output_language(SYSTEM_PROMPT, None),
+            SYSTEM_PROMPT
+        );
+        let out = crate::with_output_language(SYSTEM_PROMPT, Some("English"));
+        assert!(out.starts_with(SYSTEM_PROMPT));
+        assert!(out.contains("OPERATOR OVERRIDE"));
+        assert!(out.contains("in English"));
+    }
+
+    #[test]
+    fn output_language_override_extends_batch_system_prompt_only_when_set() {
+        assert_eq!(
+            crate::with_output_language(BATCH_SYSTEM_PROMPT, None),
+            BATCH_SYSTEM_PROMPT
+        );
+        let out = crate::with_output_language(BATCH_SYSTEM_PROMPT, Some("English"));
+        assert!(out.starts_with(BATCH_SYSTEM_PROMPT));
+        assert!(out.contains("OPERATOR OVERRIDE"));
+        assert!(out.contains("in English"));
+    }
     use ai_memory_core::{ObservationId, ObservationKind, ProjectId, SessionId, WorkspaceId};
     use jiff::Timestamp;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2376,6 +2948,7 @@ mod tests {
             importance: 5,
             extension: None,
             source_event: None,
+            trust_class: ai_memory_core::TrustClass::ModelGenerated,
         }
     }
 
@@ -3204,6 +3777,7 @@ mod tests {
             author_id: None,
             actor: ai_memory_core::ActorContext::default(),
             evidence: vec![],
+            trust_class: None,
         };
         let mut outcome = ConsolidationOutcome {
             path: colliding.path.clone(),
@@ -3762,6 +4336,20 @@ mod tests {
         assert_eq!(slugify_for_rule("---hyphenated---"), "hyphenated");
     }
 
+    /// A rule titled after a DOS device would land on `_rules/con.md`,
+    /// which `ensure_portable` refuses, and `Wiki::apply_batch` would then
+    /// abort every page in the batch (#848's class, for the rule branch).
+    #[test]
+    fn slugify_keeps_device_name_titles_portable() {
+        for title in ["CON", "nul", "Aux", "COM1", "lpt3"] {
+            let slug = slugify_for_rule(title);
+            let path = PagePath::new(format!("_rules/{slug}.md")).unwrap();
+            assert!(path.ensure_portable().is_ok(), "{title} -> {slug}");
+        }
+        assert_eq!(slugify_for_rule("CON"), "con-");
+        assert_eq!(slugify_for_rule("Console output"), "console-output");
+    }
+
     /// Empty and punctuation-only titles fall back to a static slug
     /// instead of producing an invalid PagePath.
     #[test]
@@ -3870,6 +4458,105 @@ mod tests {
         let slug = slugify_for_rule(&format!("a {}", "b".repeat(70)));
         assert_eq!(slug.len(), 60);
         assert!(slug.starts_with("a-bbb"), "slug collapsed to {slug:?}");
+    }
+
+    /// #1943: a mixed-script title keeps its ASCII words but loses the
+    /// rest to the fold, so two rules that share one ASCII word and
+    /// nothing else must not share `_rules/<slug>.md`. Each carries a
+    /// digest of its own title, stable across restatements.
+    #[test]
+    fn slugify_distinguishes_mixed_script_titles() {
+        let report = slugify_for_rule("ACME 客户周报的格式与范围");
+        let other = slugify_for_rule("ACME 其他报告");
+        for slug in [&report, &other] {
+            assert!(slug.starts_with("acme-"), "ASCII words survive: {slug}");
+            assert_ne!(
+                slug, "acme",
+                "a dropped letter must cost the shared slug: {slug}"
+            );
+            let path = PagePath::new(format!("_rules/{slug}.md")).unwrap();
+            path.ensure_portable().unwrap();
+        }
+        assert_ne!(report, other);
+        assert_eq!(report, slugify_for_rule("ACME 客户周报的格式与范围"));
+        // Case and punctuation do not name a new rule, with or without a
+        // digest.
+        assert_eq!(report, slugify_for_rule("acme 客户周报的格式与范围！"));
+
+        let check = slugify_for_rule("部署前先运行 start 检查");
+        assert!(check.starts_with("start-"), "ASCII words survive: {check}");
+        assert_ne!(check, slugify_for_rule("start 中文检查"));
+    }
+
+    /// #1943: pure-ASCII titles keep their exact pre-fix slugs; the
+    /// digest only appears when the fold actually dropped a letter or
+    /// digit. Folded Latin diacritics are carried, not dropped, so they
+    /// stay suffix-free too.
+    #[test]
+    fn slugify_leaves_ascii_titles_byte_identical() {
+        assert_eq!(
+            slugify_for_rule("Never ship code without a unit test"),
+            "never-ship-code-without-a-unit-test"
+        );
+        assert_eq!(slugify_for_rule("---hyphenated---"), "hyphenated");
+        assert_eq!(
+            slugify_for_rule("Deploy before start checks"),
+            "deploy-before-start-checks"
+        );
+        assert_eq!(slugify_for_rule("Modelo estável"), "modelo-estavel");
+        assert_eq!(
+            slugify_for_rule("Política de retenção"),
+            "politica-de-retencao"
+        );
+    }
+
+    /// #1943: composed and decomposed spellings of one title are one
+    /// title: same ASCII slug, same digest, so they update one page.
+    #[test]
+    fn slugify_treats_composition_variants_as_one_title() {
+        assert_eq!(
+            slugify_for_rule("Café 中文规则"),
+            slugify_for_rule("Cafe\u{0301} 中文规则")
+        );
+        assert_eq!(
+            slugify_for_rule("Équipe 客户周报"),
+            slugify_for_rule("E\u{0301}quipe 客户周报")
+        );
+    }
+
+    /// #1943: a mixed-script title still fits the 60-char cap, digest
+    /// included, and a long ASCII prefix does not hide the difference
+    /// between two titles that only differ in their dropped words.
+    #[test]
+    fn slugify_caps_mixed_script_titles_with_their_digest() {
+        let prefix = format!("{} ", "word".repeat(40));
+        let a = slugify_for_rule(&format!("{prefix}中文规则"));
+        let b = slugify_for_rule(&format!("{prefix}其他规则"));
+        for slug in [&a, &b] {
+            assert!(slug.len() <= 60, "cap holds with the digest: {slug}");
+            let (stem, hex) = slug.split_at(slug.len() - 8);
+            assert!(stem.ends_with('-'), "digest is hyphen-joined: {slug}");
+            assert!(
+                hex.chars().all(|c| c.is_ascii_hexdigit()),
+                "digest is hex: {slug}"
+            );
+        }
+        assert_ne!(a, b);
+        assert_eq!(a, slugify_for_rule(&format!("{prefix}中文规则")));
+    }
+
+    /// #1943 (batch guard input): two pure-ASCII titles longer than the
+    /// cap can truncate into the same 60-char window, which is the model-side
+    /// collision `resolve_rule_path_collisions` exists to catch, because
+    /// no digest ever fires for them.
+    #[test]
+    fn slugify_truncation_can_still_collide_two_long_titles() {
+        let prefix = "always gate deploys on the checklist that ships with the repository ";
+        let a = slugify_for_rule(&format!("{prefix}alpha branch"));
+        let b = slugify_for_rule(&format!("{prefix}beta branch"));
+        assert_eq!(a, b, "long titles sharing a window slug alike");
+        assert!(a.len() <= 60);
+        assert!(!a.contains(|c: char| !c.is_ascii()), "{a}");
     }
 
     fn update_with_summary(summary: Option<&str>) -> crate::types::ConsolidatedPageUpdate {
@@ -4095,6 +4782,7 @@ mod tests {
                 author_id: None,
                 actor: ai_memory_core::ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -4644,6 +5332,7 @@ mod tests {
         calls: AtomicUsize,
         failures: usize,
         failure: ScriptedFailure,
+        retry_after: Option<Duration>,
         response: serde_json::Value,
     }
 
@@ -4672,7 +5361,7 @@ mod tests {
                     ScriptedFailure::Transient => LlmError::Provider {
                         status: 503,
                         body: "This model is currently experiencing high demand.".into(),
-                        retry_after: None,
+                        retry_after: self.retry_after,
                     },
                     ScriptedFailure::Deterministic => LlmError::Auth("expired".into()),
                 });
@@ -4754,6 +5443,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             failures: 2, // fails twice, answers on the 3rd (= the budget)
             failure: ScriptedFailure::Transient,
+            retry_after: None,
             response: scripted_page(),
         };
 
@@ -4782,6 +5472,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             failures: usize::MAX, // never clears
             failure: ScriptedFailure::Transient,
+            retry_after: None,
             response: scripted_page(),
         };
 
@@ -4802,6 +5493,61 @@ mod tests {
         );
     }
 
+    /// A provider hint replaces the fixed delay, clamped to the same ceiling
+    /// the remote embedders and bootstrap use; without one the fixed delay is
+    /// unchanged.
+    #[test]
+    fn consolidation_retry_wait_honours_a_capped_provider_hint() {
+        let hinted = |hint| LlmError::Provider {
+            status: 429,
+            body: "slow down".into(),
+            retry_after: Some(hint),
+        };
+        let fixed = Duration::from_secs(2);
+        assert_eq!(
+            consolidation_retry_wait(&LlmError::Auth("x".into()), fixed),
+            fixed
+        );
+        assert_eq!(
+            consolidation_retry_wait(&hinted(Duration::from_secs(10)), fixed),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            consolidation_retry_wait(&hinted(Duration::from_secs(3600)), fixed),
+            CONSOLIDATION_LLM_MAX_RETRY_AFTER,
+            "a huge hint must not park consolidation"
+        );
+    }
+
+    /// A rate-limited provider that says when to come back is not retried
+    /// before then, even when the fixed delay is zero: retrying earlier only
+    /// spends the attempt on another 429.
+    #[tokio::test]
+    async fn consolidation_retry_waits_for_the_providers_retry_after() {
+        let llm = FlakyLlm {
+            calls: AtomicUsize::new(0),
+            failures: 1,
+            failure: ScriptedFailure::Transient,
+            retry_after: Some(Duration::from_millis(150)),
+            response: scripted_page(),
+        };
+        let started = std::time::Instant::now();
+        complete_structured_with_retry::<ConsolidatedPage>(
+            &llm,
+            ChatRequest::user_prompt("consolidate"),
+            ai_memory_llm::LlmOperationId::default(),
+            Duration::ZERO,
+        )
+        .await
+        .expect("the retry after the hinted wait succeeds");
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "retried after {:?}, before the provider's Retry-After",
+            started.elapsed()
+        );
+    }
+
     /// A deterministic failure is not retried, and a consolidation whose
     /// completion never arrives writes no page.
     #[tokio::test]
@@ -4812,6 +5558,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             failures: usize::MAX,
             failure: ScriptedFailure::Deterministic,
+            retry_after: None,
             response: scripted_page(),
         });
 
@@ -4844,9 +5591,180 @@ mod tests {
         );
     }
 
+    /// Captures each structured request's debug form so a test can assert
+    /// what the LLM was shown, and answers a fixed valid page.
+    struct PromptCapturingLlm {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl PromptCapturingLlm {
+        fn new() -> (Self, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            (Self { seen: seen.clone() }, seen)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for PromptCapturingLlm {
+        fn name(&self) -> &'static str {
+            "prompt-capturing"
+        }
+        fn model(&self) -> &str {
+            "prompt-capturing"
+        }
+        async fn complete(
+            &self,
+            _request: ChatRequest,
+        ) -> ai_memory_llm::LlmResult<ai_memory_llm::ChatResponse> {
+            unreachable!("consolidation only uses structured completion");
+        }
+        async fn complete_structured_raw(
+            &self,
+            request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> ai_memory_llm::LlmResult<serde_json::Value> {
+            self.seen.lock().unwrap().push(format!("{request:?}"));
+            Ok(scripted_page())
+        }
+    }
+
+    /// GHSA-xfgc-hc4c-wj7h at the consolidation seam: a session can cross
+    /// repositories mid-flight, holding observations in more than one
+    /// `(workspace_id, project_id)`. `memory_consolidate` resolves and
+    /// authorizes the write target once, then passes it to
+    /// `consolidate_session_in_scope`, which must build and write the page
+    /// strictly in that scope — never re-resolving to another project and
+    /// never pulling another project's observations into the prompt (which a
+    /// concurrent cross-project observation could otherwise cause between the
+    /// grant check and the write). Bites: with the snapshot scope filters
+    /// removed the `must not reach the prompt` assertion fails; if the bound
+    /// scope were ignored and re-resolved, the page would land in the wrong
+    /// project. Binds to each scope in turn, using a consolidator whose own
+    /// startup ids are the *other* project, so the binding cannot come from
+    /// the consolidator's defaults.
+    #[tokio::test]
+    async fn consolidate_in_scope_binds_the_write_and_prompt_to_one_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ai_memory_store::Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let home = store
+            .writer
+            .get_or_create_project(ws, "home", None)
+            .await
+            .unwrap();
+        let restricted = store
+            .writer
+            .get_or_create_project(ws, "restricted", None)
+            .await
+            .unwrap();
+        let session = SessionId::new();
+        // The session row anchors in `home`; a user prompt lands in each
+        // project under the one session id.
+        seed_session(store.db_path(), session, ws, home);
+        let insert = |proj: ProjectId, tag: u8, title: &str, body: &str| {
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            let mut id = [0u8; 16];
+            id[15] = tag;
+            conn.execute(
+                "INSERT INTO observations \
+                 (id, session_id, workspace_id, project_id, kind, title, body, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, 'user-prompt', ?5, ?6, 1700000000001)",
+                rusqlite::params![
+                    &id[..],
+                    session.as_bytes(),
+                    ws.as_bytes(),
+                    proj.as_bytes(),
+                    title,
+                    body
+                ],
+            )
+            .unwrap();
+        };
+        insert(home, 10, "home prompt", "HOMEBODY alpha");
+        insert(restricted, 20, "restricted prompt", "RESTRICTEDBODY secret");
+
+        let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+        let path_str = format!("sessions/{session}.md");
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+
+        // Bind to `restricted`, with the consolidator's own startup ids set to
+        // `home`: the page lands in `restricted`, nothing is written into
+        // `home`, and no `home` observation reaches the prompt.
+        let (llm, seen) = PromptCapturingLlm::new();
+        Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Arc::new(llm),
+            ws,
+            home,
+        )
+        .consolidate_session_in_scope(
+            ws,
+            restricted,
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            wiki.read_page(ws, restricted, &path).is_ok(),
+            "the page lands in the bound scope"
+        );
+        assert!(
+            page_missing(&wiki, ws, home, &path_str),
+            "no page is written into the other scope"
+        );
+        let prompt = seen.lock().unwrap().concat();
+        assert!(
+            prompt.contains("RESTRICTEDBODY"),
+            "the bound scope's own observation is present"
+        );
+        assert!(
+            !prompt.contains("HOMEBODY"),
+            "the other scope's observation must not reach the prompt"
+        );
+
+        // The mirror: bind to `home`, startup ids `restricted`.
+        let (llm2, seen2) = PromptCapturingLlm::new();
+        Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Arc::new(llm2),
+            ws,
+            restricted,
+        )
+        .consolidate_session_in_scope(
+            ws,
+            home,
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(wiki.read_page(ws, home, &path).is_ok());
+        let prompt2 = seen2.lock().unwrap().concat();
+        assert!(prompt2.contains("HOMEBODY"));
+        assert!(
+            !prompt2.contains("RESTRICTEDBODY"),
+            "binding to home must not pull the restricted observation"
+        );
+    }
+
     /// Gateway compatibility of a fresh operation id: the 36-character
     /// hyphenated UUID v7 form a gateway records in `X-Request-Id`.
-    fn assert_fresh_gateway_form(id: LlmOperationId) {
+    fn assert_fresh_gateway_form(id: &LlmOperationId) {
         let s = id.to_string();
         assert_eq!(s.len(), 36, "the hyphenated wire form is 36 chars: {s}");
         let parsed = uuid::Uuid::parse_str(&s).expect("parses as a UUID");
@@ -4917,8 +5835,8 @@ mod tests {
                 single1[0], single2[0],
                 "two single invocations of one session get distinct operation ids"
             );
-            assert_fresh_gateway_form(single1[0]);
-            assert_fresh_gateway_form(single2[0]);
+            assert_fresh_gateway_form(&single1[0]);
+            assert_fresh_gateway_form(&single2[0]);
             assert_eq!(
                 single1[0].workload(),
                 ai_memory_llm::LlmWorkload::Consolidation
@@ -4987,8 +5905,8 @@ mod tests {
                 multi1[0], multi2[0],
                 "two multi invocations of one session get distinct operation ids"
             );
-            assert_fresh_gateway_form(multi1[0]);
-            assert_fresh_gateway_form(multi2[0]);
+            assert_fresh_gateway_form(&multi1[0]);
+            assert_fresh_gateway_form(&multi2[0]);
             assert_eq!(
                 multi1[0].workload(),
                 ai_memory_llm::LlmWorkload::Consolidation
@@ -5005,6 +5923,59 @@ mod tests {
         }
     }
 
+    /// The request metadata of a consolidation names the scope it reads and
+    /// the session's owner, not the caller: an operator consolidating someone
+    /// else's session still summarises that person's work.
+    #[tokio::test]
+    async fn the_operation_names_the_session_scope_and_its_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ai_memory_store::Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("acme").await.unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "billing-api", None)
+            .await
+            .unwrap();
+        let session = SessionId::new();
+        seed_session(store.db_path(), session, ws, proj);
+        rusqlite::Connection::open(store.db_path())
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET actor_user = 'user:alice' WHERE id = ?1",
+                rusqlite::params![session.as_bytes()],
+            )
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let caller = ai_memory_core::ActorContext {
+            user: Some("root".into()),
+            ..ai_memory_core::ActorContext::default()
+        };
+
+        let (llm, ids) = OpIdCapturingLlm::new(scripted_page());
+        Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki,
+            Arc::new(llm),
+            ws,
+            proj,
+        )
+        .consolidate_session(session, false, caller, None, None)
+        .await
+        .unwrap();
+
+        let ids = ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            ids[0].subject(),
+            Some(&ai_memory_llm::LlmSubject {
+                workspace: Some("acme".into()),
+                project: Some("billing-api".into()),
+                user: Some("alice".into()),
+            })
+        );
+    }
+
     async fn write_slot(wiki: &Wiki, ws: WorkspaceId, proj: ProjectId, path: &str, body: &str) {
         wiki.write_page(WritePageRequest {
             workspace_id: ws,
@@ -5019,6 +5990,7 @@ mod tests {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -5234,6 +6206,181 @@ mod tests {
                 "path {} must cite the batch's session as evidence",
                 outcome.path.as_str()
             );
+        }
+    }
+
+    /// Answers with a fixed structured response and keeps every prompt.
+    struct SourceCapturingLlm {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        response: serde_json::Value,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for SourceCapturingLlm {
+        fn name(&self) -> &'static str {
+            "source-capturing"
+        }
+        fn model(&self) -> &str {
+            "source-capturing"
+        }
+        async fn complete(
+            &self,
+            _request: ChatRequest,
+        ) -> ai_memory_llm::LlmResult<ai_memory_llm::ChatResponse> {
+            unreachable!("consolidation only uses structured completion");
+        }
+        async fn complete_structured_raw(
+            &self,
+            request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> ai_memory_llm::LlmResult<serde_json::Value> {
+            self.seen.lock().unwrap().push(format!("{request:?}"));
+            Ok(self.response.clone())
+        }
+    }
+
+    /// #2164 step 1: a consolidated page names exactly the observations its
+    /// prompt carried. The session is longer than the projection's selection
+    /// cap, so the prompt omits some rows; those must not be listed, and
+    /// every page of a batch lists the same set. Citing the whole session
+    /// instead of `projected.source_ids` fails this test.
+    #[tokio::test]
+    async fn consolidated_pages_name_exactly_the_observations_in_the_prompt() {
+        for multi in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (store, wiki, session, ws, proj) = batch_fixture(tmp.path()).await;
+            // `batch_fixture` seeded one observation; add enough to pass the cap.
+            let extra = MAX_PROJECTED_OBSERVATIONS + 40;
+            {
+                let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+                for n in 0..extra {
+                    conn.execute(
+                        "INSERT INTO observations \
+                         (id, session_id, workspace_id, project_id, kind, title, body, created_at) \
+                         VALUES (?1, ?2, ?3, ?4, 'post-tool-use', 'tool', 'routine output', ?5)",
+                        rusqlite::params![
+                            ai_memory_core::ObservationId::new().as_bytes(),
+                            session.as_bytes(),
+                            ws.as_bytes(),
+                            proj.as_bytes(),
+                            1_700_000_000_001_i64 + i64::try_from(n).unwrap(),
+                        ],
+                    )
+                    .unwrap();
+                }
+            }
+            let session_ids: Vec<String> = {
+                let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+                let mut stmt = conn
+                    .prepare("SELECT id FROM observations WHERE session_id = ?1")
+                    .unwrap();
+                stmt.query_map([session.as_bytes()], |row| row.get::<_, Vec<u8>>(0))
+                    .unwrap()
+                    .map(|id| {
+                        ai_memory_core::ObservationId::from_slice(&id.unwrap())
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect()
+            };
+            assert_eq!(session_ids.len(), extra + 1);
+
+            let session_path = format!("sessions/{session}.md");
+            let response = if multi {
+                serde_json::json!({
+                    "rationale": "test provenance",
+                    "updates": [
+                        {
+                            "path": session_path,
+                            "tier": "episodic",
+                            "kind": "fact",
+                            "title": "Session narrative",
+                            "body_markdown": "Session body.",
+                            "tags": []
+                        },
+                        {
+                            "path": "concepts/queue.md",
+                            "tier": "semantic",
+                            "kind": "fact",
+                            "title": "Queue",
+                            "body_markdown": "Concept body.",
+                            "tags": []
+                        }
+                    ]
+                })
+            } else {
+                serde_json::json!({
+                    "title": "Queue decision",
+                    "body_markdown": "The queue is bounded.",
+                    "tags": [],
+                })
+            };
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let consolidator = Consolidator::new(
+                store.reader.clone(),
+                store.writer.clone(),
+                wiki.clone(),
+                Arc::new(SourceCapturingLlm {
+                    seen: seen.clone(),
+                    response,
+                }),
+                ws,
+                proj,
+            );
+            let actor = ai_memory_core::ActorContext::anonymous();
+            let paths: Vec<String> = if multi {
+                consolidator
+                    .consolidate_session_multi(session, false, actor, None, None)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|outcome| outcome.path.as_str().to_owned())
+                    .collect()
+            } else {
+                consolidator
+                    .consolidate_session(session, false, actor, None, None)
+                    .await
+                    .unwrap();
+                vec![session_path.clone()]
+            };
+            assert_eq!(paths.len(), if multi { 2 } else { 1 });
+
+            let prompts = seen.lock().unwrap().clone();
+            assert_eq!(prompts.len(), 1, "one prompt compiled the pages");
+            let mut in_prompt: Vec<String> = session_ids
+                .iter()
+                .filter(|id| prompts[0].contains(&format!("id: {id}")))
+                .cloned()
+                .collect();
+            in_prompt.sort();
+            assert_eq!(in_prompt.len(), MAX_PROJECTED_OBSERVATIONS);
+            assert!(in_prompt.len() < session_ids.len(), "the prompt omits rows");
+
+            for path in paths {
+                let read = store
+                    .reader
+                    .page_compiled_sources(
+                        ws,
+                        proj,
+                        path.clone(),
+                        ai_memory_core::OwnerFilter::Any,
+                        0,
+                        ai_memory_store::MAX_COMPILED_SOURCES_PAGE,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut listed: Vec<String> = read
+                    .sources
+                    .iter()
+                    .map(|source| source.observation_id.to_string())
+                    .collect();
+                listed.sort();
+                assert_eq!(
+                    listed, in_prompt,
+                    "{path} (multi = {multi}) lists exactly the prompt's observations"
+                );
+            }
         }
     }
 
@@ -6010,6 +7157,7 @@ mod tests {
                 author_id: None,
                 actor: ai_memory_core::ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -6047,6 +7195,7 @@ mod tests {
                 author_id: None,
                 actor: ai_memory_core::ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -6080,6 +7229,7 @@ mod tests {
                 author_id: None,
                 actor: ai_memory_core::ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -6123,6 +7273,7 @@ mod tests {
                 author_id: None,
                 actor: ai_memory_core::ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -6217,6 +7368,7 @@ mod tests {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -6241,6 +7393,7 @@ mod tests {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -6384,6 +7537,7 @@ mod tests {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();

@@ -191,6 +191,12 @@ children; the orchestrator must report those lifecycle transitions.
 
 `POST /hook` remains available, but its `202` response precedes persistence.
 Prefer `/hook/batch` when the producer needs an inline processing acknowledgement.
+A session belongs to the agent it was first captured under. An event naming it
+under another agent is dropped (`dropped_collision` in a batch). Once the server
+has seen that, it answers the same caller's later `POST /hook` events for the
+session with `409` and `{"error":"agent_mismatch","bound_agent":"<agent>"}`.
+Treat a 409 as terminal: re-sending the event under the same label cannot
+succeed.
 
 ## Boundaries
 
@@ -200,6 +206,15 @@ Generated integrations also retain their existing queue disposal behavior,
 which can drain previously captured events. Choose the capture owner before
 the execution's first event; switching midway cannot deduplicate events already
 produced by independent paths.
+
+Native assistant capture (`--capture-assistant`) spawns a separate
+`ai-memory hook` for the turn's Stop. The generated Pi and OpenCode 2 extensions
+drain their direct-hook queue before that spawn, so the Stop follows the turn's
+already-enqueued prompt and tool events on the online path. This ordering is
+best-effort and online only: a queued event that fails is spooled and recovered
+on a separate drain, so its order across an offline backlog, or across a process
+restart, is not guaranteed. The `agent_end` (OpenCode 2: execution) handler
+calls the funnel fire-and-forget, so the drain never blocks the turn.
 
 Manual backfill, the importer, `finalize-session` and managed transcript import
 through `ai-memory run` retain their existing behavior. Do not combine them as

@@ -22,13 +22,14 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ai_memory_consolidate::{DreamCancel, DreamConfig, EmbeddingCoord, run_dream_pass};
 use ai_memory_core::{ActorContext, PageId, PagePath, ProjectId, Tier, WorkspaceId};
 use ai_memory_llm::{
-    ChatRequest, ChatResponse, Embedder, LlmProvider, LlmResult, SyntheticEmbedder,
+    ChatRequest, ChatResponse, Embedder, LlmOperationId, LlmProvider, LlmResult, LlmSubject,
+    LlmWorkload, SyntheticEmbedder,
 };
 use ai_memory_store::{DecayParams, Store};
 use ai_memory_wiki::{Wiki, WritePageRequest};
@@ -47,6 +48,11 @@ struct FakeMergeLlm {
     calls: Arc<AtomicUsize>,
     saw_schema_field: Arc<AtomicUsize>,
     cancel_after_first: Option<DreamCancel>,
+    edit_during_merge: Option<(Wiki, WorkspaceId, ProjectId, String)>,
+    /// Replaces the echoed prompt, to model a rewrite that drops a fact.
+    fixed_body: Option<&'static str>,
+    /// Every operation id the merges were made under.
+    operations: Arc<Mutex<Vec<LlmOperationId>>>,
 }
 
 impl FakeMergeLlm {
@@ -55,6 +61,9 @@ impl FakeMergeLlm {
             calls: Arc::new(AtomicUsize::new(0)),
             saw_schema_field: Arc::new(AtomicUsize::new(0)),
             cancel_after_first: None,
+            edit_during_merge: None,
+            fixed_body: None,
+            operations: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -94,6 +103,8 @@ impl LlmProvider for FakeMergeLlm {
         let calls = self.calls.clone();
         let saw_schema = self.saw_schema_field.clone();
         let cancel = self.cancel_after_first.clone();
+        let edit = self.edit_during_merge.clone();
+        let fixed_body = self.fixed_body;
         Box::pin(async move {
             let n = calls.fetch_add(1, Ordering::SeqCst);
             // Invariant #7: the merge must be a JSON-schema structured call, and
@@ -111,16 +122,54 @@ impl LlmProvider for FakeMergeLlm {
             {
                 cancel.cancel();
             }
+            // The merge has read every source before this provider call. A
+            // user correction here must not be replaced by that old snapshot.
+            if let Some((wiki, ws, proj, path)) = edit {
+                wiki.write_page(WritePageRequest {
+                    workspace_id: ws,
+                    project_id: proj,
+                    path: PagePath::new(&path).unwrap(),
+                    frontmatter: serde_json::json!({"title": "Fresh correction"}),
+                    body: FRESH_CORRECTION.into(),
+                    tier: Tier::Semantic,
+                    pinned: true,
+                    title: None,
+                    admission_ctx: None,
+                    author_id: None,
+                    actor: ActorContext::anonymous(),
+                    evidence: Vec::new(),
+                    trust_class: None,
+                })
+                .await
+                .unwrap();
+            }
             let prompt = request
                 .messages
                 .first()
                 .map(|m| m.content.clone())
                 .unwrap_or_default();
+            let body = fixed_body.map_or_else(
+                || format!("Dream-merged coherent page.\n\n{prompt}"),
+                str::to_string,
+            );
             Ok(serde_json::json!({
                 "title": "Dream Merge",
-                "body_markdown": format!("Dream-merged coherent page.\n\n{prompt}"),
+                "body_markdown": body,
             }))
         })
+    }
+    fn complete_structured_raw_with_operation_id<'life0, 'async_trait>(
+        &'life0 self,
+        request: ChatRequest,
+        schema: serde_json::Value,
+        operation_id: LlmOperationId,
+    ) -> Pin<Box<dyn Future<Output = LlmResult<serde_json::Value>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.operations.lock().unwrap().push(operation_id);
+        self.complete_structured_raw(request, schema)
     }
 }
 
@@ -176,6 +225,7 @@ async fn write(fx: &Fixture, path: &str, body: &str) -> PageId {
             author_id: None,
             actor: ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap()
@@ -202,6 +252,7 @@ async fn write_with_summary(fx: &Fixture, path: &str, body: &str, summary: &str)
             author_id: None,
             actor: ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap()
@@ -340,6 +391,7 @@ fn dream_on() -> DreamConfig {
         max_clusters_per_run: 0,
         min_cold_pages: 0,
         idle_window_secs: 0,
+        output_language: None,
     }
 }
 
@@ -356,6 +408,117 @@ const K8S_A: &str = "Kubernetes pod scheduling node selector affinity rules for 
      autoscaler deployment on the staging namespace were tuned for the unique setting max-nodes-42.";
 const K8S_B: &str = "Kubernetes pod scheduling node selector affinity rules for the cluster \
      autoscaler deployment on the staging namespace were tuned for the unique setting max-nodes-99.";
+
+const FRESH_CORRECTION: &str =
+    "Fresh user correction: this semantic, pinned page must remain current.";
+
+async fn concurrent_member_write_skips_whole_cluster(edit_survivor: bool) {
+    let fx = seed_fixture(true).await;
+    write(&fx, "sessions/a.md", DUP_A).await;
+    write(&fx, "sessions/b.md", DUP_B).await;
+    for path in ["sessions/a.md", "sessions/b.md"] {
+        backdate_latest(&fx, path, COLD_DAYS);
+    }
+    let cfg = dream_on();
+    let mut llm = FakeMergeLlm::new();
+    let plan = run_dream_pass(
+        &fx.store.reader,
+        &fx.wiki,
+        Some(&llm),
+        fx.ws,
+        fx.proj,
+        &DecayParams::default(),
+        0.0,
+        &cfg,
+        &DreamCancel::new(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.merges.len(), 1);
+    let merge = &plan.merges[0];
+    let (edited, peer) = if edit_survivor {
+        (&merge.survivor, &merge.merged[0])
+    } else {
+        (&merge.merged[0], &merge.survivor)
+    };
+    let peer_body = latest_body(&fx, peer);
+    let peer_id = fx
+        .store
+        .reader
+        .latest_page_id_by_ids(fx.ws, fx.proj, peer.clone())
+        .await
+        .unwrap();
+    llm.edit_during_merge = Some((fx.wiki.clone(), fx.ws, fx.proj, edited.clone()));
+
+    let report = run_dream_pass(
+        &fx.store.reader,
+        &fx.wiki,
+        Some(&llm),
+        fx.ws,
+        fx.proj,
+        &DecayParams::default(),
+        0.0,
+        &cfg,
+        &DreamCancel::new(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(report.clusters_considered, 1);
+    assert_eq!(
+        report.clusters_merged, 0,
+        "a changed member refuses the whole cluster"
+    );
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.pages_rewritten, 0);
+    assert_eq!(report.pages_superseded, 0);
+    assert!(report.merges.is_empty());
+    assert_eq!(latest_body(&fx, edited), FRESH_CORRECTION);
+    let fm = latest_frontmatter(&fx, edited);
+    assert_eq!(fm.get("tier"), Some(&serde_json::json!("semantic")));
+    assert_eq!(fm.get("pinned"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        fx.wiki
+            .read_page(fx.ws, fx.proj, &PagePath::new(edited).unwrap())
+            .unwrap()
+            .body,
+        FRESH_CORRECTION
+    );
+    assert_eq!(latest_body(&fx, peer), peer_body);
+    assert_eq!(
+        fx.wiki
+            .read_page(fx.ws, fx.proj, &PagePath::new(peer).unwrap())
+            .unwrap()
+            .body,
+        peer_body
+    );
+    assert_eq!(
+        fx.store
+            .reader
+            .latest_page_id_by_ids(fx.ws, fx.proj, peer.clone())
+            .await
+            .unwrap(),
+        peer_id
+    );
+    assert_eq!(
+        superseded_row_count(&fx),
+        1,
+        "only the user correction superseded a page"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_survivor_write_skips_whole_cluster() {
+    concurrent_member_write_skips_whole_cluster(true).await;
+}
+
+#[tokio::test]
+async fn concurrent_loser_write_skips_whole_cluster() {
+    concurrent_member_write_skips_whole_cluster(false).await;
+}
 
 /// B2: flag ON — the near-duplicates collapse to one LLM-rewritten survivor; the
 /// survivor keeps every source fact; the loser is superseded (reachable); the
@@ -442,6 +605,48 @@ async fn flag_on_merges_cluster_via_llm() {
 /// B2 shares A3's `adaptive_eps`, so it shares the pair fix: a cold set of
 /// exactly two near-duplicates, with no third page to give the k-distance
 /// elbow a neighbour, still forms one cluster and reaches the LLM merge.
+/// A dream pass reads one project and acts for nobody: its merges carry the
+/// project's scope and no user in the request metadata.
+#[tokio::test]
+async fn the_merge_operation_names_the_project_it_reads() {
+    let fx = seed_fixture(true).await;
+    write(&fx, "sessions/a.md", DUP_A).await;
+    write(&fx, "sessions/b.md", DUP_B).await;
+    for p in ["sessions/a.md", "sessions/b.md"] {
+        backdate_latest(&fx, p, COLD_DAYS);
+    }
+
+    let llm = FakeMergeLlm::new();
+    let operations = llm.operations.clone();
+    let report = run_dream_pass(
+        &fx.store.reader,
+        &fx.wiki,
+        Some(&llm),
+        fx.ws,
+        fx.proj,
+        &DecayParams::default(),
+        0.0,
+        &dream_on(),
+        &DreamCancel::new(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.clusters_merged, 1, "the merge applied: {report:?}");
+    let operations = operations.lock().unwrap();
+    assert_eq!(operations.len(), 1);
+    assert_eq!(operations[0].workload(), LlmWorkload::Dream);
+    assert_eq!(
+        operations[0].subject(),
+        Some(&LlmSubject {
+            workspace: Some("default".into()),
+            project: Some("scratch".into()),
+            user: None,
+        })
+    );
+}
+
 #[tokio::test]
 async fn flag_on_merges_a_pair_with_no_other_cold_page() {
     let fx = seed_fixture(true).await;
@@ -480,6 +685,46 @@ async fn flag_on_merges_a_pair_with_no_other_cold_page() {
         survivor_body.contains("crates/ai-memory-store/src/ops.rs")
             && survivor_body.contains("crates/ai-memory-store/src/reader.rs"),
         "survivor keeps every source fact: {survivor_body}"
+    );
+    assert!(report.merges[0].dropped_keep_tokens.is_empty());
+}
+
+/// The fake above echoes every source, so the survivor keeps both paths by
+/// construction. A real model can drop one; the report must name it, and the
+/// merge must still land (report-only).
+#[tokio::test]
+async fn merge_that_drops_a_source_fact_reports_it() {
+    let fx = seed_fixture(true).await;
+    write(&fx, "sessions/a.md", DUP_A).await;
+    write(&fx, "sessions/b.md", DUP_B).await;
+    for p in ["sessions/a.md", "sessions/b.md"] {
+        backdate_latest(&fx, p, COLD_DAYS);
+    }
+
+    let mut llm = FakeMergeLlm::new();
+    llm.fixed_body = Some("Flaky retention sweep; culprit crates/ai-memory-store/src/ops.rs.");
+    let report = run_dream_pass(
+        &fx.store.reader,
+        &fx.wiki,
+        Some(&llm),
+        fx.ws,
+        fx.proj,
+        &DecayParams::default(),
+        0.0,
+        &dream_on(),
+        &DreamCancel::new(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        report.clusters_merged, 1,
+        "the merge still lands: {report:?}"
+    );
+    assert_eq!(
+        report.merges[0].dropped_keep_tokens,
+        ["crates/ai-memory-store/src/reader.rs", "reader.rs"]
     );
 }
 

@@ -30,7 +30,10 @@ project-scoped tool call because they cannot attach the real lifecycle-hook
 session id. Without a marker override, static clients derive the project from normalized
 `upstream`, then `origin`, joining the full hostless path with the standard safe
 name mapping; only no-valid-remote checkouts use their folder basename.
-Session-aware bridges keep automatic current-project routing.
+Session-aware bridges keep automatic current-project routing. The session-less
+`ai-memory mcp-bridge --no-session-id` applies this derivation itself, from its
+launch directory, to a call that names no scope
+([`auto-scope.md`](auto-scope.md#the-session-less-bridges-launch-scope)).
 
 ## Where to put it
 
@@ -46,19 +49,24 @@ workspace-only markers resolve the canonical repository-path project, with
 A marker whose only content is a `[capture]` section (see
 [Capture exclusions](#capture-exclusions) below) is **transparent** to this
 walk: `workspace`, `project`, `project_strategy`, and the other forwarded
-settings (`drop_subagent_captures`, `[recall] default_global`, `[briefing]`
-keys) are resolved from the nearest ancestor marker that declares at least
-one of them, skipping past any nearer marker that declares nothing but
-`[capture]`. A subdirectory marker added only to exclude some paths from
-capture therefore no longer resets scope to `default` / basename for that
-subtree. `[capture]`/`ignore_paths` itself is unaffected by this and always
-comes from the nearest marker, even a capture-only one.
+settings (`drop_subagent_captures`, `[recall] default_global`, `[briefing]`,
+`[profile]`, `[retrieval] default_result_limit`, `[retrieval] min_relevance`,
+`[handoff]` and `[recovery]`
+keys) are resolved from the nearest
+ancestor marker that declares at least one of them, skipping past any nearer
+marker that declares nothing but `[capture]`. A subdirectory marker added only
+to exclude some paths from capture therefore no longer resets scope to
+`default` / basename for that subtree. `[capture]`/`ignore_paths` itself is
+unaffected by this and always comes from the nearest marker, even a
+capture-only one.
 
 The marker path is shared by the POSIX/PowerShell hook scripts and the
 generated OpenCode / OMP / Pi / OpenClaw TypeScript integrations. In all cases,
 hook capture and handoff lookup send the same `cwd`, `workspace`, `project`,
-`project_strategy`, `drop_subagent`, `default_global`, `briefing`, and
-`briefing_budget` query params to the server when a marker declares them;
+`project_strategy`, `drop_subagent`, `default_global`, `briefing`,
+`briefing_budget`, `profile_contribute`, `profile_consume`,
+`default_result_limit`, `min_relevance`, `handoff`, and
+`recovery` query params to the server as applicable;
 handoff lookup also sends `cwd` when no marker exists so the default
 `project = basename(cwd)` route works consistently. Every client also sends
 `identity` / `identity_src` when the checkout has a repository identity (see
@@ -191,6 +199,43 @@ inject_on_session_start = "true"
 # defaults to 4000.
 max_chars = 4000
 
+# Optional. Hand the same brief to each `claude-code` subagent when it starts
+# (`SubagentStart`), so a delegated task begins with the project's rules and
+# slots too. Independent of `inject_on_session_start`; `max_chars` bounds it,
+# and that agent's 10,000-character hook context limit caps it. It comes
+# from the read-only `GET /brief`, which never reads or claims a handoff, so a
+# subagent cannot take its parent session's baton; a server without that
+# route answers 404 and the subagent starts without a brief. Off by default:
+# every subagent pays for the brief in tokens, so opt in per repo.
+inject_on_subagent_start = "true"
+
+# Optional. Override this project's handoff delivery at session start. Only an
+# explicit false / "no" / "off" / "0" turns it off; `true` turns it back on even
+# when the server's `[handoff] deliver_on_session_start` is false. Handoffs are
+# still created when a session ends, and stay open (an agent can still take one
+# with `memory_handoff_accept`), so only the automatic delivery stops. The
+# brief, the profile digest and everything else on start are unchanged.
+[handoff]
+deliver_on_session_start = false
+
+# Optional. Override delivery of the unfinished-session recovery snapshot at
+# session start. Only an explicit false / "no" / "off" / "0" turns it off;
+# `true` turns it back on even when the server's `[recovery]
+# deliver_on_session_start` is false. This also suppresses the snapshot's
+# backfill marker. The source session remains open and its lifecycle is
+# unchanged. Independent of [handoff]: handoffs, managed context, the brief,
+# the profile digest and the inbox notice are unchanged.
+[recovery]
+deliver_on_session_start = false
+
+# Optional. Show Claude Code the count-only pending-inbox notice on every
+# user prompt while the count or the inbox's names change, instead of only
+# at session start. The notice never carries message text; the agent still
+# pops and reviews the message itself. A marker that sets only [messaging]
+# is a settings boundary. Off by default.
+[messaging]
+inbox_notice_on_prompt = "true"
+
 # Optional. The cross-project profile (docs/cross-project-profile.md): your
 # usual choices from other projects, delivered at session start as defaults
 # below this repository's rules file. Both keys default to on.
@@ -203,6 +248,23 @@ max_chars = 4000
 [profile]
 contribute = false
 consume = false
+
+# Optional. This project's default result count for `memory_query` when a call
+# gives no explicit `limit` (1..=100). Forwarded by every hook client at session
+# start and recorded on the project; removing the key clears it back to the
+# global `[retrieval] default_result_limit`, then the built-in 10. An explicit
+# per-call `limit` always wins. An out-of-range value is ignored.
+#
+# Optional. This project's default relevance floor for `memory_query` when a
+# call gives no explicit `min_relevance` (0.0..=1.0): hits scoring below it are
+# excluded before the count limit. Forwarded and recorded the same way; removing
+# the key clears it back to the global `[retrieval] min_relevance`, then no
+# floor. A per-call `min_relevance` always wins, and an out-of-range value is
+# ignored. It needs a configured reranker — a query that resolves a floor with
+# none available is rejected.
+[retrieval]
+default_result_limit = 25
+min_relevance = 0.2
 ```
 
 **Naming** for `workspace` and `project`: the server stores both names
@@ -262,7 +324,8 @@ in the home marker remain the fallback, followed by the default remote-path
 identity and then the installed/cwd fallback; explicit CLI scope always wins. A matched route replaces
 only the root `workspace`, `project`, `identity`, `identity_style`, `aliases`, and
 `project_strategy` routing fields. Root `server`, `drop_subagent_captures`,
-`[recall]`, `[briefing]`, and `[profile]` settings still apply.
+`[recall]`, `[briefing]`, `[profile]`, `[handoff]`, `[recovery]`, and
+`[messaging]` settings still apply.
 
 A home route map is bounded to 64 routes, a 64 KiB file, 512 UTF-8 bytes per
 selector, and 512 UTF-8 bytes per scalar value. Its portable grammar permits
@@ -293,9 +356,38 @@ values are ignored and behave like the default `basename(cwd)` strategy.
 falsy (`false` / `0` / `no` / `off`, quoted or bare). A marker that sets only
 `[profile]` keys is a settings boundary, like one with `[briefing]` keys.
 
+`[handoff] deliver_on_session_start` overrides the server-wide
+`[handoff] deliver_on_session_start` in either direction and defaults to on
+when neither is set. Clients forward the declared value on the session-start
+fetch (`handoff=0` when falsy, `handoff=1` otherwise, quoted or bare). An
+exact empty quoted value is absent and sends nothing; a whitespace-only value
+counts as declared. `false` makes the server read nothing, claim nothing and
+add no handoff or continuity notice for that project, while `true` restores
+delivery under a server default of `false`. A marker that sets only
+`[handoff]` is a settings boundary, like one with `[briefing]` or `[profile]`
+keys. Use it for projects
+whose automatic handoffs are mostly noise, such as a bot fleet driven by
+routines and webhooks. Old hook files send only `0`, so a project that turns
+delivery back on needs the hook update described in
+[install.md](install.md#hook-files-after-an-update).
+
+`[recovery] deliver_on_session_start` overrides the server-wide
+`[recovery] deliver_on_session_start` the same way. Clients forward
+`recovery=0` when falsy and `recovery=1` otherwise; the empty-value rule is
+the same. `0` suppresses only the unfinished-session recovery snapshot and its
+backfill marker, and `1` restores it under a server default of `false`. The
+source session stays open, and handoffs, managed context, the brief, the
+profile digest and the inbox notice are still delivered. A marker that sets
+only `[recovery]` is a settings boundary. Use this in projects with long-lived
+parallel sessions, where another
+session's recovery snapshot is usually noise for that layout. The same stale
+hook caveat as `[handoff]` applies when opting back in.
+
 `[recall] default_global` applies to an agent's unscoped `memory_query` and
-`memory_recent` calls. A `memory_query` with `as_of` is not broadened: it
-reads the current project as it stood at that instant, and an explicit
+`memory_recent` calls. On `memory_query`, an explicit `global: false` keeps
+the resolved project, even when the marker enables global recall. Explicit
+`workspace` + `project` or `scopes` also override the marker. A query with
+`as_of` reads the current project as it stood at that instant, and an explicit
 `global=true` with `as_of` is refused. The `ai-memory search` and
 `ai-memory recent` terminal commands do not read it: those commands stay
 scoped to the current project and cover every project only when you pass
@@ -303,7 +395,8 @@ scoped to the current project and cover every project only when you pass
 [usage.md](usage.md#search-from-the-terminal) and
 [usage.md](usage.md#recent-pages-from-the-terminal)).
 
-`default_global` and `inject_on_session_start` accept a truthy value
+`default_global`, `inject_on_session_start`, `inject_on_subagent_start` and
+`inbox_notice_on_prompt` accept a truthy value
 (`true` / `1` / `yes` / `on`, quoted or bare; section-style keys are
 parsed leniently); anything else behaves as absent. `max_chars` is a
 plain integer.
@@ -324,12 +417,16 @@ pages stay reachable on demand through `memory_query`, which unions them.
 subagent captures stored as usual. Top-level (non-subagent) sessions are
 always stored regardless, including Claude Code sessions launched with
 `--agent`: `agent_type` alone describes the selected agent, while a non-empty
-`agent_id` identifies a subagent. Claude Code reports a subagent under the
-parent's `session_id`, so only the events carrying `agent_id` (plus
+`agent_id` identifies a subagent. Claude Code, Codex, Qwen Code, Kimi Code and
+CodeBuddy report a subagent under the parent's `session_id`, so only the
+subagent's own events (those carrying `agent_id`, plus
 `SubagentStart`/`SubagentStop`) are dropped and the parent session's own
-prompts, Stop, SessionEnd and summary are kept. Grok's `subagentType` marker
-still identifies subagent captures. The OMP extension posts every event of a
-subagent session with `agent_id`, so the whole subagent session is dropped,
+prompts, Stop, SessionEnd and summary are kept. Cline puts `agent_id` on every
+event, the root agent's included, so a Cline event is a subagent's only when
+it carries a non-empty `parent_agent_id`, and only those events are dropped.
+Grok's `subagentType` marker still identifies subagent captures. The OMP
+extension posts every event of a subagent session with `agent_id`, so the
+whole subagent session is dropped,
 while an advisor's tool calls stay with the session they advise. This is
 per-project on purpose: there is no server-global
 switch, so opting one noisy project in never sheds subagent captures for the
@@ -406,6 +503,31 @@ handoff is fetched, and a one-line warning goes to the hook's stderr. It never
 falls back to the install default, because that would deliver one team's
 capture to another team's server.
 
+The commands that work on the checkout you run them in follow the same route,
+so they reach the server your hooks capture to: `run`, `resume`, `continue`,
+`show`, `workstreams`, `workstream-search`, `rename-workstream`, `doctor`,
+`search`, `recent`, `read-page`, `write-page`, `delete-page`,
+`restore-page`, `handoffs`, `message`, `pending-writes`, `profile`, `lint`,
+`forget-sweep`, `curator`, `auto-improve`, `auto-improve-report`, `embed`,
+`bootstrap`, `backfill`, `repair-backfill-timestamps`, `repair-split`,
+`finalize-session`, `rename-project`, `move-project`, `merge-project`,
+`move-session`, `purge-project` and `purge-session` (their preview without
+`--confirm` included). They use the profile's URL and stored token, never
+the bearer from your config, and they fail
+closed with the same reason the hook reports when the profile does not
+resolve. They match the profile's roots against the directory as your
+shell names it (`PWD`, when it is the same directory as the process's working
+directory), the way a harness reports it to the hooks, so a checkout reached
+through a symlink, or macOS's `/var` (really `/private/var`), routes the same
+for both. `AI_MEMORY_SERVER_URL` in the environment still wins for one
+invocation, and `AI_MEMORY_IGNORE_MARKER=1` skips the marker as it does for
+scope. Install-wide commands (`status`, `list-projects`, `backup`, `user`,
+`api-key`, `project access`, `setup` and the other admin commands) keep using
+the configured server. `run --jail` refuses a profile-routed checkout,
+because the jailed run cannot read the profile's token; set
+`AI_MEMORY_SERVER_URL` and a least-privilege `AI_MEMORY_AUTH_TOKEN` for that
+launch instead.
+
 Routing is inherited down the tree, unlike the other keys. The nearest marker
 that declares `server` decides, so a nested marker that only sets `workspace`,
 or only `[capture]`, keeps its ancestor's profile. A nested marker can select
@@ -432,7 +554,8 @@ Re-running `ai-memory server add` for an existing profile keeps its roots when
 `--root` is omitted, so rotating a token cannot lift the restriction. Changing
 a profile's `--url` without a new token discards the old token first: a token
 belongs to the server it was issued for, so the profile refuses events until
-you add one for the new URL.
+you add one for the new URL. Both `[servers.<name>]` tables and an inline
+`servers = { ... }` table can be read and updated by these commands.
 
 Check the decision for a directory without sending anything:
 
@@ -449,15 +572,21 @@ names the profile; no URL, path or token is printed.
 
 **Supported integrations.** Native `ai-memory hook` commands route profiles,
 including the session-start handoff fetch, the spooled events drained later,
-and the one-time boot backfill. The generated TypeScript integrations
-(`opencode`, `opencode2`, `omp`, `pi`, `openclaw`) do not route yet: a
-repository whose marker selects a profile emits nothing from them and fetches
-no handoff. The script hooks (the `.sh` and `.ps1` bundles used by the
-`AI_MEMORY_HOOK_PLATFORM` override, the Docker host wrapper and `setup-agent`
-snippets) cannot route either, and likewise drop a routed repository's events
-and handoff fetch. Clients older than this change ignore the key and deliver to
-their install default, so upgrade every client before adding `server` to a
-shared marker.
+and the one-time boot backfill. The generated OpenCode plugins (`opencode` and
+`opencode2`) route a profile repository through that native hook: its events and
+its session-start handoff are captured on the profile's server, with the
+profile's own token, never the install default. The plugin passes the profile
+name it read from the marker as `ai-memory hook --expected-profile`, and the
+native binary re-resolves the route from the directory and captures nothing
+unless it is exactly that profile, so a divergent walk or a missing binary drops
+rather than falling back. The other generated integrations (`omp`, `pi`,
+`openclaw`) do not route yet: a repository whose marker selects a profile emits
+nothing from them and fetches no handoff. The script hooks (the `.sh` and `.ps1`
+bundles used by the `AI_MEMORY_HOOK_PLATFORM` override, the Docker host wrapper
+and `setup-agent` snippets) cannot route either, and likewise drop a routed
+repository's events and handoff fetch. Clients older than this change ignore the
+key and deliver to their install default, so upgrade every client before adding
+`server` to a shared marker.
 
 **Known limits.**
 
@@ -467,12 +596,19 @@ shared marker.
   rejected one with the install token, or re-send one addressed to a dead
   loopback port to the server in `config.toml`. Upgrade every install that
   shares a data dir.
-- **MCP and `ai-memory run`.** Profiles route hook capture only. The MCP
-  server entry and `ai-memory run` (its managed-run ledger and heartbeats)
-  still talk to the server they were configured with, so in a routed
-  repository they reach the install default. Point that repository's MCP
-  client at its own server with a per-repository `.mcp.json`, and avoid
-  `ai-memory run` there until it learns profiles.
+- **MCP.** Profiles route hook capture and the checkout commands listed
+  above, `ai-memory run` and its managed-run ledger included. The MCP server
+  entry, including `ai-memory mcp-bridge`, still talks to the server it was
+  configured with, so in a routed repository it reaches the install default.
+  Point that repository's MCP client at its own server with a per-repository
+  `.mcp.json`.
+- **OpenCode routed handoff.** The native hook claims a handoff exactly once,
+  so a crash after it claims the profile repository's handoff but before the
+  OpenCode plugin injects it loses that handoff (the same window the native
+  session-start path already has). The plugin also leaves a routed same-profile
+  `session.moved` uncaptured: its session-start is owned by the handoff path,
+  which does not run for a mid-session move. A cross-profile move stays
+  unsupported, as before.
 
 Profiles use static tokens only. OIDC `auth.json` stays with the install
 default and is never presented to a profile's server.
@@ -591,6 +727,25 @@ subtracts an ignored path. An entry using glob
 syntax the matcher cannot evaluate (`[…]`, `{…}`, `(…)`, `!`) makes the call
 **metadata-only**.
 
+OMP's `read` and `write` can name a file through a suffix of `path`: a line
+selector (`notes.txt:450-455`, `:-5`, `:raw`), an archive member
+(`vault.zip:notes/a.md`), a SQLite table or row (`app.db:users:42`), an
+executable view (`bin:main`), a video time or a query (`data.json?q=.items`).
+OMP reads the file of the full name when one exists and otherwise the part
+before the suffix, so ai-memory also matches every part of the path before a
+`:` or `?`: `secrets.env:1-20` and `key.pem:1-40` drop under `secrets.env` and
+`*.pem` like the bare names, and `vault.zip:notes/a.md` drops under
+`vault.zip`. A Windows drive or device prefix (`C:`, `\\?\`) ends no part, and
+a path with more than 32 parts is **metadata-only**.
+
+Both harnesses also rewrite a file-tool path before opening it, and ai-memory
+matches the rewritten path as well. OMP's `read`, `write` and `edit` drop a
+stray leading `:` before a path (`:/repo/secrets.env`, `:./key.pem`) and a
+leading `@` before an absolute path or `~` (`@/repo/secrets.env`). Pi's drop
+any leading `@` (`@secrets.env`). Both read a `file://` URL as the path it
+names. In the generated extension a path that starts with `:` is
+**metadata-only**, since the extension cannot place it.
+
 Recognized shell tools (`Bash`, `PowerShell`, `shell`, `exec`, `execute_bash`,
 `terminal`, Gemini CLI's `run_shell_command`, …) have no path field, so the command line is split into words lexically, the way
 a POSIX shell quotes and separates them, without expanding or running anything.
@@ -675,6 +830,19 @@ generated integrations match file-tool and shell paths without regard to case
 decomposed accent like the composed letter, as its filesystem does; other POSIX
 hosts compare case-sensitively, and Windows paths always ignore ASCII case.
 
+Claude Code 2.1.269 and later can also report the files a `Bash` command
+changed, in `tool_response.bashEditDiff` (its `changedFiles` and the
+`filePath` of each diff; see the Bash tool in
+[Claude Code's hooks reference](https://code.claude.com/docs/en/hooks)).
+Those paths are matched like file-tool paths, so a command that names no
+ignored path but rewrote one (`make gen`, `npm run codegen`) is **dropped**,
+with its output and the diff of the ignored file. A list that is not in that
+shape, or that names more than the 200 files Claude Code sends, makes the call
+**metadata-only** under an active policy. Claude Code writes the list only in
+some permission modes or with its `bashEditDiffEnabled` setting, leaves out
+files Git ignores, and calls it best effort, so a change it does not list is
+not matched.
+
 In a Windows session (the event's `cwd` is a drive or UNC path), a file-tool
 path, shell argument or `workdir` is read as the file Windows opens, so other
 spellings of an ignored file match its pattern too: Git Bash, MSYS2 and Cygwin
@@ -714,8 +882,9 @@ after leading whitespace as Codex reads them), every directory, file and
 path-like glob argument of a search/list tool (Grep, Glob, LS, `grep_search`,
 `glob`, `list_directory`, `search_file_content`, Hermes `search_files` with its
 `file_glob` filter, and the other agents' equivalents; a grep `pattern` is a
-regular expression and is not read), and every shell argument that spells a
-path (one with a separator, after `~/` expansion) plus the tool's `workdir`, the native hook and the
+regular expression and is not read), every shell argument that spells a
+path (one with a separator, after `~/` expansion) plus the tool's `workdir`,
+and every file a Claude Code shell call lists as changed, the native hook and the
 generated integrations find the marker that governs that location, by the
 same lexical walk as the event's own, and when it is another checkout's (or the
 event's directory has none) apply that marker's policy as well: `cat
@@ -754,7 +923,12 @@ most 256 directories and runs at most 50 ms per call; past any bound the call
 is metadata-only, and so is glob syntax that can leave its leading directories:
 a brace or group spanning a separator, a `..` or `~` alternative, a brace
 expansion that builds one, or a brace-built directory name that older bash
-expands to `..` (`.{*,x}/`). A brace expansion too large to list (more than 64
+expands to `..` (`.{*,x}/`). In a shell argument, a `(` or `{` the shell does
+not expand is text, not glob syntax: one inside quotes or escaped
+(`awk '{print $1/2}'`, `jq '(.a // "x")'`, `echo 'a/{b'`), or in an element of
+an argument vector that no shell runs. Quoted braces that still list
+alternatives (`rg -g '{a/x,b}'`) are looked up once per alternative as well,
+since a program that globs its own argument expands them. A brace expansion too large to list (more than 64
 words) counts as leaving only when its pieces could build such a word; integer
 and letter sequences cannot, so `touch test/file{1..200}.txt` and `cat
 data/{a..h}{1..9}.csv` are walked like any other glob. A `..` after a `**`,
@@ -822,6 +996,12 @@ can be mentioned.
 - a value glued to a short flag is read after the flag's first letter only,
   not after a cluster (`-rf…`), and a `file:` URL's non-ASCII percent-escapes
   are not decoded;
+- OMP and Pi resolve a file-tool path in ways the matcher does not follow:
+  both expand `~` and normalize Unicode spaces before opening it, Pi on
+  Windows reads a Git Bash `/c/x` as `C:\x`, and OMP splits a `read` path
+  that names no file at commas, semicolons or whitespace into several files,
+  so `ignore_paths` sees only the path as spelled, its parts before a `:` or
+  `?`, and the `:`, `@` and `file://` rewrites above;
 - in a Windows session a shell tool's `workdir` spelled `/c/x` is read only
   as Git Bash reads it (`C:\x`), so arguments resolved from it miss a native
   tool's reading (`D:\c\x` from a `cwd` on `D:`); a file-tool path or shell
@@ -1020,7 +1200,10 @@ undeclared checkout with a remote, or a checkout with an explicit
   are one project.
 - An existing project with that name and no identity yet is **claimed in
   place** by the first capture that may write to it, so upgrading moves no
-  memory.
+  memory. A linked worktree (`git worktree add`) claims the project named
+  after its main checkout's folder, so it does not matter which checkout
+  captures first. The server finds the main checkout from the worktree's git
+  metadata, so this needs a server that can read the checkout.
 - If the name already belongs to a different identity, the new repository
   gets its own project, named from its owner (`github.com/orgb/api` →
   `orgb-api`, then `orgb-api-2`, …).
@@ -1194,12 +1377,60 @@ only the structured `workdir` field counts. This changes raw observation
 attribution only; the session row and its compiled session page remain in the
 project where the session began.
 
+Before that lookup, a Hermes event takes `TERMINAL_CWD` (the session's
+`terminal.cwd`) in place of the process directory. A multiplexing Hermes
+gateway exports only its default profile's `terminal.cwd`, so a gateway event
+of a named profile routes instead by a marker in that profile's own Hermes
+home, `<Hermes home>/profiles/<name>/.ai-memory.toml` (under the gateway's
+`HERMES_HOME` when set, else the platform default). It is a normal local marker: `workspace`, `project`,
+`[capture]` and `server` all apply. Without it the event keeps the gateway's
+directory. See [install.md](install.md#hermes-agent-nous-research).
+
 Independently of this setting, under `project_strategy = "repo-root"` a
 mid-session event whose cwd is outside any git repo *and* any marker (agent
 scratch directories, `/tmp`, data folders) already inherits the session's
 project rather than minting a phantom project named `scratchpad` or `data`.
 The host hook resolves repo-root itself, so a missing override already proves
 the cwd resolved to nothing.
+
+### Re-briefing on a project change: `[routing] brief_on_project_change`
+
+`mid_session` decides where a wandering session's observations are *recorded*,
+but the session brief — pinned pages, `_rules/`, `_slots/` — is injected only
+once, at session start, for the project the starting cwd resolved to. A session
+that starts one level up (say `~/projects`, which has no marker) and then works
+inside `~/projects/acme/site` (which has its own marker) never sees that
+project's rules.
+
+`[routing] brief_on_project_change = true` (default `false`) closes that gap for
+Claude Code. When a prompt's cwd resolves **through a marker** to a project
+other than the session's own, and that project has not been briefed in this
+session yet, the server returns its core brief — the same pinned, `_rules/` and
+`_slots/` pages a session start injects, within the same budget — as additional
+context on that prompt.
+
+```toml
+[routing]
+brief_on_project_change = false   # default; true to opt in
+```
+
+It is deliberately narrow:
+
+- **Marker only.** A bare cwd that resolves by git-root or folder name never
+  re-briefs, the same rule `mid_session` applies to rescoping. Only a
+  `.ai-memory.toml` that names a project counts (`project_src=marker`).
+- **A different project only.** A prompt that stays in the session's own project
+  asks for nothing.
+- **Once per project per session.** The server records which projects a session
+  has already been briefed into (bounded and in memory, with a 12-hour TTL);
+  losing that record can only repeat a brief, never skip the first one.
+- **Claude Code only.** It rides Claude Code's `UserPromptSubmit`; a Cursor
+  payload, which runs the same hook settings, is excluded.
+
+The opt-in, the differs-from-the-session test and the once-per-project record
+all live on the server. The hook only asks when a prompt's marker routing
+changed since the last one it asked about, so a session that stays put sends no
+extra request.
 
 ## Who reads the marker
 

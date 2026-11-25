@@ -48,6 +48,7 @@ pub(crate) fn agent_choice_for_harness(harness: ManagedHarness) -> Option<AgentC
         ManagedHarness::Grok => AgentChoice::Grok,
         ManagedHarness::Antigravity => AgentChoice::AntigravityCli,
         ManagedHarness::Copilot => AgentChoice::CopilotCli,
+        ManagedHarness::Gemini => AgentChoice::GeminiCli,
         // No AgentChoice / installer support.
         ManagedHarness::Crush => return None,
     })
@@ -318,6 +319,7 @@ fn wire_installs(config: &Config, targets: WireTargets, overrides: &WireOverride
     // routes it through the bridge or an env-var reference (#552).
     let auth_token = config.auth.renderable_bearer_token().map(str::to_owned);
     let hook_install = |config_file: Option<PathBuf>| InstallHooksArgs {
+        absolute_paths: false,
         agent,
         hooks_dir: overrides.hooks_dir.clone(),
         server_url: server_url.clone(),
@@ -495,9 +497,15 @@ pub(crate) fn ensure_wired_with_env(
         // No sentinel: the check is two small file reads, and a later
         // `claude plugin uninstall` must let the next launch wire again.
         eprintln!(
-            "ai-memory: the ai-memory plugin is enabled in {}; it carries the hooks and MCP \
+            "{}",
+            crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: the ai-memory plugin is enabled in {}; it carries the hooks and MCP \
              entry, so this launch wires nothing for it.",
-            harness.agent()
+                    harness.agent()
+                )
+            )
         );
         return;
     }
@@ -507,35 +515,59 @@ pub(crate) fn ensure_wired_with_env(
 
     if skip_mcp {
         eprintln!(
-            "ai-memory: first managed launch of {} here while the server is unreachable — \
+            "{}",
+            crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: first managed launch of {} here while the server is unreachable — \
              wiring its ai-memory hooks (capture spools locally); the MCP registration waits \
              for the next online launch (disable with --no-autowire or \
              AI_MEMORY_RUN_AUTOWIRE=false).",
-            harness.as_str()
+                    harness.as_str()
+                )
+            )
         );
     } else {
         eprintln!(
-            "ai-memory: first managed launch of {} here — wiring its ai-memory hooks + MCP so \
+            "{}",
+            crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: first managed launch of {} here — wiring its ai-memory hooks + MCP so \
              capture and recall work (disable with --no-autowire or AI_MEMORY_RUN_AUTOWIRE=false).",
-            harness.as_str()
+                    harness.as_str()
+                )
+            )
         );
     }
 
     let mut installs = wire_installs(config, targets, overrides);
     if let Some(project_file) = project_hooks {
         eprintln!(
-            "ai-memory: project-scoped ai-memory hooks found at {}; not wiring the user-level \
+            "{}",
+            crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: project-scoped ai-memory hooks found at {}; not wiring the user-level \
              Claude Code settings on top of them.",
-            project_file.display()
+                    project_file.display()
+                )
+            )
         );
         installs.hooks.clear();
     }
     let warn_hooks = |reason: &str| {
         eprintln!(
-            "ai-memory: could not auto-install {} hooks ({reason}); continuing launch. \
+            "{}",
+            crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: could not auto-install {} hooks ({reason}); continuing launch. \
              Wire them manually with `ai-memory install-hooks --agent {} --apply`.",
-            harness.as_str(),
-            agent.kind().as_str()
+                    harness.as_str(),
+                    agent.kind().as_str()
+                )
+            )
         );
     };
     // Install MCP first so a major-version migration has one canonical selected
@@ -570,9 +602,15 @@ pub(crate) fn ensure_wired_with_env(
                 ) =>
             {
                 eprintln!(
-                    "ai-memory: keeping the existing session-aware {} MCP bridge; not \
+                    "{}",
+                    crate::localization::diagnostic(
+                        &config.i18n,
+                        format!(
+                            "ai-memory: keeping the existing session-aware {} MCP bridge; not \
                      overwriting it with the static HTTP registration.",
-                    harness.as_str()
+                            harness.as_str()
+                        )
+                    )
                 );
                 None
             }
@@ -586,10 +624,16 @@ pub(crate) fn ensure_wired_with_env(
     };
     if let Some(reason) = &mcp_failure {
         eprintln!(
-            "ai-memory: could not auto-install the {} MCP server ({reason}); continuing \
+            "{}",
+            crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: could not auto-install the {} MCP server ({reason}); continuing \
              launch. Wire it manually with `ai-memory install-mcp --client {} --apply`.",
-            harness.as_str(),
-            agent.kind().as_str()
+                    harness.as_str(),
+                    agent.kind().as_str()
+                )
+            )
         );
     }
 
@@ -605,7 +649,7 @@ pub(crate) fn ensure_wired_with_env(
             ) {
                 Ok(()) => {
                     if let Some(dir) = &installs.shared_extensions_dir {
-                        install_hooks::warn_agents_share_extensions_dir(dir);
+                        install_hooks::warn_agents_share_extensions_dir(&config.i18n, dir);
                     }
                 }
                 Err(error) => warn_hooks(&format!("{error:#}")),
@@ -671,6 +715,7 @@ mod tests {
             ManagedHarness::Grok,
             ManagedHarness::Antigravity,
             ManagedHarness::Copilot,
+            ManagedHarness::Gemini,
         ] {
             assert!(
                 agent_choice_for_harness(harness).is_some(),
@@ -1032,6 +1077,12 @@ mod tests {
                 "hooks/ai-memory.json",
                 Some("mcp-config.json"),
             ),
+            (
+                ManagedHarness::Gemini,
+                "GEMINI_CLI_HOME",
+                ".gemini/settings.json",
+                Some(".gemini/settings.json"),
+            ),
         ] {
             let installs = planned_installs(&config, harness, &env_pair(var, &root));
             assert_eq!(installs.hooks.len(), 1, "{harness:?}");
@@ -1175,6 +1226,7 @@ mod tests {
             (ManagedHarness::KiroV3, &["KIRO_HOME"][..]),
             (ManagedHarness::Grok, &["GROK_HOME"][..]),
             (ManagedHarness::Copilot, &["COPILOT_HOME"][..]),
+            (ManagedHarness::Gemini, &["GEMINI_CLI_HOME"][..]),
         ] {
             let run_env: Vec<_> = vars
                 .iter()
@@ -1571,6 +1623,10 @@ mod tests {
                 AgentChoice::CopilotCli,
                 install_hooks::copilot_cli_hooks_path(),
             ),
+            (
+                AgentChoice::GeminiCli,
+                install_hooks::gemini_settings_path(),
+            ),
         ] {
             assert_eq!(
                 install_hooks::hook_config_target_with(agent, &process_env).ok(),
@@ -1592,6 +1648,7 @@ mod tests {
             ManagedHarness::Grok,
             ManagedHarness::Antigravity,
             ManagedHarness::Copilot,
+            ManagedHarness::Gemini,
         ] {
             let agent = agent_choice_for_harness(harness).unwrap();
             assert!(

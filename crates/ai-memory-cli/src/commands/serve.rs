@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use ai_memory_consolidate::{
     AutoImproveReviewConfig, Consolidator, EmbedBackfillOptions, ObservationRetention,
-    ScheduledAutoImproveSettings, run_auto_improve_scheduler_tick, run_embedding_backfill,
-    run_lint,
+    ScheduledAutoImproveSettings, SessionPageConsolidation, run_auto_improve_scheduler_tick,
+    run_embedding_backfill, run_lint,
 };
 use ai_memory_core::{ActiveProject, IdentityKey, ProjectId, Sanitizer, WorkspaceId};
 use ai_memory_hooks::{
@@ -17,7 +17,8 @@ use ai_memory_hooks::{
     WorkstreamState, hook_router, workstream_router,
 };
 use ai_memory_llm::{
-    Embedder, EmbeddingCapacity, LlmProvider, ProviderHealth, build_embedder, local_capacity,
+    Embedder, EmbeddingCapacity, LlmProvider, LlmProviders, LlmWorkload, ProviderAuth,
+    ProviderChoice, ProviderHealth, build_embedder, local_capacity,
 };
 use ai_memory_mcp::human_auth::{Cidr, HumanAuthRuntime, LoginLimiter};
 use ai_memory_mcp::{
@@ -30,7 +31,7 @@ use ai_memory_store::{
 };
 use ai_memory_web::{
     HtmlAuthRedirectConfig, WebMountSpec, html_auth_redirect_mw, normalize_prefix,
-    split_web_routers, web_base_href,
+    split_web_routers_with_metrics, web_base_href,
 };
 use ai_memory_wiki::{WatcherHandle, Wiki, WikiError, WikiResult, migrations, run_wiki_migrations};
 use anyhow::{Context, Result};
@@ -48,8 +49,11 @@ use secrecy::ExposeSecret;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use super::eval_embedding_cache::{EvalEmbeddingCache, eval_embedding_cache_dir};
 use crate::cli::{ServeArgs, TransportKind};
-use crate::config::{AuthSettings, AutoImproveSettings, Config, MaintenanceSettings};
+use crate::config::{
+    AuthSettings, AutoImproveSettings, Config, MaintenanceSettings, RerankerBackend,
+};
 use ai_memory_mcp::auth::{AuthState, require_bearer};
 
 /// 10 MB cap on inbound HTTP bodies. The /hook ingress accepts the
@@ -775,7 +779,7 @@ fn trusted_proxy_identity_enabled(auth: &AuthSettings) -> bool {
 struct ConsolidatorSetup {
     server: AiMemoryServer,
     consolidator: Option<Arc<Consolidator>>,
-    admin_llm: Option<Arc<dyn LlmProvider>>,
+    llm_providers: LlmProviders,
 }
 
 fn maintenance_start_delay(
@@ -847,9 +851,34 @@ async fn run_persisted_maintenance_job<F, Fut, R, RFut, N>(
     }
 }
 
-fn session_consolidation_retry_delay(attempt: u32) -> Duration {
-    let exponent = attempt.saturating_sub(1).min(4);
-    Duration::from_secs(30_u64.saturating_mul(1_u64 << exponent))
+/// Maximum number of transport-failed (or slow-outage-backed-off) session
+/// consolidation jobs passively requeued when a real LLM consolidation
+/// succeeds.
+const TRANSPORT_RECOVERY_REQUEUE_LIMIT: usize = 10;
+
+fn session_consolidation_retry_delay(attempt: u32, transport_unreachable: bool) -> Duration {
+    if transport_unreachable && attempt >= ai_memory_store::SESSION_CONSOLIDATION_MAX_ATTEMPTS {
+        let slow_exponent = attempt
+            .saturating_sub(ai_memory_store::SESSION_CONSOLIDATION_MAX_ATTEMPTS)
+            .min(3);
+        // Slow outage schedule past the fast attempts:
+        // 30m -> 1h -> 2h -> 4h (capped at 4h through attempt 11).
+        Duration::from_secs(1_800_u64.saturating_mul(1_u64 << slow_exponent))
+    } else {
+        let exponent = attempt.saturating_sub(1).min(4);
+        Duration::from_secs(30_u64.saturating_mul(1_u64 << exponent))
+    }
+}
+
+/// Whether a direct provider or the entire fallback chain is unreachable
+/// at the HTTP transport layer.
+fn is_transport_unreachable_session_consolidation_error(
+    error: &ai_memory_consolidate::ConsolidatorError,
+) -> bool {
+    matches!(
+        error,
+        ai_memory_consolidate::ConsolidatorError::Llm(llm) if llm.is_transport_unreachable()
+    )
 }
 
 /// Failures that must terminate a SessionEnd queue job: re-sending the same
@@ -869,6 +898,9 @@ fn session_consolidation_retry_delay(attempt: u32) -> Duration {
 /// provider configuration (`NotConfigured`), a schema failure (`Schema`), a
 /// malformed-request `4xx` — reproduces on identical inputs, so the job goes
 /// terminal and the heuristic page the SessionEnd hook already wrote remains.
+/// Exhausted credit or quota (`LlmError::is_quota_exhausted`) is the one
+/// exception for a direct provider. A fallback chain exhausted solely by
+/// transport failures also stays on the durable queue's backoff.
 ///
 /// A `ConsolidatorError::Serde` is not an `LlmError`: it is this crate's own
 /// JSON failure on an unchanged input and stays terminal on its own.
@@ -876,7 +908,12 @@ fn is_terminal_session_consolidation_error(
     error: &ai_memory_consolidate::ConsolidatorError,
 ) -> bool {
     match error {
-        ai_memory_consolidate::ConsolidatorError::Llm(llm) => !llm.is_transient(),
+        // Exhausted credit or quota is not worth an in-process retry seconds
+        // later, but a top-up or quota reset can clear it within the queue's
+        // backoff window, so it keeps the job queued like a 429 always did.
+        ai_memory_consolidate::ConsolidatorError::Llm(llm) => {
+            !llm.is_transient() && !llm.is_quota_exhausted() && !llm.is_transport_unreachable()
+        }
         ai_memory_consolidate::ConsolidatorError::Serde(_) => true,
         _ => false,
     }
@@ -1042,40 +1079,11 @@ async fn run_session_consolidation_worker(
         let session_id = job.session_id();
         let generation = job.generation();
         let attempts = job.attempts();
-        // An agent may have written the session page with its own model
-        // while the session was still open, before this job existed. Leave
-        // that page alone: the agent's own tool call, the Stop and the
-        // SessionEnd always land after it, so no observation count can tell
-        // a stale page from a current one.
-        match consolidator.session_page_written_by_agent(session_id).await {
-            Ok(true) => {
-                match writer.complete_session_consolidation(job).await {
-                    Ok(()) => info!(
-                        session = %session_id,
-                        generation,
-                        "session page was written by the agent; queued consolidation skipped",
-                    ),
-                    Err(error) => tracing::warn!(
-                        %error,
-                        session = %session_id,
-                        generation,
-                        "session consolidation skip could not complete the queue job",
-                    ),
-                }
-                #[cfg(test)]
-                completed.notify_one();
-                continue;
-            }
-            Ok(false) => {}
-            Err(error) => tracing::warn!(
-                %error,
-                session = %session_id,
-                generation,
-                "could not read the session page before queued consolidation; consolidating",
-            ),
-        }
+        // The agent's own session page is kept, whether it was written while
+        // the session was open or lands during the completion: the write is
+        // conditional on the page version read before the check.
         let actor = session_consolidation_actor(&reader, session_id).await;
-        let consolidation = consolidator.consolidate_session(session_id, false, actor, None, None);
+        let consolidation = consolidator.consolidate_session_keeping_agent_page(session_id, actor);
         tokio::pin!(consolidation);
         let result = tokio::select! {
             () = cancel.cancelled() => {
@@ -1088,15 +1096,45 @@ async fn run_session_consolidation_worker(
         };
 
         match result {
-            Ok(outcome) => match writer.complete_session_consolidation(job).await {
+            Ok(consolidated) => match writer.complete_session_consolidation(job).await {
                 Ok(()) => {
-                    info!(
-                        session = %session_id,
-                        generation,
-                        attempts,
-                        path = %outcome.path,
-                        "queued LLM consolidation written",
-                    );
+                    match consolidated {
+                        SessionPageConsolidation::Consolidated(outcome) => {
+                            info!(
+                                session = %session_id,
+                                generation,
+                                attempts,
+                                path = %outcome.path,
+                                "queued LLM consolidation written",
+                            );
+                            // A real provider call just succeeded: passively
+                            // requeue a bounded batch of transport-failed or
+                            // outage-backed-off jobs with zero active probing.
+                            let requeue_now = jiff::Timestamp::now().as_microsecond();
+                            match writer
+                                .requeue_transport_failed_session_consolidations(
+                                    requeue_now,
+                                    TRANSPORT_RECOVERY_REQUEUE_LIMIT,
+                                )
+                                .await
+                            {
+                                Ok(requeued) if requeued > 0 => info!(
+                                    requeued,
+                                    "requeued transport-failed session consolidation jobs after provider recovery",
+                                ),
+                                Ok(_) => {}
+                                Err(error) => tracing::warn!(
+                                    %error,
+                                    "failed to requeue transport-failed session consolidation jobs",
+                                ),
+                            }
+                        }
+                        SessionPageConsolidation::AgentPageKept => info!(
+                            session = %session_id,
+                            generation,
+                            "session page was written by the agent; queued consolidation skipped",
+                        ),
+                    }
                     #[cfg(test)]
                     completed.notify_one();
                 }
@@ -1108,12 +1146,19 @@ async fn run_session_consolidation_worker(
                 ),
             },
             Err(error) => {
+                let transport_unreachable =
+                    is_transport_unreachable_session_consolidation_error(&error);
+                let max_attempts = if transport_unreachable {
+                    ai_memory_store::TRANSPORT_RECOVERY_MAX_ATTEMPTS
+                } else {
+                    ai_memory_store::SESSION_CONSOLIDATION_MAX_ATTEMPTS
+                };
                 let retry_at = if is_terminal_session_consolidation_error(&error)
-                    || attempts >= ai_memory_store::SESSION_CONSOLIDATION_MAX_ATTEMPTS
+                    || attempts >= max_attempts
                 {
                     None
                 } else {
-                    let delay = session_consolidation_retry_delay(attempts);
+                    let delay = session_consolidation_retry_delay(attempts, transport_unreachable);
                     let delay_micros = i64::try_from(delay.as_micros()).unwrap_or(i64::MAX);
                     Some(
                         jiff::Timestamp::now()
@@ -1251,7 +1296,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     // Guard the data dir before anything opens it: a second serve process
     // means a second writer actor, a second git handle on the wiki, and a
     // second active-project pointer (#563). Held until `run` returns.
-    let _serve_lock = acquire_serve_lock(&config.data_dir, args.force)?;
+    let serve_lock = acquire_serve_lock(&config.data_dir, args.force)?;
 
     // #633: take the pre-migration safety archive BEFORE `Store::open` advances
     // the SQLite schema, so the archive captures the true pre-2.0 state a 1.x
@@ -1456,12 +1501,20 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         .with_auto_improve_require_approval(config.auto_improve.require_approval)
         .with_auto_improve_review_config(auto_improve_review_config_from_settings(
             &config.auto_improve,
+            config.consolidation.output_language.clone(),
         ))
         .with_active_project(active_project.clone())
         .with_sanitizer(sanitizer.clone())
         .with_trusted_proxy_identity(trusted_proxy_identity_enabled(&config.auth))
         .with_per_user_slots(config.slots.per_user)
         .with_profile(config.profile.clone())
+        .with_answer_context_budget(config.query_answer.max_context_tokens)
+        .with_default_limit(config.retrieval.default_result_limit)
+        .with_default_min_relevance(config.retrieval.min_relevance)
+        .with_retrieval_history_recording(
+            config.retrieval.record_history,
+            config.retrieval.history_retention_per_session,
+        )
         .with_strip_root_combinators(config.strip_root_combinators)
         .with_gemini_safe_schemas(config.gemini_safe_schemas);
     if let Some(e) = embedder.clone() {
@@ -1471,8 +1524,9 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         configure_consolidator(config, server, &store, &wiki, ws, proj, &provider_health)?;
     let server = consolidator_setup.server;
     let consolidator = consolidator_setup.consolidator;
-    let admin_llm = consolidator_setup.admin_llm;
-    let profile_llm = admin_llm.clone();
+    let llm_providers = consolidator_setup.llm_providers;
+    let llm_configured = llm_providers.is_configured();
+    let profile_llm = llm_providers.get(LlmWorkload::Profile).cloned();
     // Share the tool router's last-activity clock with the B3 dream scheduler so
     // it can tell an idle box from a busy one and cancel a run on the operator's
     // return.
@@ -1484,7 +1538,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         store.writer.clone(),
         wiki.clone(),
         embedder.clone(),
-        admin_llm.clone(),
+        llm_providers.clone(),
         config.decay,
         config.sessions,
         config.dream,
@@ -1493,6 +1547,8 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         config.contradiction_band_max,
         config.consolidate_on_session_end,
         consolidator.is_some(),
+        config.consolidation.output_language.clone(),
+        serve_lock.is_some(),
     )
     .await;
 
@@ -1604,8 +1660,12 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
             // are pure request-response and project resolution rides the
             // in-process `ActiveProject` pointer, not the transport
             // session — so session mode buys us nothing. `--http-stateful`
-            // restores rmcp's session+SSE behaviour for clients that want
-            // it.
+            // restores rmcp's session+SSE behaviour for legacy clients
+            // that want it. rmcp 3 renamed the switch to
+            // `legacy_session_mode` and scoped it: under the 2026-07-28
+            // revision (SEP-2567) sessions no longer exist, so requests
+            // negotiating that version are always served statelessly and
+            // the flag only governs `initialize`-era versions.
             info!(
                 stateful = args.http_stateful,
                 "MCP Streamable HTTP transport mode"
@@ -1616,7 +1676,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 StreamableHttpServerConfig::default()
                     .with_cancellation_token(cancel.child_token())
                     .with_allowed_hosts(config.allowed_hosts.clone())
-                    .with_stateful_mode(args.http_stateful)
+                    .with_legacy_session_mode(args.http_stateful)
                     .with_json_response(!args.http_stateful),
             );
             // Shared per-cwd project cache: the hook router owns it; the admin
@@ -1659,12 +1719,19 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
                 )),
                 ingest_gates: ai_memory_hooks::IngestGates::default(),
+                session_agents: ai_memory_hooks::SessionAgents::default(),
+                project_briefs: ai_memory_hooks::ProjectBriefs::new(
+                    config.routing.brief_on_project_change,
+                ),
                 cwd_probes: ai_memory_hooks::CwdProbes::default(),
                 consolidate_on_session_end: config.consolidate_on_session_end,
                 session_consolidation_notify,
                 profile_notify: Some(profile_notify.clone()),
                 capture_assistant_enabled: config.capture_assistant,
+                assistant_excerpt_max_bytes: config.assistant_excerpt_max_bytes,
                 claim_handoff_on_session_start: config.handoff.claim_on_session_start,
+                deliver_handoff_on_session_start: config.handoff.deliver_on_session_start,
+                deliver_recovery_on_session_start: config.recovery.deliver_on_session_start,
                 create_handoff_on_session_end: config.handoff.create_on_session_end,
                 per_user_slots: config.slots.per_user,
                 subagent_sessions: std::sync::Arc::new(tokio::sync::Mutex::new(
@@ -1685,6 +1752,8 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 mid_session_routing: config.routing.mid_session,
                 profile: config.profile.clone(),
                 ingest_drop_list: (*config.ingest.drop_list).clone(),
+                record_tool_names: config.ingest.record_tool_names,
+                index_file_paths: config.ingest.index_file_paths,
                 // Benchmark-only escape (docs/benchmarks/README.md), read once
                 // here so the hooks crate keeps making no environment reads.
                 skip_wiki_checkpoints: benchmark_skip_wiki_checkpoints(),
@@ -1707,10 +1776,11 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     writer: store.writer.clone(),
                     reader: store.reader.clone(),
                     wiki: wiki.clone(),
-                    llm: admin_llm,
+                    llm_providers,
                     auto_improve_require_approval: config.auto_improve.require_approval,
                     auto_improve_review_config: auto_improve_review_config_from_settings(
                         &config.auto_improve,
+                        config.consolidation.output_language.clone(),
                     ),
                     embedder: embedder.clone(),
                     provider_health: provider_health.clone(),
@@ -1721,7 +1791,9 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     db_path: store.db_path().to_path_buf(),
                     bind: bind.clone(),
                     home_dir: config.home_dir.clone(),
-                    bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+                    bootstrap_gate: ai_memory_mcp::BootstrapGate::new(
+                        config.bootstrap_max_concurrent,
+                    ),
                     token_pepper: config
                         .auth
                         .token_pepper
@@ -1834,7 +1906,15 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 axum::Router::new()
                     .nest_service("/mcp", mcp_service)
                     .merge(hooks)
-                    .merge(workstreams),
+                    .merge(workstreams)
+                    .merge(ai_memory_mcp::messages::router(
+                        ai_memory_mcp::messages::MessageState {
+                            reader: store.reader.clone(),
+                            writer: store.writer.clone(),
+                            wiki: wiki.clone(),
+                            trusted_proxy_identity: auth_state.actor_proxy_bearer().is_some(),
+                        },
+                    )),
                 store.reader.clone(),
                 auth_state.clone(),
             );
@@ -1854,11 +1934,12 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     auth_state.clone(),
                     require_dual_auth,
                 ));
-            let base_path = normalize_prefix(&args.base_path);
-            if base_path.is_empty() && !args.base_path.trim_matches('/').trim().is_empty() {
+            let configured_base_path = args.base_path.as_deref().unwrap_or(&config.base_path);
+            let base_path = normalize_prefix(configured_base_path);
+            if base_path.is_empty() && !configured_base_path.trim_matches('/').trim().is_empty() {
                 tracing::warn!(
-                    raw = %args.base_path,
-                    "AI_MEMORY_BASE_PATH is not a safe path prefix; serving at root instead",
+                    raw = %configured_base_path,
+                    "configured base path is not a safe path prefix; serving at root instead",
                 );
             }
             // Symmetric warning for `--web-slug` / `AI_MEMORY_WEB_SLUG`. The
@@ -1873,11 +1954,12 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     "AI_MEMORY_WEB_SLUG is not a safe path prefix; serving the web UI at the base-path root instead",
                 );
             }
-            let base_href = web_base_href(&args.base_path, &args.web_slug);
-            let web = split_web_routers(
+            let base_href = web_base_href(configured_base_path, &args.web_slug);
+            let web = split_web_routers_with_metrics(
                 args.enable_web,
                 store.reader.clone(),
                 wiki.clone(),
+                Some(ingest_metrics.clone()),
                 WebMountSpec {
                     enable_api: args.enable_api,
                     web_ui_dir: args.web_ui_dir.as_deref(),
@@ -1893,6 +1975,21 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                         embedder: embedder.clone(),
                         rerank: server.rerank_stage(),
                     },
+                    runtime: Some(ai_memory_web::features::RuntimeFeatures {
+                        llm_configured,
+                        consolidate_on_session_end: config.consolidate_on_session_end,
+                        capture_assistant_default: config.capture_assistant,
+                        backfill_on_start: config.backfill_on_start,
+                        learning_scheduled: config.auto_improve.scheduler.enabled
+                            && config.auto_improve.scheduler.interval_secs > 0
+                            && config.auto_improve.scheduler.max_sessions_per_tick > 0,
+                        learning_on_session_end: config.auto_improve.on_session_end,
+                        review_requires_approval: config.auto_improve.require_approval,
+                        maintenance_enabled: config.maintenance.enabled,
+                        retention_scheduled: config.maintenance.forget_sweep_interval_secs > 0,
+                        human_login: human_mode,
+                        observation_stream: config.retrieval.observation_stream,
+                    }),
                     health: Some(Arc::new(ai_memory_web::health::HealthSources {
                         ingest: ingest_metrics.clone(),
                         providers: provider_health.clone(),
@@ -1919,17 +2016,12 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 .merge(public_auth_router(auth_state.clone()))
                 .merge(session_auth_router(auth_state.clone()))
                 .merge(internal_auth_router(auth_state.clone()))
-                .merge(
-                    web.protected
-                        .layer(axum::middleware::from_fn_with_state(
-                            auth_state.clone(),
-                            require_dual_auth,
-                        ))
-                        .layer(axum::middleware::from_fn_with_state(
-                            html_auth,
-                            html_auth_redirect_mw,
-                        )),
-                )
+                .merge(layer_protected_web(
+                    web.protected,
+                    auth_state.clone(),
+                    html_auth,
+                    web.api_cors,
+                ))
                 .merge(web.public.layer(axum::middleware::from_fn_with_state(
                     auth_state.clone(),
                     expire_legacy_cookie_mw,
@@ -2167,7 +2259,7 @@ async fn start_maintenance_scheduler(
     writer: WriterHandle,
     wiki: Wiki,
     embedder: Option<Arc<dyn Embedder>>,
-    llm: Option<Arc<dyn LlmProvider>>,
+    llm_providers: LlmProviders,
     decay: crate::config::DecaySettings,
     sessions: crate::config::SessionsSettings,
     dream: crate::config::DreamSettings,
@@ -2176,6 +2268,8 @@ async fn start_maintenance_scheduler(
     contradiction_band_max: f32,
     consolidate_on_session_end: bool,
     has_session_consolidator: bool,
+    output_language: Option<String>,
+    has_serve_lock: bool,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let maintenance_enabled = settings.enabled;
     if !maintenance_enabled {
@@ -2183,7 +2277,16 @@ async fn start_maintenance_scheduler(
     }
 
     let forget_sweep_interval_secs = settings.forget_sweep_interval_secs;
+    let idle_end_after_hours = sessions.idle_end_after_hours;
+    let idle_end_enabled = idle_end_after_hours > 0;
     let lint_interval_secs = settings.lint_interval_secs;
+    let lint_llm = llm_providers.get(LlmWorkload::Lint).cloned();
+    let lint_llm_interval_secs = scheduled_llm_lint_interval(
+        maintenance_enabled,
+        settings.lint_llm_interval_secs,
+        lint_llm.is_some(),
+    );
+    let lint_turn = Arc::new(tokio::sync::Mutex::new(()));
     let embedding_backfill_interval_secs = settings.embedding_backfill_interval_secs;
 
     // A3 cold-cluster dedup targets the running server's configured embedder
@@ -2241,6 +2344,7 @@ async fn start_maintenance_scheduler(
                             decay.ledger_retention(),
                             decay.compact_cold_episodic,
                             decay.cold_cluster_dedup(dedup_embedding),
+                            !idle_end_enabled,
                         )
                         .await?;
                         if outcome.errors > 0 {
@@ -2257,6 +2361,7 @@ async fn start_maintenance_scheduler(
                             expired = outcome.expired,
                             hard_deleted = outcome.hard_deleted,
                             observations_pruned = outcome.observations_pruned,
+                            abandoned_sessions_closed = outcome.abandoned_sessions_closed,
                             ledgers_pruned = outcome.ledgers_pruned,
                             ledger_bytes_pruned = outcome.ledger_bytes_pruned,
                             ledgers_undeleted = outcome.ledgers_undeleted,
@@ -2273,7 +2378,8 @@ async fn start_maintenance_scheduler(
     }
 
     // Hollow-project sweep: deletes project rows with no pages, sessions,
-    // observations, handoffs, managed workstreams, or auto-improvement data
+    // observations, handoffs, managed workstreams, agent messages (sent or
+    // received, in any state), or auto-improvement data
     // once they are older than HOLLOW_PROJECT_MIN_AGE_DAYS. Safe by
     // construction — nothing exists to lose — which is why it runs
     // unconditionally under the maintenance flag with no extra config. Runs
@@ -2310,28 +2416,28 @@ async fn start_maintenance_scheduler(
         }));
     }
 
-    if maintenance_enabled && lint_interval_secs > 0 {
+    let lint_jobs = if maintenance_enabled {
+        scheduled_lint_jobs(lint_interval_secs, lint_llm_interval_secs)
+    } else {
+        Vec::new()
+    };
+    for (interval_secs, job, pass) in lint_jobs {
         let reader = reader.clone();
         let writer = writer.clone();
         let wiki = wiki.clone();
-        let llm = llm.clone();
+        let llm = lint_llm.clone();
+        let lint_turn = lint_turn.clone();
         tasks.push(tokio::spawn(async move {
-            let interval = std::time::Duration::from_secs(lint_interval_secs);
+            let interval = std::time::Duration::from_secs(interval_secs);
             run_persisted_maintenance_job(
                 writer,
-                ai_memory_store::MaintenanceJob::RuleLint,
+                job,
                 interval,
                 {
                     let reader = reader.clone();
                     move || {
                         let reader = reader.clone();
-                        async move {
-                            Ok(reader
-                                .maintenance_job_last_success(
-                                    ai_memory_store::MaintenanceJob::RuleLint,
-                                )
-                                .await?)
-                        }
+                        async move { Ok(reader.maintenance_job_last_success(job).await?) }
                     }
                 },
                 || jiff::Timestamp::now().as_microsecond(),
@@ -2339,30 +2445,40 @@ async fn start_maintenance_scheduler(
                     let reader = reader.clone();
                     let wiki = wiki.clone();
                     let llm = llm.clone();
-                    let decay_lambda = decay.decay_params().lambda;
+                    let lint_turn = lint_turn.clone();
+                    let decay_params = decay.decay_params();
                     async move {
                         let started = std::time::Instant::now();
                         let outcome = run_scheduled_lint_tick(
                             &reader,
                             &wiki,
                             llm.as_ref(),
-                            decay_lambda,
+                            decay_params,
                             contradiction_band_min,
                             contradiction_band_max,
+                            pass,
+                            &lint_turn,
                         )
                         .await?;
                         if outcome.errors > 0 {
-                            anyhow::bail!(
-                                "scheduled rule-based lint had {} scope errors",
-                                outcome.errors
-                            );
+                            match pass {
+                                ScheduledLintPass::Rules { .. } => anyhow::bail!(
+                                    "scheduled rule-based lint had {} scope errors",
+                                    outcome.errors
+                                ),
+                                ScheduledLintPass::Llm => anyhow::bail!(
+                                    "scheduled LLM lint had {} scope errors",
+                                    outcome.errors
+                                ),
+                            }
                         }
                         info!(
                             scopes = outcome.scopes,
                             findings = outcome.findings,
                             errors = outcome.errors,
                             elapsed_ms = started.elapsed().as_millis(),
-                            "scheduled rule-based lint completed"
+                            "scheduled {} completed",
+                            pass.label()
                         );
                         Ok(())
                     }
@@ -2436,14 +2552,23 @@ async fn start_maintenance_scheduler(
     }
 
     let scheduler = auto_improve.scheduler.clone();
+    // `max_sessions_per_tick = 0` is the documented off switch for the whole
+    // scheduler, experience pass included; a task provider must not revive it.
     if !scheduler.enabled || scheduler.interval_secs == 0 || scheduler.max_sessions_per_tick == 0 {
         info!("auto-improve scheduler disabled; manual auto-improve remains available");
-    } else if let Some(llm) = llm.clone() {
+    } else if llm_providers.get(LlmWorkload::AutoImprove).is_some()
+        || (scheduler.experience_every_sessions > 0
+            && llm_providers.get(LlmWorkload::Experience).is_some())
+    {
+        let providers = llm_providers.clone();
         let reader = reader.clone();
         let writer = writer.clone();
         let wiki = wiki.clone();
         let scheduler_settings = ScheduledAutoImproveSettings {
-            review: auto_improve_review_config_from_settings(&auto_improve),
+            review: auto_improve_review_config_from_settings(
+                &auto_improve,
+                output_language.clone(),
+            ),
             require_approval: auto_improve.require_approval,
             min_session_age_secs: scheduler.min_session_age_secs,
             max_sessions_per_tick: scheduler.max_sessions_per_tick,
@@ -2452,10 +2577,33 @@ async fn start_maintenance_scheduler(
                     sessions: scheduler.experience_sessions.max(1),
                     min_new_sessions: scheduler.experience_every_sessions,
                     entropy_filter: scheduler.experience_entropy_filter,
+                    output_language: output_language.clone(),
                     ..ai_memory_consolidate::ExperienceConfig::default()
                 }
             }),
         };
+        if has_serve_lock {
+            match writer
+                .park_interrupted_auto_improve_claims(jiff::Timestamp::now())
+                .await
+            {
+                Ok(parked) => {
+                    for claim in parked {
+                        tracing::warn!(
+                            workspace = %claim.workspace_id,
+                            project = %claim.project_id,
+                            session_id = %claim.session_id,
+                            "parked interrupted auto-improve scheduler claim from prior server run; rerun manually with `ai-memory auto-improve --session-id {}`",
+                            claim.session_id
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "failed to park interrupted auto-improve scheduler claims on startup"
+                ),
+            }
+        }
         match ai_memory_consolidate::initialize_auto_improve_scheduler_scopes(&reader, &writer)
             .await
         {
@@ -2481,7 +2629,7 @@ async fn start_maintenance_scheduler(
                     &reader,
                     &writer,
                     &wiki,
-                    &llm,
+                    &providers,
                     &scheduler_settings,
                 )
                 .await
@@ -2511,12 +2659,16 @@ async fn start_maintenance_scheduler(
     // contends with live work: it runs only after `idle_window_secs` of quiet and
     // cancels the moment activity resumes (invariant #5, cancellable + bounded).
     if dream.enabled {
-        match (llm.clone(), dedup_embedding.clone()) {
+        match (
+            llm_providers.get(LlmWorkload::Dream).cloned(),
+            dedup_embedding.clone(),
+        ) {
             (Some(llm), Some(embedding)) => {
                 let reader = reader.clone();
                 let wiki = wiki.clone();
                 let activity_clock = activity_clock.clone();
                 let interval = std::time::Duration::from_secs(dream.effective_interval_secs());
+                let dream_output_language = output_language.clone();
                 tasks.push(tokio::spawn(async move {
                     run_dream_scheduler_loop(
                         reader,
@@ -2527,6 +2679,7 @@ async fn start_maintenance_scheduler(
                         embedding,
                         activity_clock,
                         interval,
+                        dream_output_language,
                     )
                     .await;
                 }));
@@ -2547,8 +2700,7 @@ async fn start_maintenance_scheduler(
     // interval; the scan is stateless and idempotent (the writer-side
     // `ended_at IS NULL` CAS plus the conditional page write make a double
     // end impossible), so it needs no persisted cadence state.
-    let idle_end_after_hours = sessions.idle_end_after_hours;
-    if maintenance_enabled && idle_end_after_hours > 0 {
+    if maintenance_enabled && idle_end_enabled {
         let writer = writer.clone();
         let reader = reader.clone();
         let wiki = wiki.clone();
@@ -2650,10 +2802,11 @@ async fn run_dream_scheduler_loop(
     embedding: ai_memory_consolidate::EmbeddingCoord,
     activity_clock: ai_memory_consolidate::ActivityClock,
     interval: std::time::Duration,
+    output_language: Option<String>,
 ) {
     /// How often the cancel watcher samples the activity clock during a run.
     const DREAM_ACTIVITY_POLL: std::time::Duration = std::time::Duration::from_secs(2);
-    let cfg = dream.dream_config(Some(embedding));
+    let cfg = dream.dream_config(Some(embedding), output_language);
     let decay_params = decay.decay_params();
     loop {
         tokio::time::sleep(interval).await;
@@ -2736,6 +2889,15 @@ async fn run_dream_scheduler_loop(
     }
 }
 
+/// How long a session may sit open with no activity before the scheduled
+/// sweep closes it (safety net) — deliberately much more
+/// conservative than the `SessionStart`-triggered backfill-close's 15
+/// minutes (`ai_memory_hooks::router::BACKFILL_CLOSE_MIN_IDLE`), since this
+/// path has no positive "someone is continuing the work" signal at all; it
+/// is a blind time-based guess and must essentially never fire on a
+/// genuinely slow-but-alive session.
+const ABANDONED_SESSION_CUTOFF: std::time::Duration = std::time::Duration::from_secs(48 * 60 * 60);
+
 #[derive(Debug, Default)]
 struct ScheduledSweepTickOutcome {
     scopes: usize,
@@ -2749,6 +2911,9 @@ struct ScheduledSweepTickOutcome {
     ledger_bytes_pruned: u64,
     ledgers_undeleted: usize,
     errors: usize,
+    /// Sessions closed by the abandoned-session safety net (no usage, no
+    /// consolidation — see `ai_memory_store::ops::close_abandoned_sessions`).
+    abandoned_sessions_closed: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2762,6 +2927,7 @@ async fn run_scheduled_sweep_tick(
     ledgers: ai_memory_consolidate::LedgerRetention,
     compact_cold_episodic: bool,
     dedup: ai_memory_consolidate::ColdClusterDedup,
+    close_abandoned_sessions: bool,
 ) -> Result<ScheduledSweepTickOutcome> {
     let scopes = reader.list_all_scopes().await?;
     let mut outcome = ScheduledSweepTickOutcome {
@@ -2813,6 +2979,20 @@ async fn run_scheduled_sweep_tick(
         }
     }
 
+    if !close_abandoned_sessions {
+        return Ok(outcome);
+    }
+
+    let cutoff_us = jiff::Timestamp::now().as_microsecond()
+        - i64::try_from(ABANDONED_SESSION_CUTOFF.as_micros()).unwrap_or(i64::MAX);
+    match writer.close_abandoned_sessions(cutoff_us).await {
+        Ok(closed) => outcome.abandoned_sessions_closed = closed,
+        Err(e) => {
+            outcome.errors += 1;
+            tracing::warn!(error = %e, "scheduled abandoned-session close failed");
+        }
+    }
+
     Ok(outcome)
 }
 
@@ -2823,14 +3003,85 @@ struct ScheduledLintTickOutcome {
     errors: usize,
 }
 
+/// The interval of the scheduled LLM lint pass (#2021), or 0 when it does not
+/// run. It is opt-in, and without a lint provider it is skipped with one
+/// warning, so a zero-LLM server keeps exactly the rule-based schedule
+/// (invariant #13).
+fn scheduled_llm_lint_interval(maintenance_enabled: bool, secs: u64, has_provider: bool) -> u64 {
+    if !maintenance_enabled || secs == 0 {
+        return 0;
+    }
+    if !has_provider {
+        tracing::warn!(
+            "[maintenance] lint_llm_interval_secs is set but no LLM provider serves lint; \
+             the scheduled LLM lint pass is skipped"
+        );
+        return 0;
+    }
+    secs
+}
+
+/// The scheduled lint jobs to start: `(interval_secs, job, pass)` for each
+/// interval that is not 0. While the LLM pass runs, the rule pass keeps its
+/// findings in the report instead of dropping them a day later.
+fn scheduled_lint_jobs(
+    rule_secs: u64,
+    llm_secs: u64,
+) -> Vec<(u64, ai_memory_store::MaintenanceJob, ScheduledLintPass)> {
+    [
+        (
+            rule_secs,
+            ai_memory_store::MaintenanceJob::RuleLint,
+            ScheduledLintPass::Rules {
+                keep_llm_findings: llm_secs > 0,
+            },
+        ),
+        (
+            llm_secs,
+            ai_memory_store::MaintenanceJob::LlmLint,
+            ScheduledLintPass::Llm,
+        ),
+    ]
+    .into_iter()
+    .filter(|(secs, _, _)| *secs > 0)
+    .collect()
+}
+
+/// Which lint a scheduled tick runs over every scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduledLintPass {
+    /// Rule-based findings only (`[maintenance] lint_interval_secs`).
+    /// `keep_llm_findings` copies the last LLM pass's findings into the new
+    /// report while the scheduled LLM pass is on.
+    Rules { keep_llm_findings: bool },
+    /// Rule-based findings plus the LLM contradiction pass
+    /// (`[maintenance] lint_llm_interval_secs`, #2021).
+    Llm,
+}
+
+impl ScheduledLintPass {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rules { .. } => "rule-based lint",
+            Self::Llm => "LLM lint",
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_scheduled_lint_tick(
     reader: &ReaderPool,
     wiki: &Wiki,
     llm: Option<&Arc<dyn LlmProvider>>,
-    decay_lambda: f64,
+    decay: ai_memory_store::DecayParams,
     contradiction_band_min: f32,
     contradiction_band_max: f32,
+    pass: ScheduledLintPass,
+    turn: &tokio::sync::Mutex<()>,
 ) -> Result<ScheduledLintTickOutcome> {
+    // Both scheduled lint jobs rewrite each project's `_lint/report.md`, and
+    // the rule pass copies the LLM pass's findings from it: they take turns.
+    let _turn = turn.lock().await;
     let scopes = reader.list_all_scopes().await?;
     let mut outcome = ScheduledLintTickOutcome {
         scopes: scopes.len(),
@@ -2846,14 +3097,18 @@ async fn run_scheduled_lint_tick(
             scope.project_id,
             ai_memory_consolidate::LintOptions {
                 dry_run: false,
-                use_llm: false,
-                decay_lambda,
-                // The automatic scheduled lint stays rule-based: the A5
-                // contradiction detector is on for the user-invoked
-                // `memory_lint` / admin lint, not the background sweep.
+                use_llm: pass == ScheduledLintPass::Llm,
+                decay,
+                // The A5 embedding-band detector stays on the user-invoked
+                // `memory_lint` / admin lint, not the background passes.
                 embedding: None,
                 contradiction_band_min,
                 contradiction_band_max,
+                keep_llm_findings: match pass {
+                    ScheduledLintPass::Rules { keep_llm_findings } => keep_llm_findings,
+                    // A scope whose LLM call fails keeps its last findings.
+                    ScheduledLintPass::Llm => true,
+                },
             },
         )
         .await
@@ -2932,6 +3187,7 @@ async fn run_scheduled_embedding_backfill_tick(
 
 fn auto_improve_review_config_from_settings(
     settings: &AutoImproveSettings,
+    output_language: Option<String>,
 ) -> AutoImproveReviewConfig {
     AutoImproveReviewConfig {
         min_observations: settings.min_observations,
@@ -2940,6 +3196,7 @@ fn auto_improve_review_config_from_settings(
         max_input_tokens: settings.max_input_tokens,
         max_proposals_per_run: settings.max_proposals_per_run,
         include_raw_fallback: settings.include_raw_fallback,
+        include_global_titles: settings.include_global_titles,
         proposal_actor: settings.proposal_actor.clone(),
         pending_path: settings.pending_path.clone(),
         max_patchable_pages: settings.max_patchable_pages,
@@ -2957,10 +3214,12 @@ fn auto_improve_review_config_from_settings(
         eval: ai_memory_consolidate::AutoImproveEvalConfig {
             enabled: settings.eval.enabled,
             command: settings.eval.command.clone(),
+            builtin: settings.eval.builtin.trim().to_owned(),
             timeout_secs: settings.eval.timeout_secs,
             targets: settings.eval.targets.clone(),
             min_delta: settings.eval.min_delta,
         },
+        output_language,
     }
 }
 
@@ -2992,6 +3251,16 @@ async fn configure_embedder(
         );
         return Ok((wiki, None));
     };
+    if let Some(ignored) = config.ignored_embedding_model() {
+        tracing::warn!(
+            embedding_model = ignored,
+            model = %cfg.model,
+            "embedding_model is not a local model and embedding_provider is unset; \
+             running the default local embedder with its default model. Set \
+             embedding_provider to the provider that serves this model, or remove \
+             embedding_model (docs/local-embeddings.md)"
+        );
+    }
     let provider_name = cfg.provider.name().to_string();
     let is_local = cfg.provider == ai_memory_llm::EmbedderChoice::Local;
     let model = cfg.model.clone();
@@ -3002,42 +3271,53 @@ async fn configure_embedder(
     // the files into models/ by hand and never hit the network.
     if cfg.provider == ai_memory_llm::EmbedderChoice::Local
         && let Some(models_dir) = cfg.models_dir.as_deref()
-        && !ai_memory_llm::model_present(models_dir)
     {
-        if defaulted {
-            // Best-effort default (docs/local-embeddings.md): never
-            // block startup on an ~87 MB download. Fetch in the
-            // background; THIS boot runs without an embedder (the
-            // pre-2.0 behaviour), the next start finds the files and
-            // enables hybrid search. Offline hosts just log the warn.
-            let models_dir = models_dir.to_path_buf();
-            tokio::spawn(async move {
-                tracing::info!(
-                    dir = %models_dir.display(),
-                    "fetching the default local embedding model in the \
-                     background (~87 MB, one time); hybrid search enables \
-                     on the next start"
-                );
-                if let Err(e) = ai_memory_llm::fetch_model(&models_dir).await {
-                    tracing::warn!(
-                        error = %e,
-                        "default local embedding model fetch failed; running \
-                         without an embedder. Set embedding_provider = \"none\" \
-                         to opt out, or install offline per \
-                         docs/local-embeddings.md"
+        let spec = ai_memory_llm::resolve_local_model(&cfg.model)?;
+        if !ai_memory_llm::model_present_for(models_dir, spec) {
+            if defaulted {
+                // Best-effort default (docs/local-embeddings.md): never
+                // block startup on a model download. Fetch in the
+                // background; THIS boot runs without an embedder (the
+                // pre-2.0 behaviour), the next start finds the files and
+                // enables hybrid search. Offline hosts just log the warn.
+                let models_dir = models_dir.to_path_buf();
+                tokio::spawn(async move {
+                    tracing::info!(
+                        dir = %models_dir.display(),
+                        model = spec.id,
+                        approx_mb = spec.approx_download_mb,
+                        "fetching the default local embedding model in the \
+                         background (~{} MB, one time); hybrid search enables \
+                         on the next start",
+                        spec.approx_download_mb
                     );
-                }
-            });
-            return Ok((wiki, None));
+                    if let Err(e) = ai_memory_llm::fetch_model_for(&models_dir, spec).await {
+                        tracing::warn!(
+                            model = spec.id,
+                            error = %e,
+                            "default local embedding model fetch failed; running \
+                             without an embedder. Set embedding_provider = \"none\" \
+                             to opt out, or install offline per \
+                             docs/local-embeddings.md"
+                        );
+                    }
+                });
+                return Ok((wiki, None));
+            }
+            tracing::info!(
+                dir = %models_dir.display(),
+                model = spec.id,
+                approx_mb = spec.approx_download_mb,
+                "local embedding model not present; fetching (~{} MB, one time)",
+                spec.approx_download_mb
+            );
+            ai_memory_llm::fetch_model_for(models_dir, spec)
+                .await
+                .context(
+                    "fetching the local embedding model (set up offline per \
+                     docs/local-embeddings.md if this host has no network)",
+                )?;
         }
-        tracing::info!(
-            dir = %models_dir.display(),
-            "local embedding model not present; fetching (~87 MB, one time)"
-        );
-        ai_memory_llm::fetch_model(models_dir).await.context(
-            "fetching the local embedding model (set up offline per \
-             docs/local-embeddings.md if this host has no network)",
-        )?;
     }
     let embedder = match build_embedder(cfg) {
         Ok(e) => e,
@@ -3098,6 +3378,17 @@ async fn configure_embedder(
     } else {
         embedder
     };
+    // Outermost, so a cached document vector skips the capacity queue too.
+    let embedder: Arc<dyn Embedder> = match eval_embedding_cache_dir() {
+        Some(root) => {
+            info!(
+                root = %root.display(),
+                "benchmark document-embedding cache enabled (eval harness only)"
+            );
+            Arc::new(EvalEmbeddingCache::new(embedder, &root))
+        }
+        None => embedder,
+    };
     Ok((wiki.with_embedder(embedder.clone()), Some(embedder)))
 }
 
@@ -3124,86 +3415,99 @@ fn configure_consolidator(
     project_id: ProjectId,
     provider_health: &ProviderHealth,
 ) -> Result<ConsolidatorSetup> {
-    // Validate the reranker setting before the provider early-return, so
-    // a typo'd or provider-less `AI_MEMORY_RERANKER` surfaces instead of
-    // looking enabled while eligible queries keep their normal ranking.
-    let want_reranker = config.reranker_choice()?;
-    // Build the consolidator (if LLM configured) once, then share the
-    // Arc between the MCP server (for `memory_consolidate` + lint),
-    // the hook router (for PreCompact checkpointing), and the admin
-    // router (for `POST /admin/bootstrap`).
-    let Some(cfg) = config.llm_provider_config()? else {
-        info!(
-            "AI_MEMORY_LLM_PROVIDER unset; memory_consolidate disabled, PreCompact \
-             falls back to rule-based checkpoint, lint runs rule-based only"
-        );
-        if want_reranker {
-            anyhow::bail!(
-                "AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER: the reranker \
-                 judges candidates with the configured LLM provider. Set a provider or \
-                 unset AI_MEMORY_RERANKER."
-            );
-        }
-        return Ok(ConsolidatorSetup {
-            server,
-            consolidator: None,
-            admin_llm: None,
-        });
-    };
-    let provider_name = cfg.provider.name().to_string();
-    let model = cfg.model.clone();
-    let retry_hint = llm_retry_hint(&provider_name, &model, cfg.base_url.as_deref());
-    // Routes through the same construction `llm_provider_config` just
-    // confirmed is `Some`: wraps `[primary, fallbacks...]` in a
-    // `FallbackLlmProvider` when `llm_fallbacks` is non-empty, else returns
-    // the plain provider unchanged (existing single-provider behavior).
-    let llm = config
-        .llm_provider_chain()
-        .context("building LLM provider chain from config")?
-        .context("LLM provider configured but chain construction returned none")?;
-    let llm = provider_health.wrap_llm_provider(llm, provider_name, model, Some(retry_hint));
-    info!(
-        provider = llm.name(),
-        model = llm.model(),
-        max_input_tokens = config.consolidation.max_input_tokens,
-        max_output_tokens = config.consolidation.max_output_tokens,
-        verbatim_residue = config.consolidation.verbatim_residue,
-        "memory_consolidate + PreCompact LLM checkpointing enabled",
-    );
-    let consolidator = Arc::new(
-        Consolidator::new(
-            store.reader.clone(),
-            store.writer.clone(),
-            wiki.clone(),
-            llm.clone(),
-            workspace_id,
-            project_id,
-        )
-        .with_per_user_slots(config.slots.per_user)
-        .with_verbatim_residue(config.consolidation.verbatim_residue)
-        .with_prompt_limits(
-            config.consolidation.max_input_tokens,
-            config.consolidation.max_output_tokens,
-            config.consolidation.input_token_safety_margin,
-        ),
-    );
-    server = server.with_consolidator_arc(wiki.clone(), llm.clone(), consolidator.clone());
-    // Optional post-RRF reranking rides on the same provider, so it is
-    // only reachable once an LLM is configured at all. Off unless the
-    // operator asked for it: it puts an LLM call on the memory_query
-    // hot path.
-    if want_reranker {
+    let reranker_backend = config.reranker_choice()?;
+    let providers = config
+        .llm_providers()
+        .context("building LLM provider chains from config")?;
+    let retry_hint = providers
+        .default
+        .as_ref()
+        .map(|llm| llm_retry_hint(llm.name(), llm.model()));
+    let providers = provider_health.wrap_llm_providers(providers, retry_hint);
+    server = server.with_llm_providers(providers.clone());
+
+    let consolidator = providers.get(LlmWorkload::Consolidation).map(|llm| {
         info!(
             provider = llm.name(),
             model = llm.model(),
-            "project/scopes memory_query reranking enabled (adds LLM latency)",
+            max_input_tokens = config.consolidation.max_input_tokens,
+            max_output_tokens = config.consolidation.max_output_tokens,
+            verbatim_residue = config.consolidation.verbatim_residue,
+            "memory_consolidate + PreCompact LLM checkpointing enabled",
         );
-        server = server.with_reranker(Arc::new(ai_memory_llm::LlmReranker::new(llm.clone())));
+        Arc::new(
+            Consolidator::new(
+                store.reader.clone(),
+                store.writer.clone(),
+                wiki.clone(),
+                llm.clone(),
+                workspace_id,
+                project_id,
+            )
+            .with_per_user_slots(config.slots.per_user)
+            .with_verbatim_residue(config.consolidation.verbatim_residue)
+            .with_output_language(config.consolidation.output_language.clone())
+            .with_prompt_limits(
+                config.consolidation.max_input_tokens,
+                config.consolidation.max_output_tokens,
+                config.consolidation.input_token_safety_margin,
+            ),
+        )
+    });
+    if let Some(consolidator) = &consolidator {
+        server = server.with_consolidator(wiki.clone(), consolidator.clone());
+    }
+    if let Some(backend) = reranker_backend {
+        let reranker: Arc<dyn ai_memory_llm::Reranker> = match backend {
+            RerankerBackend::Llm => {
+                let llm = providers.get(LlmWorkload::Rerank).context(
+                    "AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER or an llm.rerank provider",
+                )?;
+                Arc::new(ai_memory_llm::LlmReranker::new(llm.clone()))
+            }
+            RerankerBackend::DecisionsChoice => {
+                let key = config
+                    .provider_api_key(ProviderChoice::OpenAi)
+                    .filter(|key| !key.expose_secret().trim().is_empty());
+                let model = config
+                    .llm_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let (Some(key), Some(model)) = (key, model) else {
+                    anyhow::bail!(
+                        "AI_MEMORY_RERANKER=decisions-choice requires OPENAI_API_KEY and llm_model"
+                    );
+                };
+                let auth = ProviderAuth::required_api_key_from_env("OPENAI_API_KEY", Some(key));
+                let mut adapter = ai_memory_llm::DecisionsReranker::new(auth, model)?
+                    .with_timeout_secs(config.rerank_timeout_secs)
+                    .with_health(provider_health.clone());
+                if let Some(base_url) = config
+                    .llm_base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    adapter = adapter.with_base_url(base_url);
+                }
+                Arc::new(adapter)
+            }
+        };
+        info!(
+            provider = reranker.name(),
+            model = reranker.model(),
+            timeout_secs = config.rerank_timeout_secs,
+            "project/scopes memory_query reranking enabled",
+        );
+        let stage = ai_memory_llm::RerankStage::new(reranker)
+            .with_timeout(std::time::Duration::from_secs(config.rerank_timeout_secs));
+        server = server.with_rerank_stage(stage);
     }
     Ok(ConsolidatorSetup {
         server,
-        consolidator: Some(consolidator),
-        admin_llm: Some(llm),
+        consolidator,
+        llm_providers: providers,
     })
 }
 
@@ -3300,13 +3604,16 @@ fn validate_web_ui_args(enable_web: bool, web_ui_dir: Option<&Path>) -> Result<(
     Ok(())
 }
 
-fn llm_retry_hint(provider: &str, model: &str, base_url: Option<&str>) -> String {
-    let mut command = format!("ai-memory llm-test --provider {provider} --model {model}");
-    if let Some(base_url) = base_url {
-        command.push_str(&format!(" --base-url {base_url}"));
-    }
-    command.push_str(" --prompt ping");
-    command
+/// What to run when the server's provider call failed.
+///
+/// The probe runs *on the server* (`--server`): a client-side `llm-test`
+/// builds its provider from the caller's environment, and when the server runs
+/// in a container or on another host the keys exist only there, so the hint
+/// answered "no API key" or a provider 400 while the server was healthy
+/// (#1639). `provider`/`model` are still named, so the report is readable
+/// without opening the config.
+fn llm_retry_hint(provider: &str, model: &str) -> String {
+    format!("ai-memory llm-test --server   # server provider: {provider} / {model}")
 }
 
 /// Liveness probe for process supervisors.
@@ -3349,6 +3656,35 @@ async fn require_allowed_host(
     }
     tracing::warn!(host, allowed = ?allowed_hosts, "rejected request with disallowed Host header");
     (StatusCode::FORBIDDEN, "forbidden host\n").into_response()
+}
+
+/// Layer the dual-auth web surfaces (`/api/v1` and the builtin wiki) the way
+/// `serve` mounts them. Dual auth is innermost; the HTML login redirect wraps
+/// it so it sees the auth answers; the operator's `/api/v1` CORS policy is
+/// outermost, because a browser sends its CORS preflight without credentials
+/// and auth in front of the policy refused every one with 401.
+fn layer_protected_web(
+    protected: axum::Router,
+    auth_state: Arc<AuthState>,
+    html_auth: Arc<HtmlAuthRedirectConfig>,
+    api_cors: Option<ai_memory_web::ApiCors>,
+) -> axum::Router {
+    let router = protected
+        .layer(axum::middleware::from_fn_with_state(
+            auth_state,
+            require_dual_auth,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            html_auth,
+            html_auth_redirect_mw,
+        ));
+    match api_cors {
+        Some(cors) => router.layer(axum::middleware::from_fn_with_state(
+            cors,
+            ai_memory_web::api_cors_mw,
+        )),
+        None => router,
+    }
 }
 
 /// Refuse browser requests from a foreign page on a server with no credential
@@ -3622,7 +3958,30 @@ fn host_without_port(host: &str) -> &str {
 }
 
 #[cfg(test)]
+mod decisions_choice_tests;
+
+#[cfg(test)]
 mod tests {
+    /// The retry hint must name the probe that runs where the keys are (#1639):
+    /// a client-side `llm-test` builds its provider from the caller's
+    /// environment, which is the wrong one for a container or a remote server.
+    #[test]
+    fn the_retry_hint_probes_the_server_not_the_clients_environment() {
+        let hint = super::llm_retry_hint("anthropic", "claude-haiku-4-5");
+        assert!(
+            hint.starts_with("ai-memory llm-test --server"),
+            "the hint must run the probe on the server: {hint}"
+        );
+        assert!(
+            !hint.contains("--provider") && !hint.contains("--api-key"),
+            "the server-side probe takes no client-side provider flags: {hint}"
+        );
+        assert!(
+            hint.contains("anthropic") && hint.contains("claude-haiku-4-5"),
+            "the hint must still name what failed: {hint}"
+        );
+    }
+
     #[cfg(feature = "management-ui")]
     #[tokio::test]
     async fn management_ui_rejects_invalid_mounts_before_opening_the_store() {
@@ -3664,6 +4023,7 @@ mod tests {
         Sanitized, Sanitizer, SessionId, Tier,
     };
     use ai_memory_llm::{ChatRequest, ChatResponse, LlmError, LlmResult, SyntheticEmbedder};
+    use ai_memory_web::split_web_routers;
     use ai_memory_wiki::WritePageRequest;
     use axum::http::Request;
     use secrecy::SecretString;
@@ -4525,6 +4885,7 @@ mod tests {
                 enabled: false,
                 forget_sweep_interval_secs: 1,
                 lint_interval_secs: 1,
+                lint_llm_interval_secs: 0,
                 embedding_backfill_interval_secs: 1,
                 reconcile_tombstones_deleted_pages: false,
             },
@@ -4533,7 +4894,7 @@ mod tests {
             store.writer.clone(),
             wiki,
             None,
-            None,
+            LlmProviders::default(),
             crate::config::DecaySettings::default(),
             crate::config::SessionsSettings::default(),
             crate::config::DreamSettings::default(),
@@ -4542,6 +4903,8 @@ mod tests {
             ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
             false,
             false,
+            None,
+            true,
         )
         .await;
         assert!(tasks.is_empty());
@@ -4560,6 +4923,283 @@ mod tests {
         }
     }
 
+    /// An experience-only task provider starts the scheduler, but never past
+    /// the documented `max_sessions_per_tick = 0` off switch or with the
+    /// experience cadence off.
+    #[tokio::test]
+    async fn experience_only_provider_starts_scheduler_within_its_switches() {
+        for (max_sessions_per_tick, experience_every_sessions, expected) in
+            [(1, 1, 1), (0, 1, 0), (1, 0, 0)]
+        {
+            let (_tmp, store, wiki, _ws, _first, _second) = two_project_wiki().await;
+            let mut auto_improve = AutoImproveSettings::default();
+            auto_improve.scheduler.enabled = true;
+            auto_improve.scheduler.interval_secs = 60;
+            auto_improve.scheduler.max_sessions_per_tick = max_sessions_per_tick;
+            auto_improve.scheduler.experience_every_sessions = experience_every_sessions;
+            let mut providers = LlmProviders::default();
+            providers
+                .overrides
+                .insert(LlmWorkload::Experience, Arc::new(PanicLlm));
+            let tasks = start_maintenance_scheduler(
+                MaintenanceSettings {
+                    enabled: false,
+                    ..MaintenanceSettings::default()
+                },
+                auto_improve,
+                store.reader.clone(),
+                store.writer.clone(),
+                wiki,
+                None,
+                providers,
+                crate::config::DecaySettings::default(),
+                crate::config::SessionsSettings::default(),
+                crate::config::DreamSettings::default(),
+                ai_memory_consolidate::ActivityClock::default(),
+                ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
+                ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+                false,
+                false,
+                None,
+                true,
+            )
+            .await;
+            assert_eq!(
+                tasks.len(),
+                expected,
+                "max_sessions_per_tick={max_sessions_per_tick} \
+                 experience_every_sessions={experience_every_sessions}"
+            );
+            for task in tasks {
+                task.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_improve_scheduler_startup_parks_interrupted_claims_only_with_serve_lock() {
+        struct NoOpAutoImproveLlm;
+
+        impl LlmProvider for NoOpAutoImproveLlm {
+            fn name(&self) -> &'static str {
+                "noop-auto-improve"
+            }
+
+            fn model(&self) -> &str {
+                "noop-model"
+            }
+
+            fn complete<'life0, 'async_trait>(
+                &'life0 self,
+                _request: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = LlmResult<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    Ok(ChatResponse {
+                        text: String::new(),
+                        model: "noop-model".into(),
+                        usage: None,
+                    })
+                })
+            }
+
+            fn complete_structured_raw<'life0, 'async_trait>(
+                &'life0 self,
+                _request: ChatRequest,
+                _schema: serde_json::Value,
+            ) -> Pin<Box<dyn Future<Output = LlmResult<serde_json::Value>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    Ok(serde_json::json!({
+                        "summary": "manual rerun succeeded",
+                        "proposals": [],
+                        "rejected_candidates": [],
+                        "warnings": []
+                    }))
+                })
+            }
+        }
+
+        let (_tmp, store, wiki, ws, proj, _second) = two_project_wiki().await;
+        store
+            .writer
+            .ensure_auto_improve_scheduler_state(ws, proj)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+        let sid = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                id: sid,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::ClaudeCode,
+                cwd: None,
+                actor_user: None,
+                occurred_at: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "interrupted review session".into(),
+                    body: "verify startup recovery and manual rerun".into(),
+                    importance: 5,
+                    occurred_at: None,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        store.writer.end_session(sid, None).await.unwrap();
+
+        let candidates = store
+            .reader
+            .auto_improve_candidate_sessions(ws, proj, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert!(
+            store
+                .writer
+                .claim_auto_improve_scheduler_session(ws, proj, sid, candidates[0].ended_at)
+                .await
+                .unwrap()
+        );
+
+        let mut auto_improve = AutoImproveSettings::default();
+        auto_improve.scheduler.enabled = true;
+        auto_improve.scheduler.interval_secs = 3600;
+        auto_improve.scheduler.max_sessions_per_tick = 1;
+        let mut providers = LlmProviders::default();
+        providers
+            .overrides
+            .insert(LlmWorkload::AutoImprove, Arc::new(PanicLlm));
+
+        // Without the exclusive serve lock (`serve_lock.is_none()`), startup
+        // must NOT park in-flight claims so an unguarded `--force` process
+        // cannot disrupt an active sibling.
+        let unguarded_tasks = start_maintenance_scheduler(
+            MaintenanceSettings {
+                enabled: false,
+                ..MaintenanceSettings::default()
+            },
+            auto_improve.clone(),
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            None,
+            providers.clone(),
+            crate::config::DecaySettings::default(),
+            crate::config::SessionsSettings::default(),
+            crate::config::DreamSettings::default(),
+            ai_memory_consolidate::ActivityClock::default(),
+            ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
+            ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+            false,
+            false,
+            None,
+            false,
+        )
+        .await;
+        for task in unguarded_tasks {
+            task.abort();
+        }
+        assert!(
+            store
+                .reader
+                .auto_improve_parked_claims(ws, proj)
+                .await
+                .unwrap()
+                .is_empty(),
+            "startup without exclusive serve lock must not park in-flight claims"
+        );
+
+        // With the exclusive serve lock (`serve_lock.is_some()`), startup
+        // parks the orphaned in-flight claim into `auto_improve_parked_claims`.
+        let locked_tasks = start_maintenance_scheduler(
+            MaintenanceSettings {
+                enabled: false,
+                ..MaintenanceSettings::default()
+            },
+            auto_improve,
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki,
+            None,
+            providers,
+            crate::config::DecaySettings::default(),
+            crate::config::SessionsSettings::default(),
+            crate::config::DreamSettings::default(),
+            ai_memory_consolidate::ActivityClock::default(),
+            ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
+            ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+            false,
+            false,
+            None,
+            true,
+        )
+        .await;
+        for task in locked_tasks {
+            task.abort();
+        }
+
+        let parked = store
+            .reader
+            .auto_improve_parked_claims(ws, proj)
+            .await
+            .unwrap();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].session_id, sid);
+        assert_eq!(
+            parked[0].attempts,
+            ai_memory_store::AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS
+        );
+        assert_eq!(
+            parked[0].last_error.as_deref(),
+            Some(ai_memory_store::INTERRUPTED_REVIEW_CLAIM_ERROR)
+        );
+
+        // Manual auto-improve still runs on the parked session.
+        let review_cfg = ai_memory_consolidate::AutoImproveReviewConfig {
+            min_observations: 0,
+            min_session_duration_secs: 0,
+            ..Default::default()
+        };
+        let report = ai_memory_consolidate::run_auto_improve_review(
+            &store.reader,
+            &NoOpAutoImproveLlm,
+            ws,
+            proj,
+            sid,
+            review_cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.provider, "noop-auto-improve");
+        assert_eq!(report.model, "noop-model");
+        assert_eq!(report.session_id, sid.to_string());
+    }
+
     #[tokio::test]
     async fn zero_interval_omits_only_that_maintenance_job() {
         for settings in [
@@ -4567,6 +5207,7 @@ mod tests {
                 enabled: true,
                 forget_sweep_interval_secs: 0,
                 lint_interval_secs: 60,
+                lint_llm_interval_secs: 0,
                 embedding_backfill_interval_secs: 0,
                 reconcile_tombstones_deleted_pages: false,
             },
@@ -4574,6 +5215,7 @@ mod tests {
                 enabled: true,
                 forget_sweep_interval_secs: 60,
                 lint_interval_secs: 0,
+                lint_llm_interval_secs: 0,
                 embedding_backfill_interval_secs: 0,
                 reconcile_tombstones_deleted_pages: false,
             },
@@ -4586,7 +5228,7 @@ mod tests {
                 store.writer.clone(),
                 wiki,
                 None,
-                None,
+                LlmProviders::default(),
                 crate::config::DecaySettings::default(),
                 crate::config::SessionsSettings::default(),
                 crate::config::DreamSettings::default(),
@@ -4595,6 +5237,8 @@ mod tests {
                 ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
                 false,
                 false,
+                None,
+                true,
             )
             .await;
             // One enabled lint/sweep job plus the independent hollow-project job.
@@ -4614,6 +5258,7 @@ mod tests {
             enabled: true,
             forget_sweep_interval_secs: 0,
             lint_interval_secs: 60,
+            lint_llm_interval_secs: 0,
             embedding_backfill_interval_secs: 0,
             reconcile_tombstones_deleted_pages: false,
         };
@@ -4626,7 +5271,7 @@ mod tests {
             store.writer.clone(),
             wiki,
             None,
-            None,
+            LlmProviders::default(),
             crate::config::DecaySettings::default(),
             crate::config::SessionsSettings::default(),
             crate::config::DreamSettings::default(),
@@ -4635,6 +5280,8 @@ mod tests {
             ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
             false,
             false,
+            None,
+            true,
         )
         .await;
         assert_eq!(tasks.len(), 2);
@@ -4651,7 +5298,7 @@ mod tests {
             store.writer.clone(),
             wiki,
             None,
-            None,
+            LlmProviders::default(),
             crate::config::DecaySettings::default(),
             crate::config::SessionsSettings {
                 idle_end_after_hours: 1,
@@ -4662,6 +5309,8 @@ mod tests {
             ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
             false,
             false,
+            None,
+            true,
         )
         .await;
         assert_eq!(tasks.len(), 3);
@@ -4681,7 +5330,7 @@ mod tests {
             store.writer.clone(),
             wiki,
             None,
-            None,
+            LlmProviders::default(),
             crate::config::DecaySettings::default(),
             crate::config::SessionsSettings {
                 idle_end_after_hours: 1,
@@ -4691,6 +5340,8 @@ mod tests {
             ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
             ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
             true,
+            true,
+            None,
             true,
         )
         .await;
@@ -4718,6 +5369,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: None,
                 occurred_at: Some(last_activity),
+                origin: None,
             })
             .await
             .unwrap();
@@ -4735,6 +5387,8 @@ mod tests {
                     body: "prompt two hours ago".into(),
                     importance: 5,
                     occurred_at: Some(last_activity),
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -4746,6 +5400,7 @@ mod tests {
                 enabled: true,
                 forget_sweep_interval_secs: 0,
                 lint_interval_secs: 0,
+                lint_llm_interval_secs: 0,
                 embedding_backfill_interval_secs: 0,
                 reconcile_tombstones_deleted_pages: false,
             },
@@ -4754,7 +5409,7 @@ mod tests {
             store.writer.clone(),
             wiki,
             None,
-            None,
+            LlmProviders::default(),
             crate::config::DecaySettings::default(),
             crate::config::SessionsSettings {
                 idle_end_after_hours: 1,
@@ -4764,6 +5419,8 @@ mod tests {
             ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
             ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
             true,
+            true,
+            None,
             true,
         )
         .await;
@@ -5080,6 +5737,10 @@ mod tests {
 
         let terminal = [
             ConsolidatorError::Serde("truncated json".into()),
+            ConsolidatorError::Llm(LlmError::AllCandidatesFailed {
+                attempted: 1,
+                summary: "mixed provider failure".into(),
+            }),
             ConsolidatorError::Llm(LlmError::Serde("missing field `title`".into())),
             ConsolidatorError::Llm(LlmError::UnexpectedShape("no tool block".into())),
             ConsolidatorError::Llm(LlmError::TruncatedResponse {
@@ -5114,12 +5775,9 @@ mod tests {
             );
         }
 
-        // A refused connection, built the same way the LLM suite builds one:
-        // a closed loopback port refuses immediately.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let connect = reqwest::get(format!("http://{addr}/v1"))
+        // A refused connection: a reserved loopback port that never listens.
+        let refusing = ai_memory_test_support::refusing_port();
+        let connect = reqwest::get(format!("{}/v1", refusing.url()))
             .await
             .expect_err("a closed loopback port must refuse the connection");
         assert!(
@@ -5146,6 +5804,18 @@ mod tests {
                 retry_after: None,
             }),
             ConsolidatorError::Llm(LlmError::Http(connect)),
+            // Exhausted credit or quota: not retried in place, but kept on
+            // the queue's backoff so a top-up or quota reset can clear it.
+            ConsolidatorError::Llm(LlmError::Provider {
+                status: 400,
+                body: r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#.into(),
+                retry_after: None,
+            }),
+            ConsolidatorError::Llm(LlmError::Provider {
+                status: 429,
+                body: r#"{"error":{"type":"insufficient_quota","code":"insufficient_quota"}}"#.into(),
+                retry_after: None,
+            }),
         ];
         for error in &not_terminal {
             assert!(
@@ -5153,6 +5823,21 @@ mod tests {
                 "a failure a later attempt may clear must keep the queue retrying: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn fallback_transport_failure_is_retryable_and_redacted_for_outage_recovery() {
+        let error =
+            ai_memory_consolidate::ConsolidatorError::Llm(LlmError::FallbackTransportUnreachable {
+                attempted: 2,
+                summary: "first/model: http; second/model: http".into(),
+            });
+        assert!(is_transport_unreachable_session_consolidation_error(&error));
+        assert!(!is_terminal_session_consolidation_error(&error));
+        assert_eq!(
+            ai_memory_consolidate::redacted_error_summary(&error),
+            "consolidation failed: class=fallback-transport-unreachable status=none"
+        );
     }
 
     /// #678: the pointer is process memory, so `systemctl restart` mid-session
@@ -5191,6 +5876,7 @@ mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -5208,6 +5894,8 @@ mod tests {
                     title: "work".into(),
                     body: "the session that outlived the daemon".into(),
                     importance: 5,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::default(),
             ))
@@ -5294,6 +5982,7 @@ mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -5311,6 +6000,8 @@ mod tests {
                     title: "work".into(),
                     body: "activity the seed would otherwise reach for".into(),
                     importance: 5,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::default(),
             ))
@@ -5331,6 +6022,22 @@ mod tests {
             None,
             "no seed is taken while a real publish already stands"
         );
+    }
+
+    /// Hang detector around the worker's test-only `completed` notify.
+    /// The wait is that completion signal; the timeout only fails a stuck
+    /// worker. Five seconds is enough on Linux CI. A loaded
+    /// `windows-latest` runner has missed it (#2305).
+    const WORKER_SETTLE_TIMEOUT: Duration = if cfg!(windows) {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(5)
+    };
+
+    async fn wait_for_worker_settled(completed: &tokio::sync::Notify, what: &'static str) {
+        tokio::time::timeout(WORKER_SETTLE_TIMEOUT, completed.notified())
+            .await
+            .expect(what);
     }
 
     #[tokio::test]
@@ -5358,6 +6065,7 @@ mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -5375,6 +6083,8 @@ mod tests {
                     title: "finish".into(),
                     body: "complete the durable job".into(),
                     importance: 8,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::default(),
             ))
@@ -5409,9 +6119,7 @@ mod tests {
         ));
         notify.notify_one();
 
-        tokio::time::timeout(Duration::from_secs(5), completed.notified())
-            .await
-            .expect("worker should complete the queued job");
+        wait_for_worker_settled(&completed, "worker should complete the queued job").await;
 
         let path = format!("sessions/{session_id}.md");
         assert!(
@@ -5435,6 +6143,209 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "completed work must not be claimed again"
+        );
+    }
+
+    #[test]
+    fn session_consolidation_retry_delay_uses_slow_outage_schedule_past_fast_attempts() {
+        // Fast exponential schedule for standard transient errors.
+        assert_eq!(
+            session_consolidation_retry_delay(1, false),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            session_consolidation_retry_delay(2, false),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            session_consolidation_retry_delay(3, false),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            session_consolidation_retry_delay(4, false),
+            Duration::from_secs(240)
+        );
+
+        // Transport-unreachable errors share the fast schedule for attempts 1..4,
+        // then switch to slow outage backoff: 30m -> 1h -> 2h -> 4h (capped).
+        assert_eq!(
+            session_consolidation_retry_delay(1, true),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            session_consolidation_retry_delay(4, true),
+            Duration::from_secs(240)
+        );
+        assert_eq!(
+            session_consolidation_retry_delay(5, true),
+            Duration::from_secs(30 * 60)
+        );
+        assert_eq!(
+            session_consolidation_retry_delay(6, true),
+            Duration::from_secs(60 * 60)
+        );
+        assert_eq!(
+            session_consolidation_retry_delay(7, true),
+            Duration::from_secs(2 * 60 * 60)
+        );
+        for attempt in 8..=11 {
+            assert_eq!(
+                session_consolidation_retry_delay(attempt, true),
+                Duration::from_secs(4 * 60 * 60)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_consolidation_worker_passively_requeues_transport_failed_job_on_success() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let workspace_id = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project_id = store
+            .writer
+            .get_or_create_project(workspace_id, "project", None)
+            .await
+            .unwrap();
+
+        let create_ended_session = |sid: SessionId| {
+            let writer = store.writer.clone();
+            async move {
+                writer
+                    .begin_session(NewSession {
+                        occurred_at: None,
+                        id: sid,
+                        workspace_id,
+                        project_id,
+                        agent_kind: AgentKind::Codex,
+                        cwd: None,
+                        actor_user: None,
+                        origin: None,
+                    })
+                    .await
+                    .unwrap();
+                writer
+                    .insert_observation(Sanitized::new(
+                        NewObservation {
+                            occurred_at: None,
+                            session_id: sid,
+                            workspace_id,
+                            project_id,
+                            kind: ObservationKind::UserPrompt,
+                            extension: None,
+                            source_event: None,
+                            title: "finish".into(),
+                            body: "complete the durable job".into(),
+                            importance: 8,
+                            file_path: None,
+                            trust_class: None,
+                        },
+                        &Sanitizer::default(),
+                    ))
+                    .await
+                    .unwrap();
+                writer.end_session(sid, None).await.unwrap();
+                writer
+                    .enqueue_session_consolidation(workspace_id, project_id, sid)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let failed_transport_session = SessionId::new();
+        let failed_terminal_session = SessionId::new();
+        let healthy_session = SessionId::new();
+        create_ended_session(failed_transport_session).await;
+        create_ended_session(failed_terminal_session).await;
+        create_ended_session(healthy_session).await;
+
+        let now = jiff::Timestamp::now().as_microsecond();
+        {
+            let db = rusqlite::Connection::open(store.db_path()).unwrap();
+            db.execute(
+                "UPDATE session_consolidation_jobs \
+                 SET state = 'failed', attempts = ?1, completed_at = ?2, \
+                     last_error = ?3 \
+                 WHERE session_id = ?4",
+                rusqlite::params![
+                    i64::from(ai_memory_store::SESSION_CONSOLIDATION_MAX_ATTEMPTS),
+                    now - 10_000,
+                    ai_memory_store::TRANSPORT_UNREACHABLE_CONSOLIDATION_ERROR,
+                    failed_transport_session.as_bytes(),
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE session_consolidation_jobs \
+                 SET state = 'failed', attempts = 1, completed_at = ?1, \
+                     last_error = 'consolidation failed: class=provider status=400' \
+                 WHERE session_id = ?2",
+                rusqlite::params![now - 10_000, failed_terminal_session.as_bytes()],
+            )
+            .unwrap();
+        }
+
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki,
+            Arc::new(SuccessfulConsolidationLlm),
+            workspace_id,
+            project_id,
+        ));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_session_consolidation_worker(
+            store.writer.clone(),
+            store.reader.clone(),
+            consolidator,
+            notify.clone(),
+            cancel.child_token(),
+            completed.clone(),
+        ));
+        notify.notify_one();
+
+        // Expect two completions: first `healthy_session`, which passively
+        // requeues `failed_transport_session`, then `failed_transport_session`.
+        wait_for_worker_settled(&completed, "worker should complete healthy session").await;
+        wait_for_worker_settled(
+            &completed,
+            "worker should passively recover and complete transport-failed session",
+        )
+        .await;
+
+        cancel.cancel();
+        task.await.unwrap();
+
+        for sid in [healthy_session, failed_transport_session] {
+            let path = format!("sessions/{sid}.md");
+            assert!(
+                store
+                    .reader
+                    .page_body_by_ids(workspace_id, project_id, &path)
+                    .await
+                    .unwrap()
+                    .is_some_and(|page| page.body.contains("Durable worker completed")),
+                "session {sid} must be consolidated after provider recovery"
+            );
+        }
+
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let terminal_state: String = db
+            .query_row(
+                "SELECT state FROM session_consolidation_jobs WHERE session_id = ?1",
+                rusqlite::params![failed_terminal_session.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            terminal_state, "failed",
+            "non-transport terminal failed jobs must remain untouched on recovery"
         );
     }
 
@@ -5465,6 +6376,7 @@ mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -5482,6 +6394,8 @@ mod tests {
                     title: "checkpoint".into(),
                     body: "open session still running".into(),
                     importance: 8,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::default(),
             ))
@@ -5515,9 +6429,11 @@ mod tests {
         ));
         notify.notify_one();
 
-        tokio::time::timeout(Duration::from_secs(5), completed.notified())
-            .await
-            .expect("worker should complete the open-session checkpoint");
+        wait_for_worker_settled(
+            &completed,
+            "worker should complete the open-session checkpoint",
+        )
+        .await;
 
         let path = format!("sessions/{session_id}.md");
         assert!(
@@ -5570,6 +6486,7 @@ mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: None,
                 actor_user: Some("user:alice".into()),
+                origin: None,
             })
             .await
             .unwrap();
@@ -5587,6 +6504,8 @@ mod tests {
                     title: "checkpoint".into(),
                     body: "owned session still running".into(),
                     importance: 8,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::default(),
             ))
@@ -5620,9 +6539,7 @@ mod tests {
         ));
         notify.notify_one();
 
-        tokio::time::timeout(Duration::from_secs(5), completed.notified())
-            .await
-            .expect("worker should complete the owned checkpoint");
+        wait_for_worker_settled(&completed, "worker should complete the owned checkpoint").await;
         cancel.cancel();
         task.await.unwrap();
 
@@ -5670,6 +6587,7 @@ mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -5687,6 +6605,8 @@ mod tests {
                     title: "finish".into(),
                     body: "end the session".into(),
                     importance: 8,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::default(),
             ))
@@ -5725,7 +6645,7 @@ mod tests {
         // while claimed, and settles with a `last_error` once the failure
         // lands.
         let db = rusqlite::Connection::open(store.db_path()).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + WORKER_SETTLE_TIMEOUT;
         let (state, last_error, completed_at) = loop {
             let row = db
                 .query_row(
@@ -5810,6 +6730,7 @@ mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -5827,6 +6748,8 @@ mod tests {
                     title: "finish".into(),
                     body: "complete the durable job".into(),
                     importance: 8,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::default(),
             ))
@@ -5852,6 +6775,7 @@ mod tests {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -5887,9 +6811,7 @@ mod tests {
             completed.clone(),
         ));
         notify.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), completed.notified())
-            .await
-            .expect("worker should settle the queued job");
+        wait_for_worker_settled(&completed, "worker should settle the queued job").await;
         cancel.cancel();
         task.await.unwrap();
         let now = jiff::Timestamp::now().as_microsecond();
@@ -5961,6 +6883,115 @@ mod tests {
         assert!(body.contains("Durable worker completed"), "{body}");
     }
 
+    /// A provider that writes a session page version while the worker's
+    /// completion is in flight, i.e. after the worker's agent-page check and
+    /// before its write. With `consolidated_by: agent` it stands in for a
+    /// concurrent `memory_write_page(session_id)`.
+    struct WritesSessionPageDuringCompletionLlm {
+        wiki: Wiki,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        frontmatter: serde_json::Value,
+        body: &'static str,
+    }
+
+    impl LlmProvider for WritesSessionPageDuringCompletionLlm {
+        fn name(&self) -> &'static str {
+            "writes-session-page-during-completion"
+        }
+
+        fn model(&self) -> &str {
+            "test"
+        }
+
+        fn complete<'life0, 'async_trait>(
+            &'life0 self,
+            _request: ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = LlmResult<ChatResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { panic!("only the structured call is expected") })
+        }
+
+        fn complete_structured_raw<'life0, 'async_trait>(
+            &'life0 self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> Pin<Box<dyn Future<Output = LlmResult<serde_json::Value>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.wiki
+                    .write_page(WritePageRequest {
+                        workspace_id: self.workspace_id,
+                        project_id: self.project_id,
+                        path: PagePath::new(format!("sessions/{}.md", self.session_id)).unwrap(),
+                        frontmatter: self.frontmatter.clone(),
+                        body: self.body.into(),
+                        tier: Tier::Episodic,
+                        pinned: false,
+                        title: None,
+                        admission_ctx: None,
+                        author_id: None,
+                        actor: ai_memory_core::ActorContext::anonymous(),
+                        evidence: Vec::new(),
+                        trust_class: None,
+                    })
+                    .await
+                    .unwrap();
+                Ok(serde_json::json!({
+                    "title": "Compiled session",
+                    "body_markdown": "Durable worker completed this session.",
+                    "tags": ["test"]
+                }))
+            })
+        }
+    }
+
+    /// The agent writes the session page while the worker's completion runs,
+    /// after the worker found no agent page: the worker's conditional write
+    /// backs off and the agent's page stays the latest version.
+    #[tokio::test]
+    async fn session_consolidation_worker_keeps_an_agent_page_written_during_the_completion() {
+        let (_tmp, store, wiki, workspace_id, project_id, session_id) =
+            session_with_written_page(serde_json::json!({"consolidated": true})).await;
+        let llm = Arc::new(WritesSessionPageDuringCompletionLlm {
+            wiki: wiki.clone(),
+            workspace_id,
+            project_id,
+            session_id,
+            frontmatter: serde_json::json!({"consolidated_by": "agent"}),
+            body: "# Agent page\n\nWritten by the agent during the completion.",
+        });
+        let body = run_worker_once(&store, wiki, llm, workspace_id, project_id, session_id).await;
+        assert!(body.contains("Written by the agent during"), "{body}");
+    }
+
+    /// Control: a version no agent wrote (a rule-based summary, a checkpoint)
+    /// landing during the completion is still replaced by the worker's page,
+    /// as before the write became conditional.
+    #[tokio::test]
+    async fn session_consolidation_worker_replaces_a_non_agent_page_written_during_the_completion()
+    {
+        let (_tmp, store, wiki, workspace_id, project_id, session_id) =
+            session_with_written_page(serde_json::json!({"consolidated": true})).await;
+        let llm = Arc::new(WritesSessionPageDuringCompletionLlm {
+            wiki: wiki.clone(),
+            workspace_id,
+            project_id,
+            session_id,
+            frontmatter: serde_json::json!({"consolidated": true}),
+            body: "# Rule-based page\n\nWritten by a rule-based writer during the completion.",
+        });
+        let body = run_worker_once(&store, wiki, llm, workspace_id, project_id, session_id).await;
+        assert!(body.contains("Durable worker completed"), "{body}");
+    }
+
     /// What the SessionEnd queue must do with a failure.
     #[derive(Clone, Copy)]
     enum QueueOutcome {
@@ -6014,6 +7045,7 @@ mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -6031,6 +7063,8 @@ mod tests {
                     title: "finish".into(),
                     body: "end the session".into(),
                     importance: 8,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::default(),
             ))
@@ -6273,6 +7307,7 @@ mod tests {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -6307,6 +7342,7 @@ mod tests {
             ai_memory_consolidate::LedgerRetention::default(),
             false,
             ai_memory_consolidate::ColdClusterDedup::default(),
+            true,
         )
         .await
         .unwrap();
@@ -6324,6 +7360,82 @@ mod tests {
                     .unwrap()
                     .is_empty(),
                 "sweep should evict the eligible page in every project"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn forget_sweep_leaves_session_closure_to_the_configured_idle_tick() {
+        for (idle_end_after_hours, expected_open) in [(0, false), (72, true)] {
+            let (_tmp, store, wiki, ws, proj, _second) = two_project_wiki().await;
+            let sid = SessionId::new();
+            let now = jiff::Timestamp::now().as_microsecond();
+            let last_activity = now - 49 * 3_600_000_000;
+            store
+                .writer
+                .begin_session(NewSession {
+                    id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::Codex,
+                    cwd: None,
+                    actor_user: None,
+                    occurred_at: Some(last_activity),
+                    origin: None,
+                })
+                .await
+                .unwrap();
+
+            let tasks = start_maintenance_scheduler(
+                MaintenanceSettings {
+                    enabled: true,
+                    forget_sweep_interval_secs: 1,
+                    lint_interval_secs: 0,
+                    lint_llm_interval_secs: 0,
+                    embedding_backfill_interval_secs: 0,
+                    reconcile_tombstones_deleted_pages: false,
+                },
+                AutoImproveSettings::default(),
+                store.reader.clone(),
+                store.writer.clone(),
+                wiki,
+                None,
+                LlmProviders::default(),
+                crate::config::DecaySettings::default(),
+                crate::config::SessionsSettings {
+                    idle_end_after_hours,
+                },
+                crate::config::DreamSettings::default(),
+                ai_memory_consolidate::ActivityClock::default(),
+                ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
+                ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+                false,
+                false,
+                None,
+                true,
+            )
+            .await;
+            let swept = tokio::time::timeout(Duration::from_secs(10), async {
+                while store
+                    .reader
+                    .maintenance_job_last_success(ai_memory_store::MaintenanceJob::ForgetSweep)
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            for task in tasks {
+                task.abort();
+            }
+            swept.expect("scheduled forget sweep completed");
+            let open = store.reader.idle_open_sessions(now, 1).await.unwrap();
+            assert_eq!(
+                open.iter().any(|session| session.session_id == sid),
+                expected_open,
+                "idle_end_after_hours={idle_end_after_hours}",
             );
         }
     }
@@ -6357,9 +7469,13 @@ mod tests {
             &store.reader,
             &wiki,
             Some(&panic_llm),
-            ai_memory_store::DecayParams::default().lambda,
+            ai_memory_store::DecayParams::default(),
             ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
             ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+            ScheduledLintPass::Rules {
+                keep_llm_findings: false,
+            },
+            &tokio::sync::Mutex::new(()),
         )
         .await
         .unwrap();
@@ -6383,6 +7499,245 @@ mod tests {
                 .count();
             assert_eq!(lint_pages, 1, "lint should write one report per project");
         }
+    }
+
+    /// Reports one contradiction per structured call and counts the calls.
+    struct ContradictingLlm(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl LlmProvider for ContradictingLlm {
+        fn name(&self) -> &'static str {
+            "contradicting"
+        }
+
+        fn model(&self) -> &str {
+            "contradicting"
+        }
+
+        fn complete<'life0, 'async_trait>(
+            &'life0 self,
+            _request: ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = LlmResult<ChatResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { unreachable!("lint asks for structured output") })
+        }
+
+        fn complete_structured_raw<'life0, 'async_trait>(
+            &'life0 self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> Pin<Box<dyn Future<Output = LlmResult<serde_json::Value>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(serde_json::json!({ "findings": [{
+                    "kind": "contradiction",
+                    "severity": "warning",
+                    "message": "scheduled contradiction",
+                    "pages": ["notes/a.md", "notes/b.md"],
+                }]}))
+            })
+        }
+    }
+
+    async fn two_projects_with_knowledge() -> (TempDir, Store, Wiki, WorkspaceId, [ProjectId; 2]) {
+        let (tmp, store, wiki, ws, first, second) = two_project_wiki().await;
+        for project in [first, second] {
+            for (path, title) in [("notes/a.md", "A"), ("notes/b.md", "B")] {
+                write_test_page(&wiki, ws, project, path, title, Tier::Semantic).await;
+            }
+        }
+        (tmp, store, wiki, ws, [first, second])
+    }
+
+    fn report_of(wiki: &Wiki, ws: WorkspaceId, project: ProjectId) -> String {
+        wiki.read_page(ws, project, &PagePath::new("_lint/report.md").unwrap())
+            .map(|page| page.body)
+            .unwrap_or_default()
+    }
+
+    /// #2021: the LLM tick runs the contradiction pass once per project, and
+    /// the rule tick that runs while it is on keeps those findings.
+    #[tokio::test]
+    async fn scheduled_llm_lint_tick_covers_all_projects_and_the_rule_tick_keeps_it() {
+        let (_tmp, store, wiki, ws, projects) = two_projects_with_knowledge().await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let llm: Arc<dyn LlmProvider> = Arc::new(ContradictingLlm(calls.clone()));
+        let turn = tokio::sync::Mutex::new(());
+        let tick = |pass| {
+            run_scheduled_lint_tick(
+                &store.reader,
+                &wiki,
+                Some(&llm),
+                ai_memory_store::DecayParams::default(),
+                ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
+                ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+                pass,
+                &turn,
+            )
+        };
+
+        // A tick waits while the other lint job holds the turn.
+        let held = turn.lock().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), tick(ScheduledLintPass::Llm))
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(held);
+
+        let outcome = tick(ScheduledLintPass::Llm).await.unwrap();
+        assert_eq!(
+            (outcome.scopes, outcome.errors, outcome.findings),
+            (2, 0, 2)
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let kept = tick(ScheduledLintPass::Rules {
+            keep_llm_findings: true,
+        })
+        .await
+        .unwrap();
+        assert_eq!(kept.findings, 2);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the rule tick never calls the provider"
+        );
+        for project in projects {
+            assert!(report_of(&wiki, ws, project).contains("scheduled contradiction"));
+        }
+
+        let rules_only = tick(ScheduledLintPass::Rules {
+            keep_llm_findings: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(rules_only.findings, 0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn scheduled_lint_jobs_follow_both_intervals() {
+        use ai_memory_store::MaintenanceJob::{LlmLint, RuleLint};
+        let rules = |keep_llm_findings| ScheduledLintPass::Rules { keep_llm_findings };
+        assert_eq!(
+            scheduled_lint_jobs(86_400, 0),
+            [(86_400, RuleLint, rules(false))]
+        );
+        assert_eq!(
+            scheduled_lint_jobs(86_400, 604_800),
+            [
+                (86_400, RuleLint, rules(true)),
+                (604_800, LlmLint, ScheduledLintPass::Llm)
+            ]
+        );
+        assert_eq!(
+            scheduled_lint_jobs(0, 604_800),
+            [(604_800, LlmLint, ScheduledLintPass::Llm)]
+        );
+        assert!(scheduled_lint_jobs(0, 0).is_empty());
+    }
+
+    /// The LLM pass is opt-in and needs a lint provider; a zero-LLM server
+    /// keeps the rule-based schedule (invariant #13).
+    #[test]
+    fn scheduled_llm_lint_needs_the_key_maintenance_and_a_provider() {
+        assert_eq!(scheduled_llm_lint_interval(true, 604_800, true), 604_800);
+        assert_eq!(scheduled_llm_lint_interval(true, 604_800, false), 0);
+        assert_eq!(scheduled_llm_lint_interval(false, 604_800, true), 0);
+        assert_eq!(scheduled_llm_lint_interval(true, 0, true), 0);
+    }
+
+    /// End to end through the scheduler: the LLM job persists its own
+    /// cadence row, and the rule job is untouched when its interval is 0.
+    /// Without a provider the same settings start no lint task at all.
+    #[tokio::test(start_paused = true)]
+    async fn scheduler_runs_the_llm_lint_job_only_with_a_provider() {
+        let settings = MaintenanceSettings {
+            enabled: true,
+            forget_sweep_interval_secs: 0,
+            lint_interval_secs: 0,
+            lint_llm_interval_secs: 1,
+            embedding_backfill_interval_secs: 0,
+            reconcile_tombstones_deleted_pages: false,
+        };
+        let start = |store: &Store, wiki: Wiki, providers: LlmProviders| {
+            start_maintenance_scheduler(
+                settings.clone(),
+                AutoImproveSettings::default(),
+                store.reader.clone(),
+                store.writer.clone(),
+                wiki,
+                None,
+                providers,
+                crate::config::DecaySettings::default(),
+                crate::config::SessionsSettings::default(),
+                crate::config::DreamSettings::default(),
+                ai_memory_consolidate::ActivityClock::default(),
+                ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
+                ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+                false,
+                false,
+                None,
+                true,
+            )
+        };
+
+        let (_tmp, store, wiki, _ws, _projects) = two_projects_with_knowledge().await;
+        let tasks = start(&store, wiki, LlmProviders::default()).await;
+        // Only the hollow-project sweep.
+        assert_eq!(tasks.len(), 1);
+        for task in tasks {
+            task.abort();
+        }
+
+        let (_tmp, store, wiki, ws, projects) = two_projects_with_knowledge().await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut providers = LlmProviders::default();
+        providers
+            .overrides
+            .insert(LlmWorkload::Lint, Arc::new(ContradictingLlm(calls.clone())));
+        let tasks = start(&store, wiki.clone(), providers).await;
+        assert_eq!(tasks.len(), 2);
+        // Step paused time past the startup delay (the 1s interval) until the
+        // job's real store and wiki work completes.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while store
+            .reader
+            .maintenance_job_last_success(ai_memory_store::MaintenanceJob::LlmLint)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "LLM lint never succeeded"
+            );
+            tokio::time::advance(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        for task in tasks {
+            task.abort();
+        }
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        for project in projects {
+            assert!(report_of(&wiki, ws, project).contains("scheduled contradiction"));
+        }
+        assert_eq!(
+            store
+                .reader
+                .maintenance_job_last_success(ai_memory_store::MaintenanceJob::RuleLint)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -6949,6 +8304,7 @@ mod tests {
                 base_path: "",
                 trusted_proxy_identity: false,
                 recall: ai_memory_web::Recall::default(),
+                runtime: None,
                 health: None,
             },
         )
@@ -7053,6 +8409,7 @@ mod tests {
                 base_path: "",
                 trusted_proxy_identity: false,
                 recall: ai_memory_web::Recall::default(),
+                runtime: None,
                 health: None,
             },
         )
@@ -7109,6 +8466,110 @@ mod tests {
         assert_eq!(absent_web.status(), StatusCode::NOT_FOUND);
     }
 
+    /// A browser sends a CORS preflight without credentials. With dual auth
+    /// wrapping the `/api/v1` CORS policy, every preflight from an operator's
+    /// configured origin got 401 and no cross-origin client could call the
+    /// API at all. The policy must sit outside auth, scoped to `/api/v1`,
+    /// while every real request is still authenticated.
+    #[tokio::test]
+    async fn api_cors_preflight_is_answered_outside_auth_and_only_on_api_v1() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let origins = ["https://app.example.com".to_string()];
+        let web = split_web_routers(
+            true,
+            store.reader.clone(),
+            wiki,
+            WebMountSpec {
+                enable_api: true,
+                web_ui_dir: None,
+                cors_origins: &origins,
+                web_slug: "/web",
+                base_href: "/web/",
+                base_path: "",
+                trusted_proxy_identity: false,
+                recall: ai_memory_web::Recall::default(),
+                runtime: None,
+                health: None,
+            },
+        )
+        .unwrap();
+        let auth = Arc::new(AuthState::new(Some("secret".to_string())));
+        let html_auth = web
+            .html_auth
+            .expect("builtin wiki mount must return html_auth");
+        let router = apply_host_layer(
+            layer_protected_web(web.protected, auth, html_auth, web.api_cors),
+            vec!["localhost".to_string()],
+        );
+        let send = |method: &str, uri: &str, origin: &str, bearer: bool| {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Host", "localhost")
+                .header(header::ORIGIN, origin);
+            if method == "OPTIONS" {
+                req = req
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization");
+            }
+            if bearer {
+                req = req.header(header::AUTHORIZATION, "Bearer secret");
+            }
+            router.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        let allowed = |resp: &axum::response::Response| {
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        let app = "https://app.example.com";
+
+        let preflight = send("OPTIONS", "/api/v1/projects", app, false)
+            .await
+            .unwrap();
+        assert!(
+            preflight.status().is_success(),
+            "preflight refused: {}",
+            preflight.status()
+        );
+        assert_eq!(allowed(&preflight).as_deref(), Some(app));
+        assert_eq!(
+            preflight.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
+            "true"
+        );
+
+        // The real request is still authenticated, and its refusal is
+        // readable by the calling page.
+        let anonymous = send("GET", "/api/v1/projects", app, false).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(allowed(&anonymous).as_deref(), Some(app));
+        let signed = send("GET", "/api/v1/projects", app, true).await.unwrap();
+        assert_eq!(signed.status(), StatusCode::OK);
+        assert_eq!(allowed(&signed).as_deref(), Some(app));
+
+        // An unlisted origin gets no grant, before or after auth.
+        let foreign = "https://evil.example";
+        let preflight = send("OPTIONS", "/api/v1/projects", foreign, false)
+            .await
+            .unwrap();
+        assert_eq!(allowed(&preflight), None);
+        let signed = send("GET", "/api/v1/projects", foreign, true)
+            .await
+            .unwrap();
+        assert_eq!(allowed(&signed), None);
+
+        // `/web` stays CORS-free and behind auth.
+        let preflight = send("OPTIONS", "/web", app, false).await.unwrap();
+        assert_eq!(preflight.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(allowed(&preflight), None);
+        let signed = send("GET", "/web", app, true).await.unwrap();
+        assert_eq!(signed.status(), StatusCode::OK);
+        assert_eq!(allowed(&signed), None);
+    }
+
     #[tokio::test]
     async fn web_routes_are_inside_auth_layer() {
         let tmp = TempDir::new().unwrap();
@@ -7127,6 +8588,7 @@ mod tests {
                 base_path: "",
                 trusted_proxy_identity: false,
                 recall: ai_memory_web::Recall::default(),
+                runtime: None,
                 health: None,
             },
         )
@@ -7294,6 +8756,7 @@ mod tests {
                 base_path: "",
                 trusted_proxy_identity: false,
                 recall: ai_memory_web::Recall::default(),
+                runtime: None,
                 health: None,
             },
         )
@@ -7358,6 +8821,7 @@ mod tests {
                 base_path: "",
                 trusted_proxy_identity: false,
                 recall: ai_memory_web::Recall::default(),
+                runtime: None,
                 health: None,
             },
         )
@@ -7566,6 +9030,7 @@ mod tests {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();

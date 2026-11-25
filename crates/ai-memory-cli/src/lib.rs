@@ -25,6 +25,7 @@ mod config;
 mod http_client;
 mod install_layout;
 mod local_auth;
+mod localization;
 mod logging;
 mod marker;
 mod process_guard;
@@ -43,11 +44,39 @@ use config::Config;
 /// exit code call [`std::process::exit`] directly rather than encoding it in
 /// the return type.
 pub async fn run() -> Result<()> {
+    let runtime_env = config::RuntimeEnv::from_process();
+    let cli = cli::parse_process(&runtime_env);
+    let mut active_language = cli
+        .language
+        .or_else(|| {
+            runtime_env
+                .var_os("AI_MEMORY_LANGUAGE")
+                .as_deref()
+                .and_then(|value| value.to_str())
+                .and_then(|value| value.parse().ok())
+        })
+        .unwrap_or_default();
+    dispatch(cli, runtime_env, &mut active_language)
+        .await
+        .map_err(|error| localization::localize_failure(error, active_language))
+}
+
+/// The text to print for an error [`run`] returned.
+pub fn failure_report(error: &anyhow::Error) -> String {
+    localization::failure_report(error)
+}
+
+async fn dispatch(
+    cli: Cli,
+    runtime_env: config::RuntimeEnv,
+    active_language: &mut ai_memory_core::i18n::Language,
+) -> Result<()> {
     let Cli {
+        language,
         data_dir,
         config: config_path,
         command,
-    } = cli::parse_process();
+    } = cli;
 
     // Hooks fire on every tool call: they must be cheap and must emit ONLY
     // their JSON object to stdout. Short-circuit before config load and
@@ -56,28 +85,9 @@ pub async fn run() -> Result<()> {
     // a stored OIDC token when no explicit `--auth-token` is given, so we pass
     // the bare path rather than loading the full config.
     let command = match command {
-        Command::Hook(mut args) => {
-            args.auth_token = secret_input::resolve(
-                args.auth_token.take(),
-                args.auth_token_file.as_deref(),
-                "hook bearer token",
-            )?;
-            return commands::hook::run(data_dir, args).await;
-        }
-        Command::HookDrain(mut args) => {
-            args.auth_token = if args.auth_token_stdin {
-                if args.auth_token.is_some() || args.auth_token_file.is_some() {
-                    anyhow::bail!("hook drainer bearer token has more than one configured source");
-                }
-                Some(secret_input::read_stdin("hook drainer bearer token")?)
-            } else {
-                secret_input::resolve(
-                    args.auth_token.take(),
-                    args.auth_token_file.as_deref(),
-                    "hook drainer bearer token",
-                )?
-            };
-            return commands::hook::run_drain(data_dir, args).await;
+        Command::Hook(args) => return commands::hook::run(data_dir, args).await,
+        Command::HookDrain(args) => {
+            return commands::hook::run_drain(data_dir, args.auth_token_stdin).await;
         }
         // Completions are pure text derived from the command tree. Emitting
         // them must not require a loadable config or an initialised data dir
@@ -90,7 +100,24 @@ pub async fn run() -> Result<()> {
         other => other,
     };
 
-    let config = Arc::new(Config::load(config_path.as_deref(), data_dir)?);
+    let startup_language = *active_language;
+    let mut config = Config::load_with_runtime_env(config_path.as_deref(), data_dir, runtime_env)
+        .map_err(|error| {
+        if startup_language == ai_memory_core::i18n::Language::English {
+            error
+        } else {
+            error.context(
+                ai_memory_core::i18n::Localizer::new(startup_language)
+                    .text("cli-config-load-failed"),
+            )
+        }
+    })?;
+    if let Some(language) = language {
+        config.language = language;
+        config.i18n = ai_memory_core::i18n::Localizer::new(language);
+    }
+    *active_language = config.language;
+    let config = Arc::new(config);
     // Only the long-running server warns when file logging degrades (an
     // operator wants to know persistent logs moved); one-shot client
     // commands degrade silently: their file logs are irrelevant and the
@@ -102,19 +129,18 @@ pub async fn run() -> Result<()> {
     };
     let _logging_guard = logging::init(&config, degrade_warnings)?;
 
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        server_url = %http_client::display_url(&config.server_url),
+        data_dir = %commands::path_util::display_path(&config.data_dir),
+        bind = %config.bind,
+        "ai-memory starting",
+    );
     // The bridge only talks to the local server with proxies disabled, and an
     // MCP client would surface the warning on every session start.
     if !matches!(command, Command::McpBridge(_)) {
         proxy_env::warn_unusable(&config.runtime_env);
     }
-
-    info!(
-        version = env!("CARGO_PKG_VERSION"),
-        server_url = %config.server_url,
-        data_dir = %config.data_dir.display(),
-        bind = %config.bind,
-        "ai-memory starting",
-    );
 
     match command {
         Command::Init(args) => commands::init::run(&config, args, config_path.as_deref()),
@@ -168,6 +194,13 @@ pub async fn run() -> Result<()> {
         Command::Search(args) => commands::search::run(&config, args).await,
         Command::Recent(args) => commands::recent::run(&config, args).await,
         Command::ReadPage(args) => commands::read_page::run(&config, args).await,
+        Command::Call(args) => {
+            let exit_code = commands::call::run(&config, args).await?;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            Ok(())
+        }
         Command::WritePage(args) => commands::write_page::run(&config, args).await,
         Command::DeletePage(args) => commands::delete_page::run(&config, args).await,
         Command::Serve(args) => commands::serve::run(&config, args).await,
@@ -187,7 +220,7 @@ pub async fn run() -> Result<()> {
         Command::Hook(args) => commands::hook::run(Some(config.data_dir.clone()), args).await,
         // `HookDrain` is handled in the fast-path above (before config/tracing).
         Command::HookDrain(args) => {
-            commands::hook::run_drain(Some(config.data_dir.clone()), args).await
+            commands::hook::run_drain(Some(config.data_dir.clone()), args.auth_token_stdin).await
         }
         Command::InstallMcp(args) => commands::install_mcp::run(&config, args),
         Command::McpBridge(args) => commands::mcp_bridge::run(&config, args).await,
@@ -219,10 +252,15 @@ pub async fn run() -> Result<()> {
         Command::PurgeProject(args) => commands::purge_project::run(&config, args).await,
         Command::PurgeSession(args) => commands::purge_session::run(&config, args).await,
         Command::RenameProject(args) => commands::rename_project::run(&config, args).await,
+        Command::RepairSplit(args) => commands::repair_split::run(&config, args).await,
         Command::MoveProject(args) => commands::move_project::run(&config, args).await,
+        Command::MergeProject(args) => commands::merge_project::run(&config, args).await,
         Command::MoveSession(args) => commands::move_session::run(&config, args).await,
         Command::Uninstall(args) => commands::uninstall::run(&config, args),
-        Command::Upgrade(args) => commands::upgrade::run(&config, args).await,
+        Command::Upgrade(args) => {
+            commands::upgrade::run(&config, config_path.as_deref(), args).await
+        }
+        Command::UpgradeRefreshHooks => commands::upgrade::refresh_after_replace(&config),
         Command::Auth(args) => commands::auth::run(&config, args, config_path.as_deref()).await,
         Command::User(args) => commands::user::run(&config, args).await,
         Command::ApiKey(args) => commands::api_key::run(&config, args).await,

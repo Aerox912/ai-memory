@@ -297,6 +297,14 @@ pub enum AgentKind {
     /// is appended to the session (#1299).
     #[serde(rename = "codebuddy", alias = "code-buddy")]
     CodeBuddy,
+    /// Tencent WorkBuddy (`workbuddy`). Hooks are Claude Code-shaped
+    /// (PascalCase events; `session_id`, `cwd`, `tool_name` and `tool_input`
+    /// on stdin), and `SessionStart` stdout's
+    /// `hookSpecificOutput.additionalContext` carries the handoff. WorkBuddy
+    /// fires no `SessionEnd` event, so a finished session closes with
+    /// `ai-memory finalize-session --agent workbuddy`.
+    #[serde(rename = "workbuddy", alias = "work-buddy")]
+    WorkBuddy,
     /// IBM Bob IDE, whose lifecycle hooks send Claude Code-shaped payloads
     /// but consume `SessionStart` stdout as plain context text.
     #[serde(rename = "ibm-bob", alias = "bob")]
@@ -314,6 +322,9 @@ pub enum AgentKind {
     /// `~/.qwen/settings.json`.
     #[serde(rename = "qwen-code", alias = "qwen")]
     QwenCode,
+    /// Qoder CLI and IDE. Lifecycle hooks use Claude Code-shaped payloads
+    /// and inject `SessionStart` additional context.
+    Qoder,
     /// Anything else (manual capture, future agents).
     Other,
 }
@@ -324,7 +335,7 @@ impl AgentKind {
     /// CHECK constraint accepts every kind (the Zero integration shipped
     /// with the enum variant but without the V26 migration and only a
     /// live test caught it). Extend together with the enum.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 32] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::OpenCode,
@@ -350,10 +361,12 @@ impl AgentKind {
         Self::Droid,
         Self::Muse,
         Self::CodeBuddy,
+        Self::WorkBuddy,
         Self::IbmBob,
         Self::Dsh,
         Self::Cline,
         Self::QwenCode,
+        Self::Qoder,
         Self::Other,
     ];
 
@@ -386,10 +399,12 @@ impl AgentKind {
             Self::Droid => "droid",
             Self::Muse => "muse",
             Self::CodeBuddy => "codebuddy",
+            Self::WorkBuddy => "workbuddy",
             Self::IbmBob => "ibm-bob",
             Self::Dsh => "dsh",
             Self::Cline => "cline",
             Self::QwenCode => "qwen-code",
+            Self::Qoder => "qoder",
             Self::Other => "other",
         }
     }
@@ -425,10 +440,12 @@ impl AgentKind {
             "droid" | "factory-droid" | "factory_droid" => Self::Droid,
             "muse" | "muse-code" | "musecode" => Self::Muse,
             "codebuddy" | "code-buddy" => Self::CodeBuddy,
+            "workbuddy" | "work-buddy" => Self::WorkBuddy,
             "ibm-bob" | "bob" => Self::IbmBob,
             "dsh" | "deepseek-harness" | "deepseek_harness" => Self::Dsh,
             "cline" | "cline-cli" => Self::Cline,
             "qwen-code" | "qwen" | "qwencode" => Self::QwenCode,
+            "qoder" => Self::Qoder,
             _ => Self::Other,
         }
     }
@@ -486,6 +503,9 @@ impl AgentKind {
     /// against v2.164.0–v2.167.0, #1299), so the native hook fetches the
     /// handoff for it. The fetch stays the built-in SessionStart path; a
     /// separate `GET /handoff` client is not part of the installer.
+    ///
+    /// WorkBuddy takes CodeBuddy's Claude Code-shaped hook contract, so the
+    /// native hook fetches the handoff for it the same way.
     ///
     /// Qwen Code injects `hookSpecificOutput.additionalContext` from
     /// `SessionStart` stdout into the session (Qwen Code hooks reference:
@@ -557,7 +577,23 @@ impl AgentKind {
     /// than this envelope, so neither is listed.
     #[must_use]
     pub fn user_prompt_injects_context(self) -> bool {
-        matches!(self, Self::ClaudeCode | Self::Codex | Self::QwenCode)
+        matches!(
+            self,
+            Self::ClaudeCode | Self::Codex | Self::QwenCode | Self::Qoder
+        )
+    }
+
+    /// Whether this agent adds a `SubagentStart` hook's
+    /// `hookSpecificOutput.additionalContext` to the subagent's context.
+    ///
+    /// [`Self::ClaudeCode`] adds it before the subagent's first prompt, within
+    /// the same 10,000-character limit as every hook context string (its hooks
+    /// reference, `SubagentStart` section). No other supported harness
+    /// documents a context channel on its subagent-start event, so the
+    /// `[briefing] inject_on_subagent_start` brief goes to that agent only.
+    #[must_use]
+    pub fn subagent_start_injects_context(self) -> bool {
+        matches!(self, Self::ClaudeCode)
     }
 
     /// Whether `PostToolUse` stdout is model-visible context.
@@ -741,6 +777,16 @@ mod tests {
     }
 
     #[test]
+    fn only_one_agent_kind_takes_subagent_start_context() {
+        assert!(AgentKind::ClaudeCode.subagent_start_injects_context());
+        for other in AgentKind::ALL {
+            if other != AgentKind::ClaudeCode {
+                assert!(!other.subagent_start_injects_context(), "{other:?}");
+            }
+        }
+    }
+
+    #[test]
     fn agent_kind_pool_round_trips_without_claiming_handoff_delivery() {
         assert_eq!(AgentKind::Pool.as_str(), "pool");
         assert_eq!(AgentKind::from_wire("pool"), AgentKind::Pool);
@@ -878,6 +924,35 @@ mod tests {
     }
 
     #[test]
+    fn agent_kind_workbuddy_round_trips_and_injects_session_start_handoff() {
+        assert_eq!(AgentKind::WorkBuddy.as_str(), "workbuddy");
+        for alias in ["workbuddy", "work-buddy"] {
+            assert_eq!(AgentKind::from_wire(alias), AgentKind::WorkBuddy, "{alias}");
+        }
+        assert_eq!(
+            serde_json::to_string(&AgentKind::WorkBuddy).unwrap(),
+            "\"workbuddy\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentKind>("\"workbuddy\"").unwrap(),
+            AgentKind::WorkBuddy
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentKind>("\"work-buddy\"").unwrap(),
+            AgentKind::WorkBuddy
+        );
+        assert_eq!(AgentKind::from_wire("workbuddy-2"), AgentKind::Other);
+        assert_eq!(AgentKind::from_wire("tencent"), AgentKind::Other);
+        // WorkBuddy takes CodeBuddy's Claude Code-shaped hook contract, so
+        // the built-in SessionStart fetch is the delivery path. It fires no
+        // SessionEnd, so a session closes with `finalize-session`.
+        assert!(AgentKind::WorkBuddy.session_start_injects_handoff());
+        assert!(!AgentKind::WorkBuddy.user_prompt_injects_handoff());
+        assert!(!AgentKind::WorkBuddy.post_tool_injects_handoff());
+        assert!(!AgentKind::WorkBuddy.reuses_session_id_after_end());
+    }
+
+    #[test]
     fn agent_kind_ibm_bob_round_trips_and_injects_session_start_handoff() {
         assert_eq!(AgentKind::IbmBob.as_str(), "ibm-bob");
         for alias in ["ibm-bob", "bob"] {
@@ -922,6 +997,26 @@ mod tests {
         assert!(AgentKind::QwenCode.user_prompt_injects_context());
         assert!(!AgentKind::QwenCode.post_tool_injects_handoff());
         assert!(!AgentKind::QwenCode.reuses_session_id_after_end());
+    }
+
+    #[test]
+    fn agent_kind_qoder_round_trips_and_injects_supported_context() {
+        assert_eq!(AgentKind::Qoder.as_str(), "qoder");
+        assert_eq!(AgentKind::from_wire("qoder"), AgentKind::Qoder);
+        assert_eq!(
+            serde_json::to_string(&AgentKind::Qoder).unwrap(),
+            "\"qoder\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentKind>("\"qoder\"").unwrap(),
+            AgentKind::Qoder
+        );
+        assert_eq!(AgentKind::from_wire("qoder-cli-2"), AgentKind::Other);
+        assert!(AgentKind::Qoder.session_start_injects_handoff());
+        assert!(!AgentKind::Qoder.user_prompt_injects_handoff());
+        assert!(AgentKind::Qoder.user_prompt_injects_context());
+        assert!(!AgentKind::Qoder.post_tool_injects_handoff());
+        assert!(!AgentKind::Qoder.reuses_session_id_after_end());
     }
 
     #[test]
@@ -1027,13 +1122,16 @@ mod tests {
     }
 
     #[test]
-    fn user_prompt_context_injection_is_claude_code_codex_and_qwen_code() {
+    fn user_prompt_context_injection_matches_supported_hook_protocols() {
         for agent in AgentKind::ALL {
             assert_eq!(
                 agent.user_prompt_injects_context(),
                 matches!(
                     agent,
-                    AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::QwenCode
+                    AgentKind::ClaudeCode
+                        | AgentKind::Codex
+                        | AgentKind::QwenCode
+                        | AgentKind::Qoder
                 ),
                 "{}",
                 agent.as_str()
@@ -1143,10 +1241,13 @@ mod tests {
 /// Names Windows reserves regardless of extension: `CON.md` is still the
 /// console device. Windows also treats the superscript digits `¹ ² ³` as
 /// port numbers, so `COM¹` is a serial port too.
+///
+/// The console aliases `CONIN$` and `CONOUT$` are reserved the same way: a
+/// write to `CONOUT$.md` opens the console handle and never creates a file.
 const DOS_DEVICE_NAMES: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
     "com9", "com¹", "com²", "com³", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8",
-    "lpt9", "lpt¹", "lpt²", "lpt³",
+    "lpt9", "conin$", "conout$", "lpt¹", "lpt²", "lpt³",
 ];
 
 /// Whether `stem` (a file name without its extension) is a DOS device name
@@ -1179,6 +1280,29 @@ pub fn is_git_reserved_component(component: &str) -> bool {
     let b = component.as_bytes();
     component.eq_ignore_ascii_case(".git")
         || (b.len() == 5 && b[..4].eq_ignore_ascii_case(b"git~") && (b'1'..=b'4').contains(&b[4]))
+}
+
+/// Prefixes the engine gives its own staging files: `.ai-memory-tmp.` for a
+/// write still in flight (`atomic.rs`, `wiki.rs`) and `.ai-memory-delete.` for
+/// a page parked during a delete (`wiki.rs`).
+///
+/// The watcher and the checkpoint both skip them by file name
+/// (`watcher.rs` `is_tempfile`, `git.rs` `is_in_flight_write`), because each
+/// exists only between a write starting and its rename. A *page* under one of
+/// these names would therefore be written and indexed, then never indexed from
+/// disk and never committed: the markdown tree is the source of truth, and a
+/// page the engine refuses to look at is not in it.
+const ENGINE_STAGING_PREFIXES: &[&str] = &[".ai-memory-tmp.", ".ai-memory-delete."];
+
+/// Returns true when a path component carries one of the engine's staging
+/// prefixes, matched the way the watcher and the checkpoint match it: on the
+/// whole file name, so `.ai-memory-tmpX.md` and `my.ai-memory-tmp.md` are
+/// ordinary pages.
+#[must_use]
+pub fn is_engine_reserved_component(component: &str) -> bool {
+    ENGINE_STAGING_PREFIXES
+        .iter()
+        .any(|prefix| component.starts_with(prefix))
 }
 
 fn ensure_portable_component(component: &str, full: &str) -> Result<(), MemoryError> {
@@ -1231,6 +1355,14 @@ fn ensure_portable_component(component: &str, full: &str) -> Result<(), MemoryEr
     if is_git_reserved_component(component) {
         return invalid("is reserved by Git for repository metadata and refused in tree entries");
     }
+    // The engine's own staging names are invisible to the watcher and to the
+    // checkpoint, so a page that uses one exists on disk and in the index while
+    // remaining absent from the markdown tree's only durable copy.
+    if is_engine_reserved_component(component) {
+        return invalid(
+            "carries one of the engine's staging prefixes, which the watcher and the checkpoint ignore",
+        );
+    }
     Ok(())
 }
 
@@ -1266,11 +1398,59 @@ mod portable_page_path_tests {
             "notes/a*b.md",
             "notes/a:b.md",
             "notes/a\u{1}b.md",
+            // Windows treats the superscript digits as port numbers too, so
+            // these stay beside the ASCII forms above; deleting them as
+            // "duplicates" would reopen the gap they close.
+            "notes/COM\u{00B9}.md",
+            "notes/com\u{00B2}.md",
+            "notes/LPT\u{00B3}.md",
+            "notes/lpt\u{00B9}.md",
+            // The console aliases resolve to devices on Windows even with an
+            // extension, like the port names above.
+            "notes/CONIN$.md",
+            "notes/CONOUT$.md",
+            "notes/conout$.txt",
         ] {
             let path = PagePath::new(raw).expect("still constructible: reads must keep working");
             assert!(
                 path.ensure_portable().is_err(),
                 "{raw:?} is not portable and must be refused at write time"
+            );
+        }
+    }
+
+    /// The engine's own staging prefixes are skipped by the watcher
+    /// (`is_tempfile`) and by the checkpoint (`is_in_flight_write`), so a page
+    /// created under one is written and indexed but never committed: the
+    /// markdown tree stops being the source of truth for it.
+    #[test]
+    fn engine_staging_prefixes_are_rejected() {
+        for raw in [
+            ".ai-memory-tmp.evil.md",
+            "notes/.ai-memory-tmp.notes.md",
+            ".ai-memory-delete.gone.md",
+            "notes/.ai-memory-delete.gone.md",
+            // The checkpoint matches the prefix before the extension too.
+            ".ai-memory-tmp.md.bak",
+        ] {
+            let path = PagePath::new(raw).expect("still constructible: reads must keep working");
+            assert!(
+                path.ensure_portable().is_err(),
+                "{raw:?} carries an engine staging prefix and must be refused at write time"
+            );
+        }
+        // Only the leading run is reserved: a name that merely contains the
+        // text, or drops the separator dot, is an ordinary page.
+        for raw in [
+            "notes/ai-memory-tmp.md",
+            "notes/my.ai-memory-tmp.md",
+            "notes/.ai-memory-tmpX.md",
+            "notes/.ai-memory-deleted.md",
+        ] {
+            let path = PagePath::new(raw).expect("valid path");
+            assert!(
+                path.ensure_portable().is_ok(),
+                "{raw:?} is an ordinary page and must stay writable"
             );
         }
     }
@@ -1320,6 +1500,13 @@ mod portable_page_path_tests {
             "notes/.gitattributes",
             "notes/github.md",
             "git-notes/index.md",
+            // Only the reserved forms are refused: `com0` is not a port,
+            // `clock$` is an ordinary name on current Windows, and the
+            // console aliases are reserved only with their trailing `$`.
+            "notes/com0.md",
+            "notes/lpt0.md",
+            "notes/clock$.md",
+            "notes/conin.md",
         ] {
             let path = PagePath::new(raw).expect("valid path");
             assert!(

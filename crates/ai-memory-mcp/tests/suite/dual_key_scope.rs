@@ -100,6 +100,7 @@ async fn harness() -> Harness {
             expires_at: None,
             entities: vec![],
             evidence: vec![],
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -115,7 +116,7 @@ async fn harness() -> Harness {
         move || Ok(server.clone()),
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default()
-            .with_stateful_mode(false)
+            .with_legacy_session_mode(false)
             .with_json_response(true),
     );
     let users = Arc::new(HashMap::from([
@@ -176,6 +177,8 @@ fn rejecting_chain(address: std::net::SocketAddr, events: Vec<AdmissionOp>) -> A
         failure_policy: FailurePolicy::Reject,
         events,
         blocking: true,
+        projects: Vec::new(),
+        headers: Vec::new(),
     }])
     .unwrap()
 }
@@ -415,7 +418,7 @@ async fn page_write_failure_after_promotion_preserves_manifest_warning() {
         move || Ok(server.clone()),
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default()
-            .with_stateful_mode(false)
+            .with_legacy_session_mode(false)
             .with_json_response(true),
     );
     let router = Router::new().nest_service("/mcp", service);
@@ -488,7 +491,7 @@ async fn handoff_failure_after_promotion_preserves_manifest_warning() {
         move || Ok(server.clone()),
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default()
-            .with_stateful_mode(false)
+            .with_legacy_session_mode(false)
             .with_json_response(true),
     );
     let router = Router::new().nest_service("/mcp", service);

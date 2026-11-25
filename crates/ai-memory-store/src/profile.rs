@@ -1,6 +1,6 @@
 //! Store side of the cross-project profile
 //! (`docs/design-cross-project-profile.md`): the per-project `[profile]`
-//! flags (V74) and the bounded reads the SessionStart digest needs.
+//! flags (V74) and the reads the SessionStart digest and the harvester need.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -14,9 +14,12 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use crate::error::StoreResult;
 use crate::reader::{not_expired, now_us};
 
-/// Most profile entries one digest read loads; the byte budget usually cuts
-/// far earlier, and the read stays bounded however large a profile grows.
-pub const PROFILE_ENTRIES_LIMIT: usize = 200;
+/// Most profile pages the session-start digest reads. A digest budget holds
+/// a few dozen lines, so this cap sits far above anything a digest can show;
+/// it only keeps the first prompt of a session from loading an unbounded
+/// profile. It is not a correctness input: the digest still reports what it
+/// leaves out, and the harvester reads the scope uncapped.
+pub const PROFILE_DIGEST_READ_CAP: usize = 2_000;
 
 /// Recent observations scanned for stack signals. Bounded so the scan costs
 /// the same on a project with a long history as on a new one.
@@ -120,14 +123,19 @@ pub(crate) fn contribute_opt_outs(conn: &Connection) -> StoreResult<Vec<ProfileO
 }
 
 /// The current, unexpired `profile/` pages of a scope, as digest entries.
-/// Pages with nothing to state are skipped.
+/// Pages with nothing to state are skipped. `limit` caps the rows read:
+/// `None` (list, status, apply) shows the whole scope (#1946), and the
+/// session-start digest passes [`PROFILE_DIGEST_READ_CAP`] so the first
+/// prompt of a session never loads an unbounded profile. Neither cap feeds
+/// the harvester, whose convergence reads [`profile_scope_pages`].
 pub(crate) fn profile_entries(
     conn: &Connection,
     workspace_id: WorkspaceId,
     project_id: ProjectId,
-    limit: usize,
+    limit: Option<usize>,
 ) -> StoreResult<Vec<ProfileEntry>> {
-    let limit = i64::try_from(limit.clamp(1, PROFILE_ENTRIES_LIMIT)).unwrap_or(1);
+    // SQLite reads a negative LIMIT as "no limit".
+    let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
     let sql = format!(
         "SELECT path, title, body, frontmatter_json FROM pages \
          WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1 \
@@ -399,39 +407,63 @@ pub(crate) fn profile_harvest_projects(
 }
 
 /// User prompts of a project captured after `since`, oldest first, at most
-/// `limit`. Only `user-prompt` observations: tool output is never read.
+/// `limit` plus the rest of the last row's timestamp group, so a mark at that
+/// timestamp skips none of it. Only `user-prompt` observations: tool output is
+/// never read.
 pub(crate) fn profile_prompts_since(
     conn: &Connection,
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     since: i64,
     limit: usize,
+    skip_automation: bool,
 ) -> StoreResult<Vec<ProfilePromptRow>> {
     let limit = i64::try_from(limit.clamp(1, PROFILE_HARVEST_BATCH)).unwrap_or(1);
-    let mut stmt = conn.prepare_cached(
-        "SELECT o.session_id, o.created_at, o.body, s.actor_user \
+    // `[profile] harvest_prompts = "interactive"` drops prompts from sessions a
+    // launcher stamped as automation (#2180), so a generated orchestrator brief
+    // is not harvested as the operator's own preference. A row with no session
+    // (NULL-joined) or a NULL origin is an ordinary session and stays in.
+    let origin_filter = if skip_automation {
+        "AND (s.origin IS NULL OR s.origin != ?6) "
+    } else {
+        ""
+    };
+    // A hard `LIMIT ?5` can split a group of same-timestamp rows across batch
+    // boundaries, so the harvest mark advances past rows it never read. The
+    // cutoff CTE finds the timestamp of the limit-th row and keeps every row up
+    // to and including that group, tie-broken by id, so a mark at that
+    // timestamp skips none of it.
+    let sql = format!(
+        "WITH cutoff(at) AS ( \
+           SELECT created_at FROM observations \
+           WHERE workspace_id = ?1 AND project_id = ?2 AND kind = ?3 AND created_at > ?4 \
+           ORDER BY created_at ASC LIMIT 1 OFFSET ?5 - 1) \
+         SELECT o.session_id, o.created_at, o.body, s.actor_user \
          FROM observations o LEFT JOIN sessions s ON s.id = o.session_id \
          WHERE o.workspace_id = ?1 AND o.project_id = ?2 AND o.kind = ?3 \
            AND o.created_at > ?4 \
-         ORDER BY o.created_at ASC LIMIT ?5",
-    )?;
-    let rows = stmt.query_map(
-        params![
-            workspace_id.as_bytes(),
-            project_id.as_bytes(),
-            ai_memory_core::ObservationKind::UserPrompt.as_str(),
-            since,
-            limit
-        ],
-        |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        },
-    )?;
+           AND NOT EXISTS (SELECT 1 FROM cutoff WHERE o.created_at > cutoff.at) {origin_filter}\
+         ORDER BY o.created_at ASC, o.id ASC"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut binds: Vec<Box<dyn rusqlite::ToSql>> = vec![
+        Box::new(workspace_id.as_bytes().to_vec()),
+        Box::new(project_id.as_bytes().to_vec()),
+        Box::new(ai_memory_core::ObservationKind::UserPrompt.as_str()),
+        Box::new(since),
+        Box::new(limit),
+    ];
+    if skip_automation {
+        binds.push(Box::new(ai_memory_core::SessionOrigin::Automation.as_str()));
+    }
+    let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |row| {
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })?;
     let mut prompts = Vec::new();
     for row in rows {
         let (session, created_at, body, contributor) = row?;
@@ -449,7 +481,7 @@ pub(crate) fn profile_prompts_since(
 }
 
 /// Curated pages of a project updated after `since`, oldest first, at most
-/// `limit`.
+/// `limit` plus the rest of the last row's timestamp group.
 pub(crate) fn profile_pages_since(
     conn: &Connection,
     workspace_id: WorkspaceId,
@@ -463,14 +495,21 @@ pub(crate) fn profile_pages_since(
         .map(|prefix| format!("pages.path GLOB '{prefix}*'"))
         .collect::<Vec<_>>()
         .join(" OR ");
+    let filter = format!(
+        "pages.workspace_id = ?1 AND pages.project_id = ?2 AND pages.is_latest = 1 \
+         AND pages.updated_at > ?3 AND ({prefixes}){not_expired}",
+        not_expired = not_expired("pages", "?4"),
+    );
     let sql = format!(
-        "SELECT pages.path, pages.title, pages.body, pages.frontmatter_json, pages.updated_at, \
+        "WITH cutoff(at) AS ( \
+           SELECT pages.updated_at FROM pages WHERE {filter} \
+           ORDER BY pages.updated_at ASC LIMIT 1 OFFSET ?5 - 1) \
+         SELECT pages.path, pages.title, pages.body, pages.frontmatter_json, pages.updated_at, \
                 u.username \
          FROM pages LEFT JOIN users u ON u.id = pages.author_id \
-         WHERE pages.workspace_id = ?1 AND pages.project_id = ?2 AND pages.is_latest = 1 \
-           AND pages.updated_at > ?3 AND ({prefixes}){not_expired} \
-         ORDER BY pages.updated_at ASC LIMIT ?5",
-        not_expired = not_expired("pages", "?4"),
+         WHERE {filter} \
+           AND NOT EXISTS (SELECT 1 FROM cutoff WHERE pages.updated_at > cutoff.at) \
+         ORDER BY pages.updated_at ASC, pages.path ASC",
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(
@@ -733,7 +772,9 @@ pub(crate) fn record_profile_entries(
     Ok(())
 }
 
-/// Every current, unexpired `profile/` page of a scope, raw.
+/// Every current, unexpired `profile/` page of a scope, raw. Convergence
+/// treats a ledger path missing from this list as removed by the user, so the
+/// read must not stop at a row cap (#1946).
 pub(crate) fn profile_scope_pages(
     conn: &Connection,
     workspace_id: WorkspaceId,
@@ -743,7 +784,7 @@ pub(crate) fn profile_scope_pages(
         "SELECT path, title, body, frontmatter_json FROM pages \
          WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1 \
            AND path GLOB ?3{not_expired} \
-         ORDER BY path ASC LIMIT ?5",
+         ORDER BY path ASC",
         not_expired = not_expired("pages", "?4"),
     );
     let mut stmt = conn.prepare_cached(&sql)?;
@@ -752,8 +793,7 @@ pub(crate) fn profile_scope_pages(
             workspace_id.as_bytes(),
             project_id.as_bytes(),
             format!("{PROFILE_PATH_PREFIX}*"),
-            now_us(),
-            i64::try_from(PROFILE_ENTRIES_LIMIT).unwrap_or(i64::MAX)
+            now_us()
         ],
         |row| {
             Ok((

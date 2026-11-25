@@ -407,6 +407,22 @@ impl OpenCodeResponsesProvider {
         let response = self
             .post(&self.build_request(&request, Some(text)), operation_id)
             .await?;
+        // An output-budget stop can arrive before any visible text. Keep it
+        // distinct so callers can split structured batches instead of parsing
+        // partial JSON or treating the answer as empty.
+        // https://developers.openai.com/api/docs/guides/reasoning#allocating-space-for-reasoning
+        if response.status.as_deref() == Some("incomplete")
+            && response
+                .incomplete_details
+                .as_ref()
+                .and_then(|details| details.reason.as_deref())
+                == Some("max_output_tokens")
+        {
+            return Err(LlmError::TruncatedResponse {
+                model: self.model.clone(),
+                completion_tokens: response.usage.as_ref().map(|usage| usage.output_tokens),
+            });
+        }
         // No content at all is a distinct terminal failure, not a JSON parse
         // error, as the OpenAI path already treats it: `unwrap_or_default()` fed
         // an empty string to serde, so the caller saw "EOF while parsing a value
@@ -528,9 +544,19 @@ struct ResponsesReasoning {
 struct ResponsesResponse {
     model: String,
     #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    incomplete_details: Option<ResponsesIncompleteDetails>,
+    #[serde(default)]
     output: Vec<ResponsesOutputItem>,
     #[serde(default)]
     usage: Option<ResponsesUsage>,
+}
+
+#[derive(Deserialize)]
+struct ResponsesIncompleteDetails {
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -805,21 +831,27 @@ mod tests {
                     base_url: Some(base),
                     compat_strict: false,
                     compat_disable_thinking: false,
+                    compat_stream: None,
                     request_timeout_secs: 5,
                     reasoning_effort: Some(ReasoningEffort::High),
                     extra_headers: ExtraHeaders::parse(["x-test: routed"]).unwrap(),
+                    request_metadata_headers: false,
                 })
                 .unwrap();
                 let operation_id = LlmOperationId::new();
                 let request = ChatRequest::user_prompt("hello");
                 let response = provider
-                    .complete_with_operation_id(request.clone(), operation_id)
+                    .complete_with_operation_id(request.clone(), operation_id.clone())
                     .await
                     .unwrap();
                 assert_eq!(response.model, model);
                 let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]});
                 let result = provider
-                    .complete_structured_raw_with_operation_id(request, schema, operation_id)
+                    .complete_structured_raw_with_operation_id(
+                        request,
+                        schema,
+                        operation_id.clone(),
+                    )
                     .await
                     .unwrap();
                 assert_eq!(result, json!({"ok": true}));
@@ -845,6 +877,10 @@ mod tests {
                             );
                             assert!(header_value(request, "x-api-key").is_none());
                             assert_eq!(body["messages"][0]["content"], "hello");
+                            if index == 1 {
+                                assert_eq!(body["response_format"]["type"], "json_schema");
+                                assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+                            }
                             assert_eq!(body["reasoning_effort"], "high");
                             assert!(body.get("input").is_none());
                             assert!(body.get("tools").is_none());
@@ -1114,7 +1150,7 @@ mod tests {
         .unwrap();
         let operation_id = LlmOperationId::new();
         let response = provider
-            .complete_with_operation_id(ChatRequest::user_prompt("hello"), operation_id)
+            .complete_with_operation_id(ChatRequest::user_prompt("hello"), operation_id.clone())
             .await
             .unwrap();
 
@@ -1155,7 +1191,7 @@ mod tests {
         .unwrap();
         let operation_id = LlmOperationId::new();
         let response = provider
-            .complete_with_operation_id(ChatRequest::user_prompt("hello"), operation_id)
+            .complete_with_operation_id(ChatRequest::user_prompt("hello"), operation_id.clone())
             .await
             .unwrap();
 
@@ -1284,8 +1320,12 @@ mod tests {
                 ChatRequest::user_prompt("emit JSON"),
                 json!({
                     "type": "object",
-                    "properties": { "ok": { "type": "boolean" } },
-                    "required": ["ok"],
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "confidence": { "type": "number", "format": "float" },
+                        "created_at": { "type": "string", "format": "date-time" }
+                    },
+                    "required": ["ok", "confidence", "created_at"],
                 }),
             )
             .await
@@ -1296,6 +1336,15 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body["text"]["format"]["type"], "json_schema");
         assert_eq!(body["text"]["format"]["schema"]["type"], "object");
+        assert!(
+            body["text"]["format"]["schema"]["properties"]["confidence"]
+                .get("format")
+                .is_none()
+        );
+        assert_eq!(
+            body["text"]["format"]["schema"]["properties"]["created_at"]["format"],
+            "date-time"
+        );
     }
 
     #[tokio::test]
@@ -1315,7 +1364,7 @@ mod tests {
         .unwrap();
         let operation_id = LlmOperationId::new();
         provider
-            .complete_with_operation_id(ChatRequest::user_prompt("hello"), operation_id)
+            .complete_with_operation_id(ChatRequest::user_prompt("hello"), operation_id.clone())
             .await
             .unwrap();
 
@@ -1358,15 +1407,17 @@ mod tests {
         .unwrap()
         .with_strict(true);
         let operation_id = LlmOperationId::new();
+        let schema = json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+        });
+        let schema_json = serde_json::to_string(&schema).unwrap();
         let value = provider
             .complete_structured_raw_with_operation_id(
                 ChatRequest::user_prompt("emit JSON"),
-                json!({
-                    "type": "object",
-                    "properties": { "ok": { "type": "boolean" } },
-                    "required": ["ok"],
-                }),
-                operation_id,
+                schema,
+                operation_id.clone(),
             )
             .await
             .unwrap();
@@ -1374,6 +1425,15 @@ mod tests {
         assert_eq!(value, json!({"ok": true}));
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 2);
+        let fallback_body: serde_json::Value =
+            serde_json::from_slice(&requests[1].body).expect("request body is JSON");
+        assert_eq!(fallback_body["messages"][0]["role"], "system");
+        assert!(
+            fallback_body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(&schema_json)
+        );
         let expected_id = operation_id.to_string();
         assert_eq!(
             header_value(&requests[0], "x-opencode-session"),

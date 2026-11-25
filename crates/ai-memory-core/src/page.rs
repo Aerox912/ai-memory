@@ -11,7 +11,7 @@ use std::str::FromStr;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{PageId, PagePath, ProjectId, WorkspaceId};
+use crate::ids::{ObservationId, PageId, PagePath, ProjectId, WorkspaceId};
 
 /// Lifetime classification for a page.
 ///
@@ -91,6 +91,20 @@ pub struct NewPage {
     /// or [`crate::PageAuthority`].
     #[serde(default)]
     pub evidence: Vec<PageEvidence>,
+    /// Explicit trust class for this write when known up front (#2164).
+    ///
+    /// When `page_sources` rows are recorded in the same upsert transaction,
+    /// the store derives `pages.trust_class` from the least-trusted source
+    /// observation. When no `page_sources` rows are recorded:
+    /// - `Some(class)` sets `pages.trust_class` directly (operator-authored
+    ///   `memory_write_page` without `session_id`, disk hand-edits, or
+    ///   zero-LLM rule-based `sessions/<id>.md` pages).
+    /// - `None` inherits the superseded version's `trust_class` (so
+    ///   `memory_patch_page` and automated rewrites cannot launder a
+    ///   `tool_result` page into `operator_authored`), falling back to
+    ///   [`crate::TrustClass::ModelGenerated`] on a brand-new page.
+    #[serde(default)]
+    pub trust_class: Option<crate::TrustClass>,
 }
 
 /// One piece of evidence supporting a page write (P2,
@@ -105,6 +119,31 @@ pub struct PageEvidence {
     /// feedback row id, or reconsolidation run id) — opaque to the
     /// store, unique within `kind` for this page.
     pub source_id: String,
+    /// For a [`PageEvidenceKind::Session`] citation, which of that
+    /// session's observations the page was compiled from (#2164). The
+    /// store records them in `page_sources` (V112) in the page-upsert
+    /// transaction. Ignored for every other kind.
+    #[serde(default)]
+    pub observations: SourceObservations,
+}
+
+/// Which observations of a cited session a page write was compiled from
+/// (#2164, docs/design-memory-poisoning-provenance.md step 1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceObservations {
+    /// The write does not say. No `page_sources` row is recorded.
+    #[default]
+    Unrecorded,
+    /// Exactly these observations: the ones whose text reached the
+    /// consolidation prompt. The store keeps only ids that belong to the
+    /// cited session inside the page's own workspace and project.
+    Listed(Vec<ObservationId>),
+    /// Every observation the cited session has in the page's workspace and
+    /// project when the write commits. For a caller that compiled the page
+    /// from the session without naming observations (`memory_write_page`
+    /// with a `session_id`).
+    WholeSession,
 }
 
 /// The closed vocabulary of evidence sources a page write can cite.
@@ -174,6 +213,20 @@ pub const MAX_PAGE_APPLIES_TO: usize = 16;
 pub const MAX_PAGE_APPLIES_TO_TAG_LEN: usize = 32;
 /// Maximum raw characters in `enforced_by`, before trimming.
 pub const MAX_PAGE_ENFORCED_BY_LEN: usize = 256;
+/// Maximum `source_files` entries in one write.
+pub const MAX_PAGE_SOURCES: usize = 16;
+/// Maximum raw characters in one `source_files` path, before trimming.
+pub const MAX_PAGE_SOURCE_PATH_LEN: usize = 1024;
+
+/// A repository file a page describes, and the commit the page was last
+/// checked against (`git rev-parse HEAD` when it was written).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PageSource {
+    /// Repository-relative path with `/` separators, at most 1024 raw characters.
+    pub path: String,
+    /// Commit id, 7-64 hex characters (SHA-1 or SHA-256 repositories); lowercased.
+    pub commit: String,
+}
 
 /// Editable metadata shared by public page-write surfaces.
 ///
@@ -214,6 +267,14 @@ pub struct PageWriteMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 256))]
     pub enforced_by: Option<String>,
+    /// Repository files this page describes, each with the commit it was
+    /// checked against. Up to 16. Stored as-is; the server never reads the
+    /// files: a client compares each entry with its checkout and records
+    /// `stale` feedback when one changed. Not OKF `sources`, which holds the
+    /// page's session provenance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 16))]
+    pub source_files: Vec<PageSource>,
 }
 
 impl PageWriteMetadata {
@@ -347,6 +408,27 @@ impl PageWriteMetadata {
         }
         if !applies_to.is_empty() {
             fm.insert("applies_to".into(), serde_json::json!(applies_to));
+        }
+        if self.source_files.len() > MAX_PAGE_SOURCES {
+            return Err(invalid("source_files"));
+        }
+        let mut sources = Vec::with_capacity(self.source_files.len());
+        for source in self.source_files {
+            let path = source.path.trim();
+            let commit = source.commit.trim().to_ascii_lowercase();
+            if !valid_text(&source.path, MAX_PAGE_SOURCE_PATH_LEN)
+                || path.chars().any(char::is_control)
+                || path.contains('\\')
+                || path.split('/').any(|seg| matches!(seg, "" | "." | ".."))
+                || !(7..=64).contains(&commit.len())
+                || !commit.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(invalid("source_files"));
+            }
+            sources.push(serde_json::json!({ "path": path, "commit": commit }));
+        }
+        if !sources.is_empty() {
+            fm.insert("source_files".into(), serde_json::Value::Array(sources));
         }
         Ok(fm)
     }
@@ -615,6 +697,8 @@ pub struct Page {
     pub updated_at: Timestamp,
     /// TTL instant, if the page carries a frontmatter `expires_at:`.
     pub expires_at: Option<Timestamp>,
+    /// Derived or assigned origin trust class (V113, #2164).
+    pub trust_class: crate::TrustClass,
 }
 
 impl Tier {
@@ -832,6 +916,50 @@ mod tests {
                 serde_json::from_value::<PageWriteMetadata>(bad.clone()).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn page_write_metadata_source_files_are_validated_and_normalized() {
+        let parse = |sources: serde_json::Value| -> PageWriteMetadata {
+            serde_json::from_value(serde_json::json!({ "source_files": sources })).unwrap()
+        };
+        let ok = serde_json::json!({"path": "src/a.rs", "commit": "3f2a9c1"});
+        let fm = parse(serde_json::json!([
+            {"path": " bin/deploy.sh ", "commit": "3F2A9C1"},
+            {"path": "src/a.rs", "commit": "a".repeat(64)},
+        ]))
+        .into_frontmatter()
+        .unwrap();
+        assert_eq!(
+            fm["source_files"][0],
+            serde_json::json!({"path": "bin/deploy.sh", "commit": "3f2a9c1"})
+        );
+        assert_eq!(fm["source_files"][1]["commit"], "a".repeat(64));
+        assert!(fm.get("sources").is_none(), "OKF `sources` stays untouched");
+        assert!(
+            parse(serde_json::json!(vec![ok.clone(); MAX_PAGE_SOURCES]))
+                .into_frontmatter()
+                .is_ok()
+        );
+        for bad in [
+            serde_json::json!([{"path": "/etc/passwd", "commit": "3f2a9c1"}]),
+            serde_json::json!([{"path": "../x", "commit": "3f2a9c1"}]),
+            serde_json::json!([{"path": "a/./b", "commit": "3f2a9c1"}]),
+            serde_json::json!([{"path": "a//b", "commit": "3f2a9c1"}]),
+            serde_json::json!([{"path": "a\\b", "commit": "3f2a9c1"}]),
+            serde_json::json!([{"path": "a\nb", "commit": "3f2a9c1"}]),
+            serde_json::json!([{"path": "", "commit": "3f2a9c1"}]),
+            serde_json::json!([{
+                "path": "a".repeat(MAX_PAGE_SOURCE_PATH_LEN + 1),
+                "commit": "3f2a9c1"
+            }]),
+            serde_json::json!([{"path": "x", "commit": "3f2a9c"}]),
+            serde_json::json!([{"path": "x", "commit": "3f2a9cz"}]),
+            serde_json::json!([{"path": "x", "commit": "a".repeat(65)}]),
+            serde_json::json!(vec![ok.clone(); MAX_PAGE_SOURCES + 1]),
+        ] {
+            assert!(parse(bad.clone()).into_frontmatter().is_err(), "{bad}");
         }
     }
 

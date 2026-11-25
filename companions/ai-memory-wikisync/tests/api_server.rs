@@ -84,6 +84,9 @@ struct Fixture {
     /// A server older than 3.0: no `expected_page_id` in the tool schema, no
     /// `id` on pages, and preconditions silently ignored.
     old_server: bool,
+    /// Pre-incremental `recent` returns at most 100 rows without a cursor.
+    legacy_listing: bool,
+    full_listing_status: Option<StatusCode>,
     /// Serve a listing for any project name, not only `app`. Lets a test model
     /// a second project on one server whose listing is successfully empty
     /// (#1708) instead of a 404.
@@ -120,6 +123,8 @@ impl Fixture {
             redact: None,
             edit_before_mcp: None,
             old_server: false,
+            legacy_listing: false,
+            full_listing_status: None,
             any_project: false,
             mcp_calls: Mutex::new(Vec::new()),
             reads_by_path: Mutex::new(BTreeMap::new()),
@@ -214,6 +219,20 @@ async fn recent_handler(
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
     let all = fixture.pages.lock().unwrap().clone();
+    if fixture.legacy_listing {
+        let limit = query
+            .get("limit")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(20)
+            .clamp(1, 100);
+        return Json(
+            all.iter()
+                .take(limit)
+                .map(|page| json!({"path": page.path, "title": page.title}))
+                .collect::<Vec<_>>(),
+        )
+        .into_response();
+    }
     let end = (start + 2).min(all.len());
     let pages: Vec<serde_json::Value> = all[start..end]
         .iter()
@@ -238,6 +257,33 @@ async fn recent_handler(
         Json(json!({ "pages": pages, "next_cursor": next_cursor })),
     )
         .into_response()
+}
+
+async fn pages_handler(
+    State(fixture): State<Arc<Fixture>>,
+    Path((workspace, project)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if let Err(response) = fixture.authorize(&headers) {
+        return *response;
+    }
+    if !fixture.project_exists || workspace != "demo" || (project != "app" && !fixture.any_project)
+    {
+        return error_json(StatusCode::NOT_FOUND, "workspace or project not found");
+    }
+    if let Some(status) = fixture.full_listing_status {
+        return error_json(status, "listing refused");
+    }
+    Json(
+        fixture
+            .pages
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|page| json!({"path": page.path, "title": page.title}))
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
 }
 
 /// Page read with the server's exact-ETag 304 contract.
@@ -479,6 +525,10 @@ async fn serve(fixture: Fixture) -> (SocketAddr, Arc<Fixture>) {
             get(recent_handler),
         )
         .route(
+            "/api/v1/workspaces/{workspace}/projects/{project}/pages",
+            get(pages_handler),
+        )
+        .route(
             "/api/v1/workspaces/{workspace}/projects/{project}/pages/{*path}",
             get(page_handler),
         )
@@ -579,6 +629,71 @@ async fn export_apply_writes_files_and_state() {
     }
 }
 
+/// GHSA-jr85-7366-xrm2, end to end: a shared destination holds symlinks
+/// planted at the staging names this tool used to write through
+/// (`.wikisync-tmp-<page>` for page bodies, `state.json.tmp` for the state
+/// save). A full `export --apply` and a following `sync --apply` must write
+/// their real targets only: every canary keeps its bytes and every plant
+/// survives untouched, because no predictable name is ever opened.
+#[cfg(unix)]
+#[tokio::test]
+async fn export_and_sync_apply_ignore_symlinks_planted_at_the_old_staging_names() {
+    let (addr, _fixture) = serve(Fixture::new(fixture_pages())).await;
+    let (tmp, dest) = temp_dest();
+
+    let victim_page = tmp.path().join("victim-page");
+    fs::write(&victim_page, b"untouched page").unwrap();
+    fs::create_dir_all(dest.join("notes")).unwrap();
+    std::os::unix::fs::symlink(&victim_page, dest.join("notes/.wikisync-tmp-a.md")).unwrap();
+    let victim_state = tmp.path().join("victim-state");
+    fs::write(&victim_state, b"untouched state").unwrap();
+    fs::create_dir_all(dest.join(".ai-memory-wikisync")).unwrap();
+    std::os::unix::fs::symlink(
+        &victim_state,
+        dest.join(".ai-memory-wikisync/state.json.tmp"),
+    )
+    .unwrap();
+
+    run(&args(addr, &dest, &["notes"]), Mode::Apply)
+        .await
+        .expect("export applies over the plants");
+
+    assert_eq!(fs::read(&victim_page).unwrap(), b"untouched page");
+    assert_eq!(
+        fs::read(dest.join("notes/a.md")).unwrap(),
+        file("notes/a.md", "# A\nalpha\n")
+    );
+    let state = state::load(&dest).unwrap();
+    assert_eq!(state.pages.len(), 3, "the real state was written");
+    assert_eq!(fs::read(&victim_state).unwrap(), b"untouched state");
+    assert!(
+        fs::symlink_metadata(dest.join("notes/.wikisync-tmp-a.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        fs::symlink_metadata(dest.join(".ai-memory-wikisync/state.json.tmp"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // A sync --apply over the same destination: its export write and state
+    // save run the same staging path, so the plants stay inert here too.
+    sync(addr, &dest).await.expect("sync applies");
+    assert!(dest.join("decisions/0001-db.md").exists());
+    assert_eq!(fs::read(&victim_page).unwrap(), b"untouched page");
+    assert_eq!(fs::read(&victim_state).unwrap(), b"untouched state");
+    assert_eq!(state::load(&dest).unwrap().pages.len(), 4);
+    assert!(
+        fs::symlink_metadata(dest.join(".ai-memory-wikisync/state.json.tmp"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
 #[tokio::test]
 async fn reexport_revalidates_with_etag_and_writes_nothing() {
     let (addr, fixture) = serve(Fixture::new(fixture_pages())).await;
@@ -602,6 +717,36 @@ async fn reexport_revalidates_with_etag_and_writes_nothing() {
         "no full page body was fetched again"
     );
     assert_eq!(fs::read(dest.join("notes/a.md")).unwrap(), before);
+}
+
+#[tokio::test]
+async fn forced_export_keeps_the_etag_of_the_bytes_it_wrote() {
+    let path = "notes/a.md";
+    let original = FixturePage::new(path, "Original server version\n");
+    let mut fixture = Fixture::with_pages(vec![original.clone()]);
+    fixture.edit_after_read = Some((path, 2));
+    let (addr, fixture) = serve(fixture).await;
+    let (_tmp, dest) = temp_dest();
+    let export = args(addr, &dest, &["notes"]);
+    run(&export, Mode::Apply).await.unwrap();
+    let original_bytes = fs::read(dest.join(path)).unwrap();
+
+    fs::write(dest.join(path), b"A local edit\n").unwrap();
+    let mut force = export.clone();
+    force.force = true;
+    run(&force, Mode::Apply).await.unwrap();
+    assert_eq!(fixture.page_reads_304.load(Ordering::SeqCst), 1);
+    assert!(
+        fs::read_to_string(dest.join(path))
+            .unwrap()
+            .contains("edited concurrently")
+    );
+
+    // Restoring the original server snapshot makes its old ETag valid again.
+    // The next export must fetch those bytes to replace the newer local copy.
+    *fixture.pages.lock().unwrap() = vec![original];
+    run(&export, Mode::Apply).await.unwrap();
+    assert_eq!(fs::read(dest.join(path)).unwrap(), original_bytes);
 }
 
 #[tokio::test]
@@ -759,6 +904,52 @@ async fn listing_follows_cursors_to_the_last_page() {
         "cursor pagination was exercised"
     );
     assert!(dest.join("notes/c.md").exists(), "last page reached");
+}
+
+#[tokio::test]
+async fn legacy_recent_fallback_exports_pages_beyond_the_recent_limit() {
+    let pages = (0..103)
+        .map(|index| {
+            (
+                format!("notes/page-{index}.md"),
+                format!("# Page {index}\n"),
+            )
+        })
+        .collect();
+    let mut fixture = Fixture::new(pages).with_token("fixture-token");
+    fixture.legacy_listing = true;
+    fixture.old_server = true;
+    let (addr, fixture) = serve(fixture).await;
+    let (_tmp, dest) = temp_dest();
+    let mut args = args(addr, &dest, &["notes"]);
+    args.token = Some("fixture-token".into());
+
+    run(&args, Mode::Apply).await.expect("legacy export");
+
+    assert_eq!(state::load(&dest).unwrap().pages.len(), 103);
+    assert_eq!(
+        fs::read(dest.join("notes/page-102.md")).unwrap(),
+        file("notes/page-102.md", "# Page 102\n"),
+    );
+    assert_eq!(fixture.recent_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn legacy_fallback_refusal_does_not_export_the_partial_recent_list() {
+    let mut fixture = Fixture::new(fixture_pages());
+    fixture.legacy_listing = true;
+    fixture.full_listing_status = Some(StatusCode::FORBIDDEN);
+    let (addr, _) = serve(fixture).await;
+    let (_tmp, dest) = temp_dest();
+
+    let error = run(&args(addr, &dest, &["notes"]), Mode::Apply)
+        .await
+        .expect_err("a complete listing is required");
+
+    assert!(error.to_string().contains("403"), "{error}");
+    assert!(!dest.join("notes/a.md").exists());
+    assert!(!state::state_path(&dest).exists());
 }
 
 #[tokio::test]
@@ -1455,6 +1646,75 @@ async fn sync_propagates_deletes_from_an_unchanged_side() {
     );
 }
 
+/// A restored file invalidates the planned repository-side deletion even
+/// though the server's version precondition still holds.
+#[tokio::test]
+async fn sync_keeps_a_server_page_when_its_file_reappears_during_planning() {
+    for prefer in [None, Some(Prefer::Repo)] {
+        let mut page = decision();
+        page.pinned = false;
+        let mut other = page.clone();
+        other.path = "decisions/other.md".to_string();
+        let (addr, fixture) = serve(Fixture::with_pages(vec![page, other])).await;
+        let (_tmp, dest) = temp_dest();
+        sync(addr, &dest).await.expect("first sync");
+        let before = state::load(&dest).unwrap();
+        let original = fixture.page("decisions/db.md").unwrap();
+        let restored = DECISION_FILE
+            .replace("pinned: true\n", "")
+            .replace("Use Postgres.", "Restored with a new repository edit.");
+        fs::remove_file(dest.join("decisions/db.md")).unwrap();
+        fs::remove_file(dest.join("decisions/other.md")).unwrap();
+        // The file is restored after the plan read its absence, while the
+        // server request is in flight, before any delete is sent.
+        *fixture.repository_edit_on_read.lock().unwrap() =
+            Some((dest.join("decisions/db.md"), restored.as_bytes().to_vec()));
+
+        let result = bidi::run(&deleting_args(addr, &dest, prefer), SyncMode::Apply).await;
+        assert!(
+            fixture.page("decisions/db.md").is_some(),
+            "a recreated file must prevent deleting its unchanged server page"
+        );
+        let kept = fixture.page("decisions/db.md").unwrap();
+        assert_eq!(kept.id, original.id);
+        assert_eq!(kept.body, original.body);
+        assert_eq!(
+            fs::read(dest.join("decisions/db.md")).unwrap(),
+            restored.as_bytes()
+        );
+        let after = state::load(&dest).unwrap();
+        assert_eq!(
+            after.pages["decisions/db.md"],
+            before.pages["decisions/db.md"]
+        );
+        let message = result
+            .expect_err("the local race must be reported")
+            .to_string();
+        assert!(message.contains("changed during this run"), "{message}");
+        assert!(message.contains("decisions/db.md"), "{message}");
+
+        // Control: the other file stayed absent, so its deletion proceeds.
+        assert!(fixture.page("decisions/other.md").is_none());
+        assert!(!after.pages.contains_key("decisions/other.md"));
+        assert_eq!(fixture.mcp_deletes.load(Ordering::SeqCst), 1);
+        let calls = fixture.mcp_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["arguments"]["path"], "decisions/other.md");
+
+        // Retaining the baseline lets a later sync import the restored edit.
+        sync(addr, &dest)
+            .await
+            .expect("the next sync imports the restored file");
+        assert!(
+            fixture
+                .page("decisions/db.md")
+                .unwrap()
+                .body
+                .contains("Restored with a new repository edit.")
+        );
+    }
+}
+
 #[tokio::test]
 async fn sync_delete_conflicts_follow_prefer() {
     let mut other = decision();
@@ -1521,6 +1781,68 @@ async fn sync_delete_conflicts_follow_prefer() {
         .find(|call| call["name"] == "memory_write_page")
         .expect("write");
     assert_eq!(create["arguments"]["create_only"], true);
+}
+
+#[tokio::test]
+async fn sync_treats_server_only_metadata_edits_as_delete_conflicts() {
+    let mut page = decision();
+    page.pinned = false;
+    page.frontmatter["abstract"] = json!("Original abstract");
+    let path = page.path.clone();
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    sync(addr, &dest).await.expect("first sync");
+    let original = fs::read(dest.join(&path)).unwrap();
+    let base = state::load(&dest).unwrap();
+
+    fixture.update(&path, |page| {
+        page.frontmatter["abstract"] = json!("Server edit");
+    });
+    let edited_id = fixture.page(&path).unwrap().id;
+    assert_ne!(
+        base.pages[&path].page_id.as_deref(),
+        Some(edited_id.as_str())
+    );
+    fs::remove_file(dest.join(&path)).unwrap();
+    let args = deleting_args(addr, &dest, None);
+
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), CheckStatus::Blocked);
+    let error = bidi::run(&args, SyncMode::Apply).await.unwrap_err();
+    assert!(error.to_string().contains("refused"), "{error}");
+    assert!(fixture.mcp_calls.lock().unwrap().is_empty());
+    assert_eq!(fixture.page(&path).unwrap().id, edited_id);
+    assert_eq!(state::load(&dest).unwrap(), base);
+
+    bidi::run(
+        &deleting_args(addr, &dest, Some(Prefer::Server)),
+        SyncMode::Apply,
+    )
+    .await
+    .expect("prefer server restores the unchanged projection");
+    assert_eq!(fs::read(dest.join(&path)).unwrap(), original);
+    assert!(fixture.mcp_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        state::load(&dest).unwrap().pages[&path].page_id.as_deref(),
+        Some(edited_id.as_str())
+    );
+
+    fixture.update(&path, |page| {
+        page.frontmatter["abstract"] = json!("Another server edit");
+    });
+    let latest_id = fixture.page(&path).unwrap().id;
+    fs::remove_file(dest.join(&path)).unwrap();
+    bidi::run(
+        &deleting_args(addr, &dest, Some(Prefer::Repo)),
+        SyncMode::Apply,
+    )
+    .await
+    .expect("prefer repo explicitly chooses deletion");
+    assert!(fixture.page(&path).is_none());
+    let calls = fixture.mcp_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["name"], "memory_delete_page");
+    assert_eq!(calls[0]["arguments"]["expected_page_id"], latest_id);
 }
 
 #[tokio::test]
@@ -1847,4 +2169,74 @@ async fn install_hook_never_writes_a_token() {
     assert!(!hook.contains("sekrit"), "{hook}");
     assert!(!hook.contains("AI_MEMORY_AUTH_TOKEN"), "{hook}");
     assert!(!out.contains("sekrit"), "{out}");
+}
+
+/// A server that sets `contacted` and answers 200 to anything, and a second
+/// one that answers every request with `307` to it, keeping the path. A
+/// client that follows the redirect reaches the first.
+async fn redirect_pair() -> (String, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::AtomicBool;
+
+    let contacted = Arc::new(AtomicBool::new(false));
+    let flag = contacted.clone();
+    let target = Router::new().fallback(move || {
+        flag.store(true, Ordering::SeqCst);
+        async {
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                "[]",
+            )
+        }
+    });
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(target_listener, target).await.unwrap() });
+
+    let redirect = Router::new().fallback(move |uri: axum::http::Uri| async move {
+        let location = format!("http://{target_addr}{}", uri.path());
+        (
+            StatusCode::TEMPORARY_REDIRECT,
+            [(header::LOCATION, location)],
+        )
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, redirect).await.unwrap() });
+    (format!("http://{addr}"), contacted)
+}
+
+/// The page reads never follow a redirect (#1932): the bearer GET stays at
+/// the configured origin and the 3xx is reported as a redirect.
+#[tokio::test]
+async fn api_client_does_not_follow_a_redirect() {
+    let (server, contacted) = redirect_pair().await;
+    let client =
+        ai_memory_wikisync::client::ApiClient::new(&server, Some("secret".into())).unwrap();
+    let error = client.list_pages("demo", "app").await.unwrap_err();
+    assert!(
+        error.to_string().contains("redirect"),
+        "unexpected error: {error:#}"
+    );
+    assert!(
+        !contacted.load(Ordering::SeqCst),
+        "the redirect target must never be contacted"
+    );
+}
+
+/// The MCP writes never follow a redirect (#1932): a 307 would replay the
+/// bearer POST and its body to the `Location` origin.
+#[tokio::test]
+async fn mcp_client_does_not_follow_a_redirect() {
+    let (server, contacted) = redirect_pair().await;
+    let client = ai_memory_wikisync::mcp::McpClient::new(&server, Some("secret".into())).unwrap();
+    let error = client.ensure_conditional_writes().await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("redirect"),
+        "unexpected error: {error:#}"
+    );
+    assert!(
+        !contacted.load(Ordering::SeqCst),
+        "the redirect target must never be contacted"
+    );
 }

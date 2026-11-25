@@ -53,6 +53,55 @@ fn render(body: &str, workspace: &str, project: &str) -> String {
     render_document(body, workspace, project).html
 }
 
+/// Render bundled product docs with repository-aware links, without wiki routing.
+pub(crate) fn render_reference_document(
+    body: &str,
+    mut rewrite: impl FnMut(&str) -> String,
+) -> Rendered {
+    let mut headings = HeadingIdAssigner::new(Parser::new_ext(body, options()));
+    // A guide's table of contents can link to headings before they are rendered.
+    let events = headings.by_ref().collect::<Vec<_>>();
+    let events = events.into_iter().map(|event| {
+        sanitize_event_with_links(event, |url| {
+            let destination = match reference_heading_id(&url, &headings.outline) {
+                Some(id) => rewrite(&format!("#{id}")),
+                None => rewrite(&url),
+            };
+            CowStr::Boxed(destination.into())
+        })
+    });
+    let mut html = String::new();
+    html::push_html(&mut html, events);
+    Rendered {
+        html,
+        outline: headings.outline,
+    }
+}
+
+/// Match GitHub-style repeated-hyphen fragments in a guide's same-document links.
+/// For example, the two spaces around `/` in "Nix / NixOS" yield `nix--nixos`
+/// on GitHub. The embedded heading keeps its existing `nix-nixos` ID.
+fn reference_heading_id<'a>(url: &str, outline: &'a [OutlineEntry]) -> Option<&'a str> {
+    let fragment = url.strip_prefix('#')?;
+    if !fragment.contains("--") || outline.iter().any(|entry| entry.id == fragment) {
+        return None;
+    }
+    let mut matches = outline.iter().filter(|entry| {
+        entry
+            .text
+            .chars()
+            .filter_map(|ch| match ch {
+                ' ' => Some('-'),
+                '-' | '_' => Some(ch),
+                _ => ch.is_alphanumeric().then_some(ch),
+            })
+            .flat_map(char::to_lowercase)
+            .eq(fragment.chars())
+    });
+    let heading = matches.next()?;
+    matches.next().is_none().then_some(heading.id.as_str())
+}
+
 /// A rendered page body and the headings it contains.
 pub struct Rendered {
     /// The sanitized HTML.
@@ -490,13 +539,13 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for HeadingIdAssigner<'a, I> {
 
 /// State for tracking and deduplicating heading slugs across a rendered page.
 #[derive(Default)]
-struct HeadingSlugger {
+pub(crate) struct HeadingSlugger {
     seen: HashSet<String>,
     counts: HashMap<String, usize>,
 }
 
 impl HeadingSlugger {
-    fn slugify(&mut self, text: &str) -> String {
+    pub(crate) fn slugify(&mut self, text: &str) -> String {
         let base = slugify(text);
         self.deduplicate(&base)
     }
@@ -554,6 +603,13 @@ fn slugify(text: &str) -> String {
 }
 
 fn sanitize_event<'a>(event: Event<'a>, workspace: &str, project: &str) -> Event<'a> {
+    sanitize_event_with_links(event, |url| scope_relative_link(url, workspace, project))
+}
+
+fn sanitize_event_with_links<'a>(
+    event: Event<'a>,
+    mut rewrite: impl FnMut(CowStr<'a>) -> CowStr<'a>,
+) -> Event<'a> {
     match event {
         Event::Html(s) | Event::InlineHtml(s) => Event::Text(s),
         Event::Start(Tag::Link {
@@ -565,7 +621,7 @@ fn sanitize_event<'a>(event: Event<'a>, workspace: &str, project: &str) -> Event
             link_type,
             // Scope relative in-wiki targets first (#603), then run the
             // scheme allowlist over whatever remains.
-            dest_url: safe_url(scope_relative_link(dest_url, workspace, project)),
+            dest_url: safe_url(rewrite(dest_url)),
             title,
             id,
         }),
@@ -757,6 +813,35 @@ pub fn strip_leading_h1<'a>(body: &'a str, title: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_wikilink_destinations_preserve_literal_character_references() {
+        let page = PagePath::new("source.md").unwrap();
+        for target in [
+            "notes/a&copy;.md",
+            "notes/a&amp;.md",
+            "notes/a&b.md",
+            "notes/a%26copy;&copy;.md",
+        ] {
+            let exported = ai_memory_wiki::rewrite_local_wikilinks(
+                &format!("[[{target}]]"),
+                &page,
+                ("default", "proj"),
+            );
+            let destination = Parser::new_ext(&exported, options())
+                .find_map(|event| match event {
+                    Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url),
+                    _ => None,
+                })
+                .expect("exported wikilink is an ordinary Markdown link");
+            assert_eq!(
+                ai_memory_wiki::decode_markdown_destination_path(&destination)
+                    .expect("valid URL path"),
+                target,
+                "{exported} must target the literal filename after Markdown parsing"
+            );
+        }
+    }
 
     #[test]
     fn renders_basic_markdown() {
@@ -1555,5 +1640,40 @@ mod tests {
             html.contains(r#"<h2 id="my-section">My Section</h2>"#),
             "heading id: {html}"
         );
+    }
+}
+
+#[cfg(test)]
+mod reference_document_tests {
+    #[test]
+    fn bundled_links_resolve_to_the_matching_heading_id() {
+        let body = "[GitHub](#nix--nixos) [existing](#nix-nixos) [unknown](#nix---nixos) [other](other.md#nix--nixos)\n\n## Nix NixOS\n\n## Nix / NixOS";
+        let docs = super::render_reference_document(body, str::to_owned);
+        assert!(docs.html.contains(r##"href="#nix-nixos-1">GitHub</a>"##));
+        assert!(docs.html.contains(r##"href="#nix-nixos">existing</a>"##));
+        assert!(docs.html.contains(r##"href="#nix---nixos">unknown</a>"##));
+        assert!(
+            docs.html
+                .contains(r#"href="other.md#nix--nixos">other</a>"#)
+        );
+
+        let wiki = super::render_document(body, "default", "scratch");
+        assert!(wiki.html.contains(r##"href="#nix--nixos">GitHub</a>"##));
+    }
+
+    #[test]
+    fn bundled_guides_keep_unsafe_markup_inert_and_use_document_anchors() {
+        let doc = crate::documentation::find("features").unwrap();
+        let rendered = super::render_reference_document(
+            "# Example\n\n<script>alert(1)</script>\n\n[x](javascript:alert) [guide](install.md) [local](#example)\n\n```text\n[[private-page]]\n```",
+            |url| crate::documentation::link_from(doc.source, "docs/features", url),
+        );
+        assert!(!rendered.html.contains("<script>"));
+        assert!(rendered.html.contains("&lt;script&gt;"));
+        assert!(!rendered.html.contains("href=\"javascript:"));
+        assert!(rendered.html.contains("href=\"docs/install\""));
+        assert!(rendered.html.contains("href=\"docs/features#example\""));
+        assert!(rendered.html.contains("[[private-page]]"));
+        assert_eq!(rendered.outline[0].id, "example");
     }
 }

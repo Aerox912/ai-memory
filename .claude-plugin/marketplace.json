@@ -1,15 +1,15 @@
 {
   "name": "ai-memory",
   "owner": {
-    "name": "AkitaOnRails",
-    "url": "https://github.com/akitaonrails"
+    "name": "Aerox912",
+    "url": "https://github.com/Aerox912"
   },
   "description": "ai-memory plugins: lifecycle capture and memory tools for coding agents, backed by your own ai-memory server.",
   "plugins": [
     {
       "name": "ai-memory",
       "description": "Long-term memory across sessions and harnesses.",
-      "version": "3.2.9-aerox.1",
+      "version": "3.6.2-aerox.1",
       "source": {
         "source": "git-subdir",
         "url": "https://github.com/Aerox912/ai-memory.git",

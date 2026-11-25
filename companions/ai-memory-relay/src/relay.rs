@@ -286,6 +286,15 @@ fn flush_locked(dir: &Path, options: &FlushOptions) -> Result<Report> {
     queue.prune(crate::now_ms())?;
     let token = Token::from_env()?;
     let authenticated = token.is_some();
+    if authenticated && crate::http::cleartext_bearer_risk(&binding.server_url) {
+        // The token is the root bearer. Plain http off loopback publishes it to
+        // anything on the path, so say so once per flush rather than leaving
+        // the operator to notice the scheme.
+        eprintln!(
+            "ai-memory-relay: warning: sending AI_MEMORY_AUTH_TOKEN over plain http to {}; use https or a loopback address",
+            binding.server_url
+        );
+    }
     let sender = Sender::new(binding.server_url.clone(), token, CONNECT_TIMEOUT)?;
 
     let started = Instant::now();
@@ -408,6 +417,20 @@ fn flush_locked(dir: &Path, options: &FlushOptions) -> Result<Report> {
             failure = Some(format!(
                 "HTTP {} from /hook/batch: {detail}; all {} item(s) kept pending",
                 delivery.status,
+                batch.items.len()
+            ));
+            break;
+        }
+
+        if delivery.body_over_limit {
+            for item in &batch.items {
+                queue.record_failure(&item.ingest_key, "oversized ack")?;
+            }
+            failure = Some(format!(
+                "HTTP {} from /hook/batch: hook batch ack exceeded {} bytes; \
+                 refusing to parse it; all {} item(s) kept pending",
+                delivery.status,
+                http::MAX_ACK_BYTES,
                 batch.items.len()
             ));
             break;

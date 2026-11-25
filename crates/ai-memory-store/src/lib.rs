@@ -17,6 +17,7 @@ use rusqlite::{Connection, TransactionBehavior};
 mod api_credentials;
 mod auto_improve;
 pub mod belief;
+mod dashboard;
 pub mod decay;
 mod error;
 mod fts_query;
@@ -26,8 +27,16 @@ mod migrations;
 mod ops;
 pub mod password;
 mod profile;
+mod provenance;
+mod retrieval_criteria;
+mod retrieval_history;
+pub use provenance::{
+    CompiledSource, CompiledSourceObservation, MAX_COMPILED_SOURCES_PAGE, PageCompiledSources,
+    PageDisagreement, PageProvenance, PageSource,
+};
 mod project_authz;
 mod project_coordinates;
+pub mod query_signals;
 mod reader;
 mod retrieval_tuning;
 mod scope;
@@ -41,15 +50,17 @@ pub use fts_query::{FtsStopwords, prepare_fts5_query};
 
 pub use api_credentials::{AuthenticatedApiUser, generate_api_key, preview_for as api_key_preview};
 pub use auto_improve::{
-    AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS, ApproveAutoImproveProposal, ApproveAutoImproveProposalResult,
-    AutoImproveProposalDetail, AutoImproveProposalEvent, AutoImproveProposalOperation,
-    AutoImproveProposalStatus, AutoImproveProposalSummary, AutoImproveRejectionSummary,
-    AutoImproveTelemetryAggregate, AutoImproveTelemetryCount, FailAutoImproveProposal,
+    ABANDONED_SWEEP_CLAIM_ERROR, AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS, ApproveAutoImproveProposal,
+    ApproveAutoImproveProposalResult, AutoImproveProposalDetail, AutoImproveProposalEvent,
+    AutoImproveProposalOperation, AutoImproveProposalStatus, AutoImproveProposalSummary,
+    AutoImproveRejectionSummary, AutoImproveTelemetryAggregate, AutoImproveTelemetryCount,
+    FailAutoImproveProposal, INTERRUPTED_REVIEW_CLAIM_ERROR, InterruptedAutoImproveClaim,
     NewAutoImproveProposal, OwnedAutoImproveProposalDetail, PendingAutoImproveReview,
     PendingAutoImproveScope, RejectAutoImproveProposal, SkippedProposal, StageAutoImproveRun,
     StagedAutoImproveRun, StagedAutoImproveRunReport, artifact_path_for,
 };
 pub use belief::{BeliefInputs, CONFIDENCE_CAP, confidence};
+pub use dashboard::{AgentUsage, RegisteredAgent};
 pub use decay::{
     DecayParams, SALIENCE_MAX, SALIENCE_MIN, SALIENCE_STEP, TierLambdas,
     lambda_from_half_life_days, retention_score, retention_score_with_breadth,
@@ -58,70 +69,93 @@ pub use decay::{
 pub use error::{
     AmbiguousMatch, AmbiguousProjectHolder, AmbiguousProjectHolders, StoreError, StoreResult,
 };
-pub use grants::{GrantFilter, GrantListing, GrantOutcome, ProjectGrant};
+pub use grants::{
+    GrantFilter, GrantListing, GrantOutcome, ProjectGrant, WorkspaceGrantFilter,
+    WorkspaceGrantListing,
+};
 pub use maintenance::MaintenanceJob;
 pub use ops::{
-    AdmittedSession, BootstrapChunkRecord, CompactSummary, Compaction, ConditionalBatchUpsert,
-    ConditionalUpsert, DateOnlyTtlPage, DeleteWorkspaceSummary, EmbedOutcome, EmbeddingWrite,
-    EntityBackfillSummary, HookSessionAdmission, IdentityResolution, IdleEndAction,
-    IdleEndCandidate, IdleEndResult, IngestObservationOutcome, LifecycleOnlyEndOutcome,
-    MAX_PENDING_INBOX_MESSAGES, MoveSessionSummary, MoveSummary, ObservationPruneOutcome,
-    OkfMigratedPage, PAGE_WINDOW_BACKFILL_BATCH, PagePrecondition, PageWindowBackfillSummary,
-    PagesMode, ProjectAliasWriteResolution, PurgeMode, PurgeSessionSummary, PurgeSummary,
-    ReorgSummary, RepairSessionTimesSummary, RepairedSessionTimes, SessionTimesCandidate,
-    SessionTimesSkipReason, SkippedSessionTimes, StaleAfterRepair, backfill_entity_index,
-    backfill_page_windows, backfill_page_windows_in_batches, purge_session, record_embed_failure,
+    AdmittedSession, AdoptedProjectIdentity, BootstrapChunkRecord, CompactSummary, Compaction,
+    ConditionalBatchUpsert, ConditionalUpsert, DateOnlyTtlPage, DeleteWorkspaceSummary,
+    EmbedOutcome, EmbeddingWrite, EntityBackfillSummary, HookSessionAdmission, IdentityResolution,
+    IdleEndAction, IdleEndCandidate, IdleEndResult, IngestObservationOutcome,
+    LifecycleOnlyEndOutcome, MAX_PENDING_INBOX_MESSAGES, MergeProjectPage, MergeProjectSummary,
+    MoveSessionSummary, MoveSummary, ObservationPruneOutcome, OkfMigratedPage,
+    PAGE_WINDOW_BACKFILL_BATCH, PagePrecondition, PageWindowBackfillSummary, PagesMode,
+    ProjectAliasWriteResolution, PurgeMode, PurgeSessionSummary, PurgeSummary, ReorgSummary,
+    RepairSessionTimesSummary, RepairedSessionTimes, SessionTimesCandidate, SessionTimesSkipReason,
+    SkippedSessionTimes, StaleAfterRepair, backfill_entity_index, backfill_page_windows,
+    backfill_page_windows_in_batches, purge_session, record_embed_failure,
 };
 pub use profile::{
-    NewProfileCandidate, PROFILE_CANDIDATES_LIMIT, PROFILE_ENTRIES_LIMIT, PROFILE_HARVEST_BATCH,
+    NewProfileCandidate, PROFILE_CANDIDATES_LIMIT, PROFILE_DIGEST_READ_CAP, PROFILE_HARVEST_BATCH,
     ProfileCandidateRow, ProfileDigestInputs, ProfileHarvestMark, ProfileHarvestProject,
     ProfileLedgerEntry, ProfileOptOut, ProfilePageRow, ProfilePromptRow, ProfileScopePage,
     ProjectProfileFlags,
 };
 pub use project_authz::{
-    AccessMode, GrantLevel, ProjectAccess, ProjectAuthz, ProjectPrincipal,
-    RESTRICTED_PROJECT_FORBIDDEN, authorize_project, resolve_project_authz,
+    AccessMode, GLOBAL_SCOPE_WRITE_FORBIDDEN, GrantLevel, ProjectAccess, ProjectAuthz,
+    ProjectPrincipal, RESTRICTED_PROJECT_FORBIDDEN, ScopeCaller, authorize_project,
+    resolve_project_authz,
+};
+pub use query_signals::{
+    QUERY_SIGNAL_COUNT_CAP, QUERY_SIGNAL_TEXT_MAX_CHARS, QuerySignalRow, normalize_query,
+    query_hash, query_signal_boost,
 };
 pub use reader::{
-    ActivityWindow, AgentSessionCount, AuditEvent, AuditLogFilter, AutoImproveCandidateSession,
-    AutoImproveParkedClaim, BriefPageBody, BriefingPage, BriefingSnapshot, ClientActivity,
-    ContaminationFinding, ContaminationReport, ContaminationSummary, ContradictionEdge,
-    CrossProjectEdge, DecayCandidate, DecayTombstone, DerivedIndexStatus, EmbeddingTripleCount,
-    FTS_HIGHLIGHT_END, FTS_HIGHLIGHT_START, FeedbackFinding, GraphVia, HealthDetail, HealthPage,
-    HybridSearch, HybridSearchOutcome, IdleOpenSession, InboxCount, InboxEntry, LinkGraph,
-    LinkGraphEdge, LinkGraphNode, ObservationHit, ObservationOrder, ObservationPage,
-    ObservationPageResult, ObservationProjectionTotals, ObservationRecord, OpenSession, PAGE_KINDS,
-    PAGE_VERSIONS_MAX_LIMIT, PROJECT_LINK_GRAPH_MAX_NODES, PageAuthor, PageFilter, PageHit,
-    PageHitWithMeta, PageLinks, PageLinksPreview, PageMeta, PageSummary, PageVersion,
-    PageVersionBody, PageVersions, ProjectCoordinateCollisionReason, ProjectCoordinateDiagnostic,
-    ProjectCoordinateStatus, ProjectSummary, RELATED_WALK_MAX_DEPTH, RELATED_WALK_MAX_NODES,
-    ReaderPool, ReindexTargetStatus, RelatedNode, RelatedPage, RrfContributions,
-    SESSION_LINE_TITLE_CHARS, SUBSTANTIVE_OBSERVATION_KIND_SQL, ScopeRow, SearchExplain,
-    SessionActivity, SessionConsolidationQueue, SessionConsolidationSummary, SessionDependentRows,
-    SessionEndDisposition, SessionKindSummary, SessionLine, SessionObservationSnapshot,
-    SessionPromptTitles, SessionSummary, SessionToolTitles, SettledPage, StatusCounts,
-    StorageStatus, StoredEmbedding, StoredPageBody, StreamTimings, VectorQuery, WorkspaceScopeRow,
-    WorkspaceSummary, f32_vec_to_bytes, highlighted_snippet_html, plain_snippet,
+    ActivityWindow, AgentSessionCount, AnswerEvidenceMeta, AuditEvent, AuditLogFilter,
+    AutoImproveCandidateSession, AutoImproveParkedClaim, BriefPageBody, BriefingPage,
+    BriefingSnapshot, ClientActivity, ContaminationFinding, ContaminationReport,
+    ContaminationSummary, ContradictionEdge, CrossProjectEdge, DecayCandidate, DecayTombstone,
+    DerivedIndexStatus, EmbeddingTripleCount, FTS_HIGHLIGHT_END, FTS_HIGHLIGHT_START,
+    FeedbackFinding, FileSessionRef, GraphVia, HealthDetail, HealthPage, HybridSearch,
+    HybridSearchOutcome, IdleOpenSession, InboxCount, InboxEntry, InterruptedSessionCandidate,
+    LinkGraph, LinkGraphEdge, LinkGraphNode, LintSummary, ObservationHit, ObservationOrder,
+    ObservationPage, ObservationPageResult, ObservationProjectionTotals, ObservationRecord,
+    OpenSession, PAGE_KINDS, PAGE_VERSIONS_MAX_LIMIT, PROJECT_LINK_GRAPH_MAX_NODES, PageAuthor,
+    PageFilter, PageHit, PageHitWithMeta, PageLinks, PageLinksPreview, PageMeta, PageSummary,
+    PageVersion, PageVersionBody, PageVersions, ProjectCoordinateCollisionReason,
+    ProjectCoordinateDiagnostic, ProjectCoordinateStatus, ProjectSummary, RELATED_WALK_MAX_DEPTH,
+    RELATED_WALK_MAX_NODES, ReaderPool, ReindexTargetStatus, RelatedNode, RelatedPage,
+    RrfContributions, SESSION_LINE_TITLE_CHARS, SUBSTANTIVE_OBSERVATION_KIND_SQL, ScopeRow,
+    SearchExplain, SessionActivity, SessionConsolidationQueue, SessionConsolidationSummary,
+    SessionDependentRows, SessionEndDisposition, SessionKindSummary, SessionLine,
+    SessionObservationSnapshot, SessionPromptTitles, SessionSummary, SessionToolTitles,
+    SessionUsageView, SettledPage, StatusCounts, StorageStatus, StoredEmbedding, StoredPageBody,
+    StreamTimings, TokenCallOrder, TokenCallQuery, TokenCallView, TokenUsageReport, VectorQuery,
+    WikiFileFingerprintRow, WorkspaceScopeRow, WorkspaceSummary, f32_vec_to_bytes,
+    highlighted_snippet_html, plain_snippet, project_name_fold_key,
+};
+pub use retrieval_criteria::{MAX_RESULT_LIMIT, RetrievalCriteria};
+pub use retrieval_history::{
+    DEFAULT_RETRIEVAL_HISTORY_RETENTION, NewRetrievalHistory, NewRetrievalHistoryHit,
+    RETRIEVAL_HISTORY_QUERY_MAX_CHARS, RetrievalHistoryHitRow, RetrievalHistoryPage,
+    RetrievalHistoryRow,
 };
 pub use retrieval_tuning::{RetrievalTuning, is_session_recall_query};
 pub use scope::{
     PRIVATE_PROFILE_NEEDS_USER, ResolvedScope, ResolvedWriteScope, ScopeName, ScopeResolutionError,
     ScopeResolver, ScopeSource, WORKSPACE_PROJECT_PAIR_REQUIRED, authorize_scope_for,
-    create_explicit_scope, create_explicit_scope_guarded, create_global_scope,
-    create_profile_scope, lookup_existing_scope, lookup_existing_scope_guarded,
-    lookup_existing_workspace, lookup_global_scope, lookup_profile_scope,
+    authorize_scope_for_caller, create_explicit_scope, create_explicit_scope_guarded,
+    create_explicit_scope_guarded_for_caller, create_global_scope, create_profile_scope,
+    create_profile_scope_for_caller, lookup_existing_scope, lookup_existing_scope_guarded,
+    lookup_existing_scope_guarded_for_caller, lookup_existing_workspace, lookup_global_scope,
+    lookup_profile_scope, lookup_project_id_guarded, lookup_project_id_guarded_for_caller,
     resolve_many_existing_scopes, resolve_many_existing_scopes_guarded,
+    resolve_many_existing_scopes_guarded_for_caller,
 };
 pub use session_consolidation::{
-    SESSION_CONSOLIDATION_MAX_ATTEMPTS, SessionConsolidationJob, enqueue_in_tx,
+    SESSION_CONSOLIDATION_MAX_ATTEMPTS, SessionConsolidationJob, TRANSPORT_RECOVERY_MAX_ATTEMPTS,
+    TRANSPORT_UNREACHABLE_CONSOLIDATION_ERROR, enqueue_in_tx,
 };
 pub use users::{LoginUser, TOKEN_HASH_LEN, TOKEN_RAW_LEN, TokenPepper, hash_token};
 pub use web_sessions::{LiveWebSession, WebSession, hash_session_secret};
 pub use workstream::{
-    FinishWorkstreamRun, FinishedWorkstreamRun, LinkManagedRunSessionInScope,
-    LinkOrAdoptManagedRunSession, ManagedRunAuthority, ManagedRunContext, ManagedRunSessionLink,
-    OperationalWorkstreamSummary, PrepareWorkstreamRun, PreparedWorkstreamRun, RenameWorkstream,
-    RenamedWorkstream, StoredManagedRunStatus, StoredWorkstreamSummary,
+    FinishWorkstreamRun, FinishedWorkstreamRun, LegacyWorkstreamFingerprints,
+    LinkManagedRunSessionInScope, LinkOrAdoptManagedRunSession, ManagedRunAuthority,
+    ManagedRunContext, ManagedRunHookIdentity, ManagedRunSessionLink, ManagedSessionBoundary,
+    NativeSessionHolder, OperationalWorkstreamSummary, PrepareWorkstreamRun, PreparedWorkstreamRun,
+    RenameWorkstream, RenamedWorkstream, StoredManagedRunStatus, StoredWorkstreamSummary,
     WorkstreamOperationalStatus, WorkstreamSelection, WorkstreamSelector,
 };
 pub use writer::{StartupContextAcceptance, WriterHandle};
@@ -155,6 +189,23 @@ pub struct Store {
     /// Cloneable handle for read-only queries.
     pub reader: ReaderPool,
     db_path: PathBuf,
+}
+
+/// Per-connection SQLite page cache budget: 64 MiB (negative = KiB).
+const SQLITE_CACHE_SIZE_KIB: i64 = -65_536;
+/// Per-connection memory-mapped I/O window: 1 GiB on 64-bit, 256 MiB on 32-bit.
+#[cfg(target_pointer_width = "64")]
+const SQLITE_MMAP_SIZE_BYTES: i64 = 1_073_741_824;
+#[cfg(not(target_pointer_width = "64"))]
+const SQLITE_MMAP_SIZE_BYTES: i64 = 268_435_456;
+
+/// Apply performance and concurrency PRAGMAs shared by writer and reader connections.
+pub(crate) fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
+    conn.pragma_update(None, "busy_timeout", 5_000)?; // ms
+    conn.pragma_update(None, "cache_size", SQLITE_CACHE_SIZE_KIB)?;
+    conn.pragma_update(None, "mmap_size", SQLITE_MMAP_SIZE_BYTES)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(())
 }
 
 impl Store {
@@ -218,7 +269,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT_BYTES)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "busy_timeout", 5_000)?; // ms
+        apply_connection_pragmas(&conn)?;
         // Writer transactions start IMMEDIATE: a deferred transaction that
         // has already read cannot wait through the busy handler when it
         // upgrades to write, so another process holding the write lock (an
@@ -234,6 +285,8 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "OFF")?;
         migrations::run(&mut conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "analysis_limit", 400)?;
+        conn.execute_batch("PRAGMA optimize;")?;
 
         // One-shot, idempotent entity-index backfill (docs/temporal.md).
         // Populates entities/entity_page_links from existing frontmatter
@@ -266,6 +319,21 @@ impl Store {
             tracing::info!(
                 projects = coordinate_keys,
                 "project coordinate keys backfilled"
+            );
+        }
+        for twin in project_coordinates::shadowing_empty_twins(&conn, 20)? {
+            tracing::warn!(
+                workspace = %twin.workspace,
+                project = %twin.name,
+                owner = %twin.owner,
+                "empty project '{}' holds the canonical name of '{}'; it is skipped when \
+                 resolving that name, and can be renamed out of the way with \
+                 `ai-memory rename-project --workspace {} --project-id {} --to {}-empty`",
+                twin.name,
+                twin.owner,
+                twin.workspace,
+                twin.id,
+                twin.name
             );
         }
         let cjk_backfill = ops::backfill_cjk_indexes(&mut conn)?;
@@ -410,6 +478,7 @@ mod tests {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         }
     }
 
@@ -978,6 +1047,7 @@ mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -1559,6 +1629,18 @@ mod tests {
                 .iter()
                 .any(|row| row.count == 2)
         );
+        assert_eq!(aggregate.eval_gate_rejections, 4);
+
+        let top_one = store
+            .reader
+            .auto_improve_telemetry_aggregate(ws, proj, 0, 1)
+            .await
+            .unwrap();
+        assert_eq!(top_one.rejections_by_reason.len(), 1);
+        assert_eq!(
+            top_one.eval_gate_rejections, 4,
+            "the eval-gate count must not depend on the top-N reason table"
+        );
 
         let other_aggregate = store
             .reader
@@ -1939,6 +2021,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -2336,6 +2419,7 @@ mod tests {
                 agent_kind: AgentKind::AntigravityCli,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -2831,6 +2915,187 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path.as_str(), "hyphen.md");
+    }
+
+    const DIRECTORY_PATH_BODY: &str =
+        "edited crates/ai-memory-store/src/reader.rs for the writer_actor in ai-memory";
+    const DIRECTORY_PATH_QUERIES: [&str; 5] = [
+        "reader.rs",
+        "reader",
+        "src/reader.rs",
+        // Control: identifiers must still match as whole tokens.
+        "ai-memory",
+        "writer_actor",
+    ];
+
+    #[tokio::test]
+    async fn search_finds_a_page_naming_a_file_with_its_directory() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "proj").await;
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "notes/edit.md", DIRECTORY_PATH_BODY))
+            .await
+            .unwrap();
+
+        for query in DIRECTORY_PATH_QUERIES {
+            let hits = store
+                .reader
+                .search_pages_for_project(ws, proj, query.into(), 10, None)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1, "query {query:?}");
+            assert_eq!(hits[0].path.as_str(), "notes/edit.md", "query {query:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn search_matches_the_parts_of_a_hyphenated_word() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "proj").await;
+        let body = format!(
+            "{DIRECTORY_PATH_BODY} the zebrafinch-marker-alpha tag and the zebra_finch_keeper log"
+        );
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "markers.md", &body))
+            .await
+            .unwrap();
+
+        // #2013: the content tokenizer keeps `-` and `_` inside tokens, so a
+        // `zebrafinch-marker-alpha` mention indexed as one term and no
+        // component word could reach it. Each part must now match on its own,
+        // in the project scope and in the unscoped search alike.
+        for query in ["alpha", "marker", "zebrafinch", "keeper"] {
+            let hits = store
+                .reader
+                .search_pages_for_project(ws, proj, query.into(), 10, None)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1, "query {query:?}");
+            assert_eq!(hits[0].path.as_str(), "markers.md", "query {query:?}");
+
+            let global = store
+                .reader
+                .search_pages(query.into(), 10, None)
+                .await
+                .unwrap();
+            assert_eq!(global.len(), 1, "unscoped query {query:?}");
+        }
+
+        // The whole token keeps working as a single term (the reason the
+        // tokenizer was left alone), and an unrelated word still finds nothing.
+        for query in ["ai-memory", "zebrafinch-marker-alpha"] {
+            let hits = store
+                .reader
+                .search_pages_for_project(ws, proj, query.into(), 10, None)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1, "whole token {query:?}");
+        }
+        let misses = store
+            .reader
+            .search_pages_for_project(ws, proj, "zebrafinches".into(), 10, None)
+            .await
+            .unwrap();
+        assert!(
+            misses.is_empty(),
+            "no false positives from the split column"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_column_filter_matches_the_parts_of_a_hyphenated_word() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "proj").await;
+        let mut titled = sample_page(ws, proj, "titled.md", "nothing to see here");
+        titled.title = "my-payment-gateway".into();
+        store.writer.upsert_page(titled).await.unwrap();
+        store
+            .writer
+            .upsert_page(sample_page(
+                ws,
+                proj,
+                "bodied.md",
+                "the run-managed launcher",
+            ))
+            .await
+            .unwrap();
+
+        // #2013: `title:` and `body:` must reach the `_parts` twin, or a
+        // filter narrows away the very hit the bare word finds. Each filter
+        // keeps its own column: the title word does not match `body:`.
+        for (query, expected) in [
+            ("title:gateway", vec!["titled.md"]),
+            ("body:managed", vec!["bodied.md"]),
+            ("title:my-payment-gateway", vec!["titled.md"]),
+            ("body:gateway", Vec::new()),
+            ("title:managed", Vec::new()),
+        ] {
+            let hits = store
+                .reader
+                .search_pages_for_project(ws, proj, query.into(), 10, None)
+                .await
+                .unwrap();
+            let paths: Vec<_> = hits.iter().map(|hit| hit.path.as_str()).collect();
+            assert_eq!(paths, expected, "query {query:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn search_finds_an_observation_naming_a_file_with_its_directory() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "proj").await;
+        let session_id = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::ClaudeCode,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::PostToolUse,
+                    extension: None,
+                    source_event: None,
+                    title: "tool file".into(),
+                    body: DIRECTORY_PATH_BODY.into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+
+        for query in DIRECTORY_PATH_QUERIES {
+            let hits = store
+                .reader
+                .search_observations_for_project(ws, proj, query.into(), 5)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1, "query {query:?}");
+            assert_eq!(hits[0].session_id, session_id, "query {query:?}");
+        }
     }
 
     #[tokio::test]
@@ -3554,6 +3819,7 @@ mod tests {
         with_evidence.evidence = vec![PageEvidence {
             kind: PageEvidenceKind::Session,
             source_id: "session-1".into(),
+            observations: Default::default(),
         }];
         store
             .writer
@@ -3563,6 +3829,7 @@ mod tests {
         with_evidence.evidence = vec![PageEvidence {
             kind: PageEvidenceKind::Session,
             source_id: "session-2".into(),
+            observations: Default::default(),
         }];
         store.writer.upsert_page(with_evidence).await.unwrap();
 
@@ -3661,6 +3928,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -3678,6 +3946,8 @@ mod tests {
                     title: "prompt".into(),
                     body: "the raw-only zebra detail lives here".into(),
                     importance: 5,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -3723,6 +3993,7 @@ mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -3741,6 +4012,8 @@ mod tests {
                     body: "leaked Authorization: Bearer abcdef0123456789ABCDEF0123456789 in transcript"
                         .into(),
                     importance: 5,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -3763,6 +4036,94 @@ mod tests {
                 "secret reached disk unscrubbed: {col}"
             );
         }
+    }
+
+    /// #1843: a keyed insert that fails leaves no `file_path` behind and frees
+    /// its key, so the redelivery stores the path (AGENTS.md: new disk+SQL
+    /// mutations need recovery tests).
+    #[tokio::test]
+    async fn a_failed_observation_insert_leaves_no_file_path_and_can_be_retried() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "project", None)
+            .await
+            .unwrap();
+        let session_id = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::ClaudeCode,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        let obs = || {
+            Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::PostToolUse,
+                    extension: None,
+                    source_event: None,
+                    title: "tool file".into(),
+                    body: "tool_family: file".into(),
+                    importance: 5,
+                    file_path: Some("src/lib.rs".into()),
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            )
+        };
+        let conn = rusqlite::Connection::open(tmp.path().join("db/memory.sqlite")).unwrap();
+        let rows_with_path = || -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM observations WHERE file_path IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        conn.execute_batch(
+            "CREATE TRIGGER reject_file_path BEFORE INSERT ON observations \
+             WHEN NEW.file_path IS NOT NULL BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+        assert!(
+            store
+                .writer
+                .insert_observation_ingest(obs(), "entry-file".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(rows_with_path(), 0, "the failed insert left a path behind");
+
+        conn.execute_batch("DROP TRIGGER reject_file_path;")
+            .unwrap();
+        let retried = store
+            .writer
+            .insert_observation_ingest(obs(), "entry-file".into())
+            .await
+            .unwrap();
+        assert!(
+            matches!(retried, IngestObservationOutcome::Inserted(_)),
+            "the rolled-back key is free for the redelivery"
+        );
+        assert_eq!(rows_with_path(), 1);
     }
 
     /// Ingest idempotency distinguishes pending and completed replays, scopes
@@ -3804,6 +4165,7 @@ mod tests {
                     agent_kind: AgentKind::ClaudeCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -3819,6 +4181,8 @@ mod tests {
             title: "prompt".into(),
             body: "hello".into(),
             importance: 5,
+            file_path: None,
+            trust_class: None,
         };
 
         let first = store
@@ -3839,11 +4203,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pending, IngestObservationOutcome::ResumePending);
+        assert!(
+            !store
+                .reader
+                .ordinary_ingest_key_completed(
+                    ws,
+                    proj_a,
+                    session_a,
+                    AgentKind::ClaudeCode,
+                    &OwnerFilter::Unattributed,
+                    "entry-1",
+                )
+                .await
+                .unwrap(),
+            "an incomplete key must stay on the full replay path"
+        );
         store
             .writer
             .complete_observation_ingest(proj_a, "entry-1".into())
             .await
             .unwrap();
+        assert!(
+            store
+                .reader
+                .ordinary_ingest_key_completed(
+                    ws,
+                    proj_a,
+                    session_a,
+                    AgentKind::ClaudeCode,
+                    &OwnerFilter::Unattributed,
+                    "entry-1",
+                )
+                .await
+                .unwrap()
+        );
         let complete = store
             .writer
             .insert_observation_ingest(
@@ -3882,6 +4275,21 @@ mod tests {
         )
         .unwrap();
         drop(conn);
+        assert!(
+            !store
+                .reader
+                .ordinary_ingest_key_completed(
+                    ws,
+                    proj_a,
+                    session_a,
+                    AgentKind::ClaudeCode,
+                    &OwnerFilter::Unattributed,
+                    "entry-1",
+                )
+                .await
+                .unwrap(),
+            "an expired ordinary key must fall through to be swept and inserted"
+        );
         let reused = store
             .writer
             .insert_observation_ingest(
@@ -3910,6 +4318,21 @@ mod tests {
             .complete_observation_ingest(proj_a, recovery_key.clone())
             .await
             .unwrap();
+        assert!(
+            !store
+                .reader
+                .ordinary_ingest_key_completed(
+                    ws,
+                    proj_a,
+                    session_a,
+                    AgentKind::ClaudeCode,
+                    &OwnerFilter::Unattributed,
+                    &recovery_key,
+                )
+                .await
+                .unwrap(),
+            "a recovery key still has to compare event identity"
+        );
         let conn = Connection::open(store.db_path()).unwrap();
         conn.execute(
             "UPDATE ingest_keys SET seen_at = 1 WHERE project_id = ?1 AND key = ?2",
@@ -3988,6 +4411,7 @@ mod tests {
                     agent_kind: AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -4034,6 +4458,7 @@ mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: None,
                 actor_user: Some("user:alice".into()),
+                origin: None,
             })
             .await
             .unwrap();
@@ -4145,6 +4570,7 @@ mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -4183,6 +4609,8 @@ mod tests {
                     title: "first".into(),
                     body: "initial work".into(),
                     importance: 8,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -4227,6 +4655,8 @@ mod tests {
                     title: "resumed".into(),
                     body: "new work".into(),
                     importance: 7,
+                    file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -4286,6 +4716,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -4318,6 +4749,7 @@ mod tests {
                     agent_kind: AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -4394,6 +4826,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -4470,6 +4903,7 @@ mod tests {
                     agent_kind: AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -4498,6 +4932,7 @@ mod tests {
                     agent_kind: AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -4542,6 +4977,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -4590,6 +5026,7 @@ mod tests {
                     agent_kind: AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -4633,6 +5070,566 @@ mod tests {
         assert_eq!(remaining[0].ended_at, same_ended_at);
     }
 
+    /// Begin a session whose whole activity is in the past (`occurred_at`
+    /// stamps `started_at` and every observation's `created_at`), so a later
+    /// `close_abandoned_sessions` cutoff can reach it without touching any
+    /// row directly.
+    async fn aged_open_session(
+        store: &Store,
+        ws: WorkspaceId,
+        proj: ProjectId,
+        last_activity_us: i64,
+        observations: usize,
+    ) -> SessionId {
+        let session = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: Some(last_activity_us),
+                id: session,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::OpenCode,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        for i in 0..observations {
+            store
+                .writer
+                .insert_observation(Sanitized::new(
+                    NewObservation {
+                        occurred_at: Some(last_activity_us + i as i64),
+                        session_id: session,
+                        workspace_id: ws,
+                        project_id: proj,
+                        kind: if i == 0 {
+                            ObservationKind::SessionStart
+                        } else {
+                            ObservationKind::UserPrompt
+                        },
+                        extension: None,
+                        source_event: None,
+                        title: format!("event {i}"),
+                        body: "durable work".into(),
+                        importance: 5,
+                        file_path: None,
+                        trust_class: None,
+                    },
+                    &Sanitizer::builtin(),
+                ))
+                .await
+                .unwrap();
+        }
+        session
+    }
+
+    /// Read a session's persisted auto-improvement claim
+    /// `(last_error, attempts, last_failed_at)`, or `None` when no claim row
+    /// exists.
+    fn auto_improve_claim_row(
+        store: &Store,
+        session: SessionId,
+    ) -> Option<(Option<String>, u32, Option<i64>)> {
+        let conn = Connection::open(store.db_path()).unwrap();
+        match conn.query_row(
+            "SELECT last_error, attempts, last_failed_at \
+             FROM auto_improve_scheduler_claims WHERE session_id = ?1",
+            params![session.as_bytes()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ) {
+            Ok(row) => Some(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => panic!("claim read failed: {e}"),
+        }
+    }
+
+    /// The abandoned-session sweep must not queue an LLM review: a session it
+    /// closes gets a parked claim in the same transaction and stays out of
+    /// `auto_improve_candidate_sessions`. The control — a session ended by a
+    /// real `SessionEnd` in the same project — stays a candidate.
+    #[tokio::test]
+    async fn abandoned_sweep_closed_session_is_not_an_auto_improve_candidate() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "abandoned-sweep", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .ensure_auto_improve_scheduler_state(ws, proj)
+            .await
+            .unwrap();
+
+        let now = jiff::Timestamp::now().as_microsecond();
+        let one_hour_us = 3_600 * 1_000_000;
+        let swept = aged_open_session(&store, ws, proj, now - 49 * one_hour_us, 4).await;
+
+        let control = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: control,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::OpenCode,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        store.writer.end_session(control, None).await.unwrap();
+
+        let closed = store
+            .writer
+            .close_abandoned_sessions(now - 48 * one_hour_us)
+            .await
+            .unwrap();
+        assert_eq!(closed, 1, "only the stale open session must close");
+
+        let candidates = store
+            .reader
+            .auto_improve_candidate_sessions(ws, proj, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            candidates.len(),
+            1,
+            "the sweep-closed session must not be a candidate"
+        );
+        assert_eq!(candidates[0].session_id, control);
+
+        let (last_error, attempts, last_failed_at) = auto_improve_claim_row(&store, swept)
+            .expect("the sweep must park a claim for the closed session");
+        assert_eq!(last_error.as_deref(), Some(ABANDONED_SWEEP_CLAIM_ERROR));
+        assert_eq!(attempts, AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS);
+        assert!(
+            last_failed_at.is_some(),
+            "a parked claim must carry its park time"
+        );
+    }
+
+    /// A session closed by the sweep returns to the auto-improvement queue
+    /// when a real `SessionEnd` with new observations re-ends it: the end
+    /// stamp deletes the sweep's parked claim in the same transaction.
+    #[tokio::test]
+    async fn abandoned_sweep_closed_session_returns_to_candidates_after_real_reend() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "abandoned-sweep", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .ensure_auto_improve_scheduler_state(ws, proj)
+            .await
+            .unwrap();
+
+        let now = jiff::Timestamp::now().as_microsecond();
+        let one_hour_us = 3_600 * 1_000_000;
+        let swept = aged_open_session(&store, ws, proj, now - 49 * one_hour_us, 4).await;
+        let closed = store
+            .writer
+            .close_abandoned_sessions(now - 48 * one_hour_us)
+            .await
+            .unwrap();
+        assert_eq!(closed, 1);
+        let candidates = store
+            .reader
+            .auto_improve_candidate_sessions(ws, proj, 0, 10)
+            .await
+            .unwrap();
+        assert!(
+            candidates.iter().all(|c| c.session_id != swept),
+            "the parked claim must exclude the sweep-closed session"
+        );
+
+        // New work, then the real end stamp.
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id: swept,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "resumed work".into(),
+                    body: "more durable work".into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        store.writer.end_session(swept, None).await.unwrap();
+
+        assert!(
+            auto_improve_claim_row(&store, swept).is_none(),
+            "the real end must delete the sweep's parked claim"
+        );
+        let candidates = store
+            .reader
+            .auto_improve_candidate_sessions(ws, proj, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].session_id, swept);
+    }
+
+    /// A `SessionEnd` with no new observation answers `AlreadyEnded` before
+    /// `end_session_row` runs, so a sweep-closed session stays parked: the
+    /// claim keeps its marker and the session stays out of the queue. That is
+    /// the accepted limit — the work the sweep closed was never reviewed.
+    #[tokio::test]
+    async fn abandoned_sweep_closed_session_stays_parked_without_new_work() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "abandoned-sweep", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .ensure_auto_improve_scheduler_state(ws, proj)
+            .await
+            .unwrap();
+
+        let now = jiff::Timestamp::now().as_microsecond();
+        let one_hour_us = 3_600 * 1_000_000;
+        let swept = aged_open_session(&store, ws, proj, now - 49 * one_hour_us, 2).await;
+        let closed = store
+            .writer
+            .close_abandoned_sessions(now - 48 * one_hour_us)
+            .await
+            .unwrap();
+        assert_eq!(closed, 1);
+
+        let disposition = store
+            .reader
+            .session_end_disposition(swept, ws, proj, AgentKind::OpenCode)
+            .await
+            .unwrap();
+        assert_eq!(
+            disposition,
+            SessionEndDisposition::AlreadyEnded,
+            "without new observations the real end never reaches the end stamp"
+        );
+
+        let (last_error, attempts, last_failed_at) =
+            auto_improve_claim_row(&store, swept).expect("the claim must stay parked");
+        assert_eq!(last_error.as_deref(), Some(ABANDONED_SWEEP_CLAIM_ERROR));
+        assert_eq!(attempts, AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS);
+        assert!(last_failed_at.is_some());
+
+        let candidates = store
+            .reader
+            .auto_improve_candidate_sessions(ws, proj, 0, 10)
+            .await
+            .unwrap();
+        assert!(candidates.iter().all(|c| c.session_id != swept));
+    }
+
+    /// A claim parked by a genuine review failure survives a real
+    /// `SessionEnd` with its `last_error` and `attempts` intact: only the
+    /// sweep's marker error un-parks a claim.
+    #[tokio::test]
+    async fn real_session_end_keeps_a_parked_claim_from_a_real_failure() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "abandoned-sweep", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .ensure_auto_improve_scheduler_state(ws, proj)
+            .await
+            .unwrap();
+
+        let session = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::OpenCode,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        store.writer.end_session(session, None).await.unwrap();
+        let conn = Connection::open(store.db_path()).unwrap();
+        let ended_at: i64 = conn
+            .query_row(
+                "SELECT ended_at FROM sessions WHERE id = ?1",
+                params![session.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        let error = "auto-improve failed: class=provider status=400";
+        let mut attempts = 0;
+        for _ in 0..AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS {
+            assert!(
+                store
+                    .writer
+                    .claim_auto_improve_scheduler_session(ws, proj, session, ended_at)
+                    .await
+                    .unwrap(),
+                "the claim must succeed for a real end past the watermark"
+            );
+            attempts = store
+                .writer
+                .record_auto_improve_claim_failure(ws, proj, session, error)
+                .await
+                .unwrap();
+        }
+        assert_eq!(attempts, AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS);
+
+        // A real end of the resumed session.
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id: session,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "resumed work".into(),
+                    body: "more durable work".into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        store.writer.end_session(session, None).await.unwrap();
+
+        let (last_error, attempts, last_failed_at) =
+            auto_improve_claim_row(&store, session).expect("the claim must survive");
+        assert_eq!(last_error.as_deref(), Some(error));
+        assert_eq!(attempts, AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS);
+        assert!(last_failed_at.is_some());
+
+        let candidates = store
+            .reader
+            .auto_improve_candidate_sessions(ws, proj, 0, 10)
+            .await
+            .unwrap();
+        assert!(
+            candidates.is_empty(),
+            "a parked claim still excludes the session"
+        );
+    }
+
+    /// The sweep never overwrites an existing claim: `ON CONFLICT(session_id)
+    /// DO NOTHING` leaves a claim the scheduler wrote exactly as it is.
+    #[tokio::test]
+    async fn abandoned_sweep_keeps_an_existing_claim_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "abandoned-sweep", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .ensure_auto_improve_scheduler_state(ws, proj)
+            .await
+            .unwrap();
+
+        let now = jiff::Timestamp::now().as_microsecond();
+        let one_hour_us = 3_600 * 1_000_000;
+        let session = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::OpenCode,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        store.writer.end_session(session, None).await.unwrap();
+        let conn = Connection::open(store.db_path()).unwrap();
+        let ended_at: i64 = conn
+            .query_row(
+                "SELECT ended_at FROM sessions WHERE id = ?1",
+                params![session.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        assert!(
+            store
+                .writer
+                .claim_auto_improve_scheduler_session(ws, proj, session, ended_at)
+                .await
+                .unwrap()
+        );
+        let attempts = store
+            .writer
+            .record_auto_improve_claim_failure(
+                ws,
+                proj,
+                session,
+                "auto-improve failed: class=provider status=500",
+            )
+            .await
+            .unwrap();
+        assert_eq!(attempts, 1);
+        let before = auto_improve_claim_row(&store, session).expect("the claim must exist");
+
+        // A resuming harness (Grok/Kimi reuse the session id after an end)
+        // reopens the session, which then goes stale again.
+        conn.execute(
+            "UPDATE sessions SET ended_at = NULL, started_at = ?1 WHERE id = ?2",
+            params![now - 49 * one_hour_us, session.as_bytes()],
+        )
+        .unwrap();
+
+        let closed = store
+            .writer
+            .close_abandoned_sessions(now - 48 * one_hour_us)
+            .await
+            .unwrap();
+        assert_eq!(closed, 1);
+
+        assert_eq!(
+            auto_improve_claim_row(&store, session),
+            Some(before),
+            "the sweep must not touch an existing claim"
+        );
+    }
+
+    /// `experience_pass_due` does not count a session the sweep parked — the
+    /// sweep closed it, not a real `SessionEnd` — while a session ended by a
+    /// real `SessionEnd` still counts.
+    #[tokio::test]
+    async fn experience_pass_excludes_sessions_parked_by_the_sweep() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "abandoned-sweep", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .ensure_auto_improve_scheduler_state(ws, proj)
+            .await
+            .unwrap();
+
+        let now = jiff::Timestamp::now().as_microsecond();
+        let one_hour_us = 3_600 * 1_000_000;
+        // Move the experience anchor 50h back: only then can a session whose
+        // last activity is 49h ago be "newer than the last pass" at all.
+        let conn = Connection::open(store.db_path()).unwrap();
+        conn.execute(
+            "UPDATE auto_improve_scheduler_state \
+             SET last_experience_run_at = ?1 \
+             WHERE workspace_id = ?2 AND project_id = ?3",
+            params![now - 50 * one_hour_us, ws.as_bytes(), proj.as_bytes()],
+        )
+        .unwrap();
+
+        let swept = aged_open_session(&store, ws, proj, now - 49 * one_hour_us, 2).await;
+        let control = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: control,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::OpenCode,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        store.writer.end_session(control, None).await.unwrap();
+
+        let closed = store
+            .writer
+            .close_abandoned_sessions(now - 48 * one_hour_us)
+            .await
+            .unwrap();
+        assert_eq!(closed, 1);
+        assert!(
+            auto_improve_claim_row(&store, swept).is_some(),
+            "the sweep must park a claim for the closed session"
+        );
+
+        let (count, anchor) = store.reader.experience_pass_due(ws, proj).await.unwrap();
+        assert_eq!(anchor, now - 50 * one_hour_us);
+        assert_eq!(
+            count, 1,
+            "only the real-SessionEnd session counts; the sweep-parked one is excluded"
+        );
+    }
+
     // #833: a claim is the scheduler's in-flight marker, but the only writer was
     // `INSERT OR IGNORE` — nothing ever removed or expired a row. A review that
     // failed left the claim behind with no `auto_improve_runs` row, and the
@@ -4670,6 +5667,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -4778,6 +5776,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_improve_park_interrupted_claims_only_parks_orphaned_inflight_claims() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "ai-memory", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .ensure_auto_improve_scheduler_state(ws, proj)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+        let make_ended_session = || async {
+            let sid = SessionId::new();
+            store
+                .writer
+                .begin_session(NewSession {
+                    occurred_at: None,
+                    id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::OpenCode,
+                    cwd: None,
+                    actor_user: None,
+                    origin: None,
+                })
+                .await
+                .unwrap();
+            store.writer.end_session(sid, None).await.unwrap();
+            sid
+        };
+
+        // (a) Orphaned in-flight claim: claimed, no run row, last_failed_at IS NULL.
+        let orphaned_sid = make_ended_session().await;
+        // (b) Completed claim: claimed, matching auto_improve_runs row, last_failed_at IS NULL.
+        let completed_sid = make_ended_session().await;
+        // (c) Retryable failed claim: claimed then failed once (attempts = 1, last_failed_at IS NOT NULL).
+        let retryable_sid = make_ended_session().await;
+
+        let candidates = store
+            .reader
+            .auto_improve_candidate_sessions(ws, proj, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 3);
+        for candidate in &candidates {
+            assert!(
+                store
+                    .writer
+                    .claim_auto_improve_scheduler_session(
+                        ws,
+                        proj,
+                        candidate.session_id,
+                        candidate.ended_at,
+                    )
+                    .await
+                    .unwrap()
+            );
+        }
+
+        // Record a completed review run for (b).
+        let mut completed_run = stage_input(ws, proj, Vec::new());
+        completed_run.session_id = Some(completed_sid);
+        store
+            .writer
+            .stage_auto_improve_run(completed_run)
+            .await
+            .unwrap();
+
+        // Record one retryable failure for (c).
+        let retryable_attempts = store
+            .writer
+            .record_auto_improve_claim_failure(ws, proj, retryable_sid, "transient timeout")
+            .await
+            .unwrap();
+        assert_eq!(retryable_attempts, 1);
+
+        // Before startup recovery, (a) is hidden from both candidates and parked claims.
+        assert!(
+            store
+                .reader
+                .auto_improve_parked_claims(ws, proj)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let now = jiff::Timestamp::from_microsecond(1_700_000_000_000_000).unwrap();
+        let parked_now = store
+            .writer
+            .park_interrupted_auto_improve_claims(now)
+            .await
+            .unwrap();
+        assert_eq!(
+            parked_now,
+            vec![InterruptedAutoImproveClaim {
+                workspace_id: ws,
+                project_id: proj,
+                session_id: orphaned_sid,
+            }]
+        );
+
+        // Only (a) is surfaced in auto_improve_parked_claims with the interrupted error.
+        let parked = store
+            .reader
+            .auto_improve_parked_claims(ws, proj)
+            .await
+            .unwrap();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].session_id, orphaned_sid);
+        assert_eq!(parked[0].attempts, AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS);
+        assert_eq!(
+            parked[0].last_error.as_deref(),
+            Some(INTERRUPTED_REVIEW_CLAIM_ERROR)
+        );
+        assert_eq!(parked[0].last_failed_at, Some(now.as_microsecond()));
+
+        // (c) remains a retryable candidate; (a) and (b) are not candidates.
+        let remaining_candidates = store
+            .reader
+            .auto_improve_candidate_sessions(ws, proj, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(remaining_candidates.len(), 1);
+        assert_eq!(remaining_candidates[0].session_id, retryable_sid);
+
+        // Second call is idempotent and returns no rows.
+        let parked_again = store
+            .writer
+            .park_interrupted_auto_improve_claims(
+                jiff::Timestamp::from_microsecond(1_700_000_005_000_000).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(parked_again.is_empty());
+        // Timestamp on (a) was not overwritten by the idempotent second call.
+        let parked_after = store
+            .reader
+            .auto_improve_parked_claims(ws, proj)
+            .await
+            .unwrap();
+        assert_eq!(parked_after.len(), 1);
+        assert_eq!(parked_after[0].last_failed_at, Some(now.as_microsecond()));
+    }
+
+    #[tokio::test]
     async fn auto_improve_scheduler_claim_is_unique_across_store_instances() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
@@ -4809,6 +5962,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -4895,6 +6049,8 @@ mod tests {
                     title: "prompt".into(),
                     body: "upgrade observation survives".into(),
                     importance: 5,
+                    file_path: None,
+                    trust_class: None,
                 },
             )
             .unwrap();
@@ -5259,6 +6415,88 @@ mod tests {
         );
     }
 
+    /// The `/web` namespace route asks this before it loads a listing, so an
+    /// unmatched path costs one indexed probe instead of a full project read.
+    /// The answer has to respect the scope, the TTL and `LIKE`
+    /// metacharacters in a path, and a foreign project or workspace must not
+    /// be able to satisfy it.
+    #[tokio::test]
+    async fn prefix_probe_is_scoped_ttl_aware_and_escapes_like() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let scratch = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        let elsewhere = store
+            .writer
+            .get_or_create_workspace("elsewhere")
+            .await
+            .unwrap();
+        let elsewhere_scratch = store
+            .writer
+            .get_or_create_project(elsewhere, "scratch", None)
+            .await
+            .unwrap();
+        let now = jiff::Timestamp::now().as_second();
+        for (workspace, project, path) in [
+            (ws, scratch, "notes/a.md"),
+            (ws, scratch, "notes_deep/b.md"),
+            (ws, scratch, "notesX2026/z.md"),
+            (ws, other, "sibling/c.md"),
+            (elsewhere, elsewhere_scratch, "solo/d.md"),
+        ] {
+            store
+                .writer
+                .upsert_page(sample_page(workspace, project, path, "body"))
+                .await
+                .unwrap();
+        }
+        let mut expired = sample_page(ws, scratch, "stale/e.md", "body");
+        expired.expires_at = Some(jiff::Timestamp::from_second(now - 60).unwrap());
+        store.writer.upsert_page(expired).await.unwrap();
+
+        let probe = |project: &'static str, prefix: &'static str| {
+            store
+                .reader
+                .has_unexpired_page_under_prefix("default", project, prefix)
+        };
+        // Control: the namespace the route is about to list.
+        assert!(
+            probe("scratch", "notes/").await.unwrap(),
+            "notes/ holds a live page"
+        );
+        // An unmatched path answers without a listing.
+        assert!(!probe("scratch", "missing/").await.unwrap());
+        // A namespace whose only page expired is not a namespace.
+        assert!(!probe("scratch", "stale/").await.unwrap());
+        // A sibling namespace answers for itself, not for `notes/`.
+        assert!(probe("scratch", "notes_deep/").await.unwrap());
+        // `_` is a LIKE wildcard, so an unescaped pattern would treat
+        // `notes_2026/` as a match for `notesX2026/z.md`.
+        assert!(
+            !probe("scratch", "notes_2026/").await.unwrap(),
+            "the underscore in a namespace name is a literal, not a wildcard"
+        );
+        // Another project's namespace does not answer for this one, and the
+        // owning project still does.
+        assert!(!probe("scratch", "sibling/").await.unwrap());
+        assert!(probe("other", "sibling/").await.unwrap());
+        // Same project name, different workspace.
+        assert!(!probe("scratch", "solo/").await.unwrap());
+    }
+
     #[tokio::test]
     async fn reader_page_kinds_follow_canonical_paths_across_surfaces() {
         const CASES: [(&str, &str); 9] = [
@@ -5454,10 +6692,12 @@ mod tests {
             PageEvidence {
                 kind: PageEvidenceKind::Session,
                 source_id: "session-1".into(),
+                observations: Default::default(),
             },
             PageEvidence {
                 kind: PageEvidenceKind::Session,
                 source_id: "session-2".into(),
+                observations: Default::default(),
             },
         ];
         store.writer.upsert_page(decision_a).await.unwrap();
@@ -5563,6 +6803,7 @@ mod tests {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         };
         store.writer.upsert_page(page).await.unwrap();
 
@@ -5678,6 +6919,7 @@ mod tests {
             .await
             .unwrap();
         let prepare = PrepareWorkstreamRun {
+            scope_by_id: false,
             workspace_id: ws,
             project_id: project,
             repo_fingerprint: "repo".into(),
@@ -5855,6 +7097,7 @@ mod tests {
             .await
             .unwrap();
         let prepare = PrepareWorkstreamRun {
+            scope_by_id: false,
             workspace_id: ws,
             project_id: project,
             repo_fingerprint: "repo".into(),
@@ -6118,6 +7361,7 @@ mod tests {
             .await
             .unwrap();
         let prepare = PrepareWorkstreamRun {
+            scope_by_id: false,
             workspace_id: workspace,
             project_id: project,
             repo_fingerprint: "repo".into(),
@@ -6174,6 +7418,7 @@ mod tests {
             .await
             .unwrap();
         let prepare = |agent, owner: &str| PrepareWorkstreamRun {
+            scope_by_id: false,
             workspace_id: workspace,
             project_id: project,
             repo_fingerprint: "repo".into(),
@@ -6341,6 +7586,7 @@ mod tests {
             .await
             .unwrap();
         let base = |agent, owner: &str| PrepareWorkstreamRun {
+            scope_by_id: false,
             workspace_id: workspace,
             project_id: project,
             repo_fingerprint: "repo".into(),
@@ -6418,6 +7664,7 @@ mod tests {
             let run = store
                 .writer
                 .prepare_workstream_run(PrepareWorkstreamRun {
+                    scope_by_id: false,
                     workspace_id: workspace,
                     project_id: project,
                     repo_fingerprint: "same-repository".into(),
@@ -6500,6 +7747,7 @@ mod tests {
         owner: &str,
     ) -> PrepareWorkstreamRun {
         PrepareWorkstreamRun {
+            scope_by_id: false,
             workspace_id: ws,
             project_id: proj,
             repo_fingerprint: "repo".into(),
@@ -6697,6 +7945,57 @@ mod tests {
                 .heartbeat_managed_run(cancelled.run_id)
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_active_run_boundary_remains_retryable_after_heartbeat() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "managed-lapsed-boundary").await;
+        let mut input = managed_prepare_input(ws, proj, "test:lapsed-boundary");
+        input.scope_by_id = true;
+        let run = store.writer.prepare_workstream_run(input).await.unwrap();
+        let identity = ManagedRunHookIdentity {
+            run_id: run.run_id,
+            agent: AgentKind::Codex,
+            cwd: Some("/repo".into()),
+            native_session_id: "native-session".into(),
+            owner_user: None,
+            session_start: true,
+            session_boundary: ManagedSessionBoundary::Other,
+        };
+
+        set_managed_run_lease(store.db_path(), run.run_id, 1);
+        let err = store
+            .reader
+            .managed_run_pinned_scope(identity)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::ManagedRunLeaseLapsed));
+
+        assert!(
+            store
+                .writer
+                .heartbeat_managed_run(run.run_id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .reader
+                .managed_run_pinned_scope(ManagedRunHookIdentity {
+                    run_id: run.run_id,
+                    agent: AgentKind::Codex,
+                    cwd: Some("/repo".into()),
+                    native_session_id: "native-session".into(),
+                    owner_user: None,
+                    session_start: true,
+                    session_boundary: ManagedSessionBoundary::Other,
+                })
+                .await
+                .unwrap(),
+            Some((ws, proj))
         );
     }
 
@@ -7065,6 +8364,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_context_snapshot_failure_rolls_back_both_claims() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "startup-snapshot-failure").await;
+        let run = store
+            .writer
+            .prepare_workstream_run(managed_prepare_input(ws, proj, "test:1"))
+            .await
+            .unwrap();
+        let id = store
+            .writer
+            .insert_handoff(NewHandoff {
+                workspace_id: ws,
+                project_id: proj,
+                from_session_id: None,
+                from_agent: AgentKind::ClaudeCode,
+                to_agent: None,
+                cwd: None,
+                summary: "continue".into(),
+                open_questions: Vec::new(),
+                next_steps: Vec::new(),
+                files_touched: Vec::new(),
+                owner_user: None,
+            })
+            .await
+            .unwrap();
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        conn.execute(
+            "UPDATE handoffs SET next_steps = 'invalid-json' WHERE id = ?1",
+            rusqlite::params![id.as_bytes()],
+        )
+        .unwrap();
+        let result = store
+            .writer
+            .accept_startup_context(
+                Some(HandoffAcceptance {
+                    handoff_id: id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    accepting_agent: AgentKind::Codex,
+                    accepting_session: None,
+                    accepting_user: None,
+                    owner_filter: ai_memory_core::OwnerFilter::Any,
+                    receiving_cwd: None,
+                }),
+                Some(run.run_id),
+                None,
+                jiff::Timestamp::now(),
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "an unreadable snapshot must refuse the whole claim"
+        );
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM handoffs WHERE id = ?1",
+                rusqlite::params![id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "open", "snapshot decoding must precede the commit");
+        assert!(
+            store
+                .writer
+                .accept_managed_run_context(run.run_id)
+                .await
+                .unwrap(),
+            "the failed snapshot must leave the managed packet claimable too"
+        );
+    }
+
+    #[tokio::test]
     async fn startup_context_claim_is_atomic_and_single_use() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
@@ -7109,13 +8481,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            accepted,
-            StartupContextAcceptance {
-                handoff_accepted: true,
-                managed_context_accepted: true,
-            }
-        );
+        assert!(accepted.handoff_accepted);
+        assert!(accepted.managed_context_accepted);
+        let snapshot = accepted.handoff.unwrap();
+        assert_eq!(snapshot.scope.id, first_handoff);
+        assert_eq!(snapshot.lifecycle.state, HandoffState::Accepted);
+        assert_eq!(snapshot.lifecycle.accepted_by, Some(AgentKind::Codex));
+        assert!(snapshot.lifecycle.accepted_at.is_some());
         assert!(
             store
                 .reader
@@ -7136,11 +8508,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            rejected,
-            StartupContextAcceptance::default(),
+        assert!(
+            !rejected.handoff_accepted && !rejected.managed_context_accepted,
             "an already-delivered managed packet must reject the whole claim"
         );
+        assert!(rejected.handoff.is_none());
         assert_eq!(
             store
                 .reader
@@ -7169,6 +8541,7 @@ mod tests {
                     agent_kind: AgentKind::ClaudeCode,
                     cwd: Some(cwd.into()),
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -7204,7 +8577,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(rejected_auto, StartupContextAcceptance::default());
+        assert!(!rejected_auto.handoff_accepted && !rejected_auto.managed_context_accepted);
+        assert!(rejected_auto.handoff.is_none());
         for handoff_id in [stale_auto, selected_auto] {
             assert_eq!(
                 store
@@ -7589,6 +8963,7 @@ mod tests {
         let store = Store::open(tmp.path()).unwrap();
         let (ws, proj) = open_managed_scope(&store, "managed-selection").await;
         let prepare = |selection| PrepareWorkstreamRun {
+            scope_by_id: false,
             selection,
             ..managed_prepare_input(ws, proj, "test:1")
         };
@@ -7648,6 +9023,7 @@ mod tests {
         let store = Store::open(tmp.path()).unwrap();
         let (ws, proj) = open_managed_scope(&store, "managed-list").await;
         let prepare = |name: &str, agent| PrepareWorkstreamRun {
+            scope_by_id: false,
             agent,
             selection: WorkstreamSelection::New(name.into()),
             ..managed_prepare_input(ws, proj, name)
@@ -7689,6 +9065,7 @@ mod tests {
         let claude = store
             .writer
             .prepare_workstream_run(PrepareWorkstreamRun {
+                scope_by_id: false,
                 agent: AgentKind::ClaudeCode,
                 selection: WorkstreamSelection::Named("current".into()),
                 ..managed_prepare_input(ws, proj, "claude")
@@ -7747,6 +9124,7 @@ mod tests {
         let hidden = store
             .writer
             .prepare_workstream_run(PrepareWorkstreamRun {
+                scope_by_id: false,
                 repo_fingerprint: "other-repo".into(),
                 worktree_fingerprint: "other-worktree".into(),
                 selection: WorkstreamSelection::New("hidden".into()),
@@ -7831,6 +9209,7 @@ mod tests {
             store
                 .writer
                 .prepare_workstream_run(PrepareWorkstreamRun {
+                    scope_by_id: false,
                     selection: WorkstreamSelection::New(name.into()),
                     ..managed_prepare_input(ws, proj, name)
                 })
@@ -7869,6 +9248,7 @@ mod tests {
             let prepared = store
                 .writer
                 .prepare_workstream_run(PrepareWorkstreamRun {
+                    scope_by_id: false,
                     selection: WorkstreamSelection::New((*name).into()),
                     ..managed_prepare_input(ws, proj, name)
                 })
@@ -7944,6 +9324,7 @@ mod tests {
             store
                 .writer
                 .prepare_workstream_run(PrepareWorkstreamRun {
+                    scope_by_id: false,
                     selection: WorkstreamSelection::Named(name.into()),
                     ..managed_prepare_input(ws, proj, name)
                 })
@@ -8146,6 +9527,302 @@ mod tests {
                 "name {bad:?} should be rejected, got {failure:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_workstream_fingerprints_migrate_on_select_list_and_rename() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "managed-legacy-migration").await;
+
+        let legacy = || LegacyWorkstreamFingerprints {
+            repo_fingerprint: "legacy-repo".into(),
+            worktree_fingerprint: "legacy-tree".into(),
+        };
+        let prepare_on =
+            |repo: &str, tree: &str, selection: WorkstreamSelection| PrepareWorkstreamRun {
+                scope_by_id: false,
+                repo_fingerprint: repo.into(),
+                worktree_fingerprint: tree.into(),
+                selection,
+                ..managed_prepare_input(ws, proj, "test:1")
+            };
+
+        // 1. Seed a legacy workstream, then select it via Named on canonical fingerprints.
+        let legacy_named = store
+            .writer
+            .prepare_workstream_run(prepare_on(
+                "legacy-repo",
+                "legacy-tree",
+                WorkstreamSelection::New("feature-a".into()),
+            ))
+            .await
+            .unwrap();
+        store
+            .writer
+            .cancel_managed_run(legacy_named.run_id)
+            .await
+            .unwrap();
+
+        let migrated_named = store
+            .writer
+            .prepare_workstream_run_with_legacy(
+                prepare_on(
+                    "canonical-repo",
+                    "canonical-tree",
+                    WorkstreamSelection::Named("feature-a".into()),
+                ),
+                Some(legacy()),
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(migrated_named.workstream_id, legacy_named.workstream_id);
+        assert_eq!(migrated_named.workstream_name, "feature-a");
+        store
+            .writer
+            .cancel_managed_run(migrated_named.run_id)
+            .await
+            .unwrap();
+
+        // After migration, canonical queries without legacy aliases find it directly.
+        let canonical_list = store
+            .reader
+            .recent_workstreams(
+                ws,
+                proj,
+                "canonical-repo".into(),
+                "canonical-tree".into(),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(canonical_list.len(), 1);
+        assert_eq!(canonical_list[0].workstream_id, legacy_named.workstream_id);
+
+        // 2. Seed another legacy workstream in a fresh checkout key, then migrate via Current.
+        let legacy_current = store
+            .writer
+            .prepare_workstream_run(prepare_on(
+                "legacy-repo-2",
+                "legacy-tree-2",
+                WorkstreamSelection::New("wip".into()),
+            ))
+            .await
+            .unwrap();
+        store
+            .writer
+            .cancel_managed_run(legacy_current.run_id)
+            .await
+            .unwrap();
+
+        let migrated_current = store
+            .writer
+            .prepare_workstream_run_with_legacy(
+                prepare_on(
+                    "canonical-repo-2",
+                    "canonical-tree-2",
+                    WorkstreamSelection::Current,
+                ),
+                Some(LegacyWorkstreamFingerprints {
+                    repo_fingerprint: "legacy-repo-2".into(),
+                    worktree_fingerprint: "legacy-tree-2".into(),
+                }),
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(migrated_current.workstream_id, legacy_current.workstream_id);
+        assert_eq!(migrated_current.workstream_name, "wip");
+        store
+            .writer
+            .cancel_managed_run(migrated_current.run_id)
+            .await
+            .unwrap();
+
+        // 3. Seed a legacy workstream and migrate via list_recent_migrating.
+        let legacy_listed = store
+            .writer
+            .prepare_workstream_run(prepare_on(
+                "legacy-repo-3",
+                "legacy-tree-3",
+                WorkstreamSelection::New("listed".into()),
+            ))
+            .await
+            .unwrap();
+        store
+            .writer
+            .cancel_managed_run(legacy_listed.run_id)
+            .await
+            .unwrap();
+
+        let listed = store
+            .writer
+            .recent_workstreams_page_migrating(
+                ws,
+                proj,
+                "canonical-repo-3".into(),
+                "canonical-tree-3".into(),
+                Some(LegacyWorkstreamFingerprints {
+                    repo_fingerprint: "legacy-repo-3".into(),
+                    worktree_fingerprint: "legacy-tree-3".into(),
+                }),
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].workstream_id, legacy_listed.workstream_id);
+        // Verify persisted under canonical coordinates.
+        let persisted = store
+            .reader
+            .recent_workstreams(
+                ws,
+                proj,
+                "canonical-repo-3".into(),
+                "canonical-tree-3".into(),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].workstream_id, legacy_listed.workstream_id);
+
+        // 4. Seed a legacy workstream and migrate via rename_with_legacy.
+        let legacy_renamed = store
+            .writer
+            .prepare_workstream_run(prepare_on(
+                "legacy-repo-4",
+                "legacy-tree-4",
+                WorkstreamSelection::New("old-name".into()),
+            ))
+            .await
+            .unwrap();
+        store
+            .writer
+            .cancel_managed_run(legacy_renamed.run_id)
+            .await
+            .unwrap();
+
+        let renamed = store
+            .writer
+            .rename_workstream_with_legacy(
+                RenameWorkstream {
+                    workspace_id: ws,
+                    project_id: proj,
+                    repo_fingerprint: "canonical-repo-4".into(),
+                    worktree_fingerprint: "canonical-tree-4".into(),
+                    selector: WorkstreamSelector::Name("old-name".into()),
+                    new_name: "new-name".into(),
+                },
+                Some(LegacyWorkstreamFingerprints {
+                    repo_fingerprint: "legacy-repo-4".into(),
+                    worktree_fingerprint: "legacy-tree-4".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(renamed.workstream_id, legacy_renamed.workstream_id);
+        assert_eq!(renamed.from, "old-name");
+        assert_eq!(renamed.to, "new-name");
+        let after_rename = store
+            .reader
+            .recent_workstreams(
+                ws,
+                proj,
+                "canonical-repo-4".into(),
+                "canonical-tree-4".into(),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_rename.len(), 1);
+        assert_eq!(after_rename[0].name, "new-name");
+    }
+
+    #[tokio::test]
+    async fn legacy_workstream_migration_disambiguates_name_collisions() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "managed-legacy-collision").await;
+
+        let prepare_on =
+            |repo: &str, tree: &str, selection: WorkstreamSelection| PrepareWorkstreamRun {
+                scope_by_id: false,
+                repo_fingerprint: repo.into(),
+                worktree_fingerprint: tree.into(),
+                selection,
+                ..managed_prepare_input(ws, proj, "test:1")
+            };
+
+        let legacy_ws = store
+            .writer
+            .prepare_workstream_run(prepare_on(
+                "legacy-repo",
+                "legacy-tree",
+                WorkstreamSelection::New("default".into()),
+            ))
+            .await
+            .unwrap();
+        store
+            .writer
+            .cancel_managed_run(legacy_ws.run_id)
+            .await
+            .unwrap();
+
+        let canonical_ws = store
+            .writer
+            .prepare_workstream_run(prepare_on(
+                "canonical-repo",
+                "canonical-tree",
+                WorkstreamSelection::New("default".into()),
+            ))
+            .await
+            .unwrap();
+        store
+            .writer
+            .cancel_managed_run(canonical_ws.run_id)
+            .await
+            .unwrap();
+
+        let listed = store
+            .writer
+            .recent_workstreams_page_migrating(
+                ws,
+                proj,
+                "canonical-repo".into(),
+                "canonical-tree".into(),
+                Some(LegacyWorkstreamFingerprints {
+                    repo_fingerprint: "legacy-repo".into(),
+                    worktree_fingerprint: "legacy-tree".into(),
+                }),
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 2, "both colliding workstreams must be kept");
+
+        let kept_canonical = listed
+            .iter()
+            .find(|row| row.workstream_id == canonical_ws.workstream_id)
+            .expect("canonical workstream must remain intact");
+        assert_eq!(kept_canonical.name, "default");
+
+        let kept_legacy = listed
+            .iter()
+            .find(|row| row.workstream_id == legacy_ws.workstream_id)
+            .expect("legacy workstream must be preserved with disambiguated name");
+        assert!(
+            kept_legacy.name.starts_with("default-legacy-"),
+            "unexpected disambiguated name: {}",
+            kept_legacy.name
+        );
     }
 
     #[tokio::test]

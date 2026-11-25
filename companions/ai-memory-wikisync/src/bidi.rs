@@ -66,8 +66,8 @@ pub enum ServerSide<'a> {
     Absent,
     /// `304`: unchanged since the ETag recorded with the base.
     NotModified,
-    /// The page rendered into file bytes.
-    Rendered(&'a [u8]),
+    /// The page rendered into file bytes, with its latest version id if known.
+    Rendered(&'a [u8], Option<&'a str>),
 }
 
 /// The decision for one page.
@@ -129,13 +129,19 @@ pub fn decide(
             (true, _) if disk_is_base => Action::Unchanged,
             (true, _) => Action::Import { create: false },
         },
-        ServerSide::Rendered(server) => {
+        ServerSide::Rendered(server, page_id) => {
             let server_hash = state::sha256_hex(server);
             let server_is_base = base.is_some_and(|base| base.hash == server_hash);
+            // A server-only metadata edit can leave the exported bytes
+            // identical. A delete still affects that newer version.
+            let server_version_changed = base
+                .and_then(|base| base.page_id.as_deref())
+                .zip(page_id)
+                .is_some_and(|(old, current)| old != current);
             match disk_hash {
                 None if base.is_none() => Action::Export { create: true },
                 None if !policy.propagate_deletes => Action::DeletedInRepo,
-                None if server_is_base => Action::DeleteOnServer,
+                None if server_is_base && !server_version_changed => Action::DeleteOnServer,
                 None => match prefer {
                     Some(Prefer::Repo) => Action::DeleteOnServer,
                     Some(Prefer::Server) => Action::Export { create: true },
@@ -324,6 +330,9 @@ pub async fn run(args: &SyncArgs, mode: SyncMode) -> Result<Outcome> {
         Mode::DryRun
     };
     let dest_root = sync::resolve_dest(&run_args.dest, fs_mode)?;
+    let _write_lock = (mode == SyncMode::Apply)
+        .then(|| state::acquire_write_lock(&dest_root))
+        .transpose()?;
     let stateless_check = mode == SyncMode::Check && !state::state_path(&dest_root).exists();
     let scope = state::SyncScope::of(&run_args.server, &run_args.workspace, &run_args.project);
     let old_state = sync::baseline_for(state::load(&dest_root)?, &scope, run_args.adopt_scope)?;
@@ -484,7 +493,10 @@ async fn build_plan(
             }
         }
         let server = match (&rendered, on_server.contains(&path)) {
-            (Some(bytes), _) => ServerSide::Rendered(bytes.as_bytes()),
+            (Some(bytes), _) => ServerSide::Rendered(
+                bytes.as_bytes(),
+                current.as_ref().and_then(|page| page.id.as_deref()),
+            ),
             (None, true) => ServerSide::NotModified,
             (None, false) => ServerSide::Absent,
         };
@@ -809,13 +821,13 @@ async fn apply_plan(
         );
     }
     for delete in &plan.server_deletes {
-        let result = match &delete.expected_page_id {
-            Some(expected) => mcp.delete_page(&scope, &delete.path, expected).await,
-            None => Err(anyhow::anyhow!(mcp::server_too_old())),
-        };
-        match result {
-            Ok(()) => {
+        match delete_server_page(mcp, &scope, dest_root, delete).await {
+            Ok(true) => {
                 new_state.pages.remove(&delete.path);
+            }
+            Ok(false) => {
+                report_local_change(&delete.path);
+                applied.raced.push(delete.path.clone());
             }
             Err(error) if error.is::<PreconditionFailed>() => {
                 report_race(&delete.path, &error);
@@ -865,6 +877,32 @@ fn report_race(path: &str, error: &anyhow::Error) {
         "  {:<9} {path} — {error}; left for the next sync",
         "CHANGED"
     );
+}
+
+/// A planned server deletion depends on the repository file still being
+/// absent. Recheck immediately before the request, without reading a recreated
+/// file's content; the server separately guards its own version.
+async fn delete_server_page(
+    mcp: &McpClient,
+    scope: &Scope<'_>,
+    dest_root: &Path,
+    delete: &ServerDelete,
+) -> Result<bool> {
+    let target = paths::secure_join(dest_root, &delete.path)?;
+    match fs::symlink_metadata(&target) {
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(anyhow::Error::new(error))
+                .context(format!("cannot inspect {}", target.display()));
+        }
+    }
+    let expected = delete
+        .expected_page_id
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!(mcp::server_too_old()))?;
+    mcp.delete_page(scope, &delete.path, expected).await?;
+    Ok(true)
 }
 
 /// Delete one repository file through the same confinement as every write:
@@ -970,13 +1008,13 @@ async fn import_one(
 }
 
 fn print_git_rm_hint(args: &RunArgs, deleted: &[String]) {
-    let dest = args.dest.display();
+    let dest = args.dest.to_string_lossy();
     let files: Vec<String> = deleted
         .iter()
-        .map(|path| format!("{dest}/{path}"))
+        .map(|path| paths::posix_shell_quote(&format!("{dest}/{path}")))
         .collect();
     println!(
-        "this tool never runs git; to commit the deletes you may run:\
+        "this tool never runs git; to commit the deletes you may run (POSIX sh / Git Bash):\
          \n  git rm --quiet --ignore-unmatch -- {}",
         files.join(" ")
     );
@@ -1148,7 +1186,7 @@ mod tests {
         let old = b"old".as_slice();
         let repo = b"repo edit".as_slice();
         let server = b"server edit".as_slice();
-        let rendered = ServerSide::Rendered;
+        let rendered = |bytes| ServerSide::Rendered(bytes, None);
         let none = Policy::default();
 
         // One side changed: the other side follows.
@@ -1235,7 +1273,12 @@ mod tests {
             }
             for server in [old, server] {
                 assert_eq!(
-                    decide(None, Some(&base(old)), ServerSide::Rendered(server), off),
+                    decide(
+                        None,
+                        Some(&base(old)),
+                        ServerSide::Rendered(server, None),
+                        off
+                    ),
                     Action::DeletedInRepo
                 );
             }
@@ -1258,11 +1301,22 @@ mod tests {
         for prefer in PREFERENCES {
             let on = policy(prefer, true);
             // The other side is unchanged since the last sync: delete it,
-            // whatever --prefer says.
-            assert_eq!(
-                decide(None, Some(&base(old)), ServerSide::Rendered(old), on),
-                Action::DeleteOnServer
-            );
+            // whatever --prefer says, including with a legacy baseline.
+            for page_id in [Some("v1".to_string()), None] {
+                let baseline = PageState {
+                    page_id,
+                    ..base(old)
+                };
+                assert_eq!(
+                    decide(
+                        None,
+                        Some(&baseline),
+                        ServerSide::Rendered(old, Some("v1")),
+                        on
+                    ),
+                    Action::DeleteOnServer
+                );
+            }
             assert_eq!(
                 decide(None, Some(&base(old)), ServerSide::NotModified, on),
                 Action::DeleteOnServer
@@ -1281,7 +1335,7 @@ mod tests {
                 Action::Import { create: true }
             );
             assert_eq!(
-                decide(None, None, ServerSide::Rendered(server), on),
+                decide(None, None, ServerSide::Rendered(server, None), on),
                 Action::Export { create: true }
             );
         }
@@ -1292,7 +1346,7 @@ mod tests {
             decide(
                 None,
                 Some(&base(old)),
-                ServerSide::Rendered(server),
+                ServerSide::Rendered(server, None),
                 policy(prefer, true),
             )
         };

@@ -512,6 +512,75 @@ fn a_429_applies_its_acknowledged_items_and_then_stops() {
 }
 
 #[test]
+fn an_oversized_http_response_is_not_retried_and_keeps_the_batch() {
+    for status in [200u16, 401, 403, 413, 429, 500] {
+        let root = fixture(&format!("oversized-response-{status}"));
+        // Even a valid acknowledgement must not release the item once its
+        // response exceeds the body limit. The next response belongs to a
+        // later explicit flush, not an automatic transport retry.
+        let mut body = r#"{"accepted":1,"extra":"ACK_BODY_CANARY"}"#.to_owned();
+        body.push_str(&" ".repeat(ai_memory_relay::http::MAX_ACK_BYTES + 1 - body.len()));
+        let server = stub(vec![Reply::Json(status, body), Reply::AcceptAll]);
+        let dir = bind(&root, &server.url());
+        enqueue(
+            &dir,
+            &root,
+            "in.json",
+            serde_json::json!([event("e-1", "codex", "session-start", "s-1")]),
+        )
+        .unwrap();
+
+        let report = flush(&dir);
+        assert_eq!(
+            server.bodies().len(),
+            1,
+            "HTTP {status} must stop this flush even when its body is oversized"
+        );
+        assert_eq!(pending_count(&dir), 1);
+        assert_eq!(report.exit_code(), 2);
+        let failure = report.failure.as_deref().expect("oversized response fails");
+        assert!(failure.contains(&format!("HTTP {status}")), "{report:?}");
+        assert!(!format!("{report:?}").contains("ACK_BODY_CANARY"));
+        assert_eq!(
+            Queue::open(&dir)
+                .unwrap()
+                .stats(ai_memory_relay::now_ms())
+                .unwrap()
+                .receipts,
+            0
+        );
+
+        let next = flush(&dir);
+        assert_eq!(next.exit_code(), 0, "a later flush may retry: {next:?}");
+        assert_eq!(pending_count(&dir), 0);
+        let sent = server.sent_event_ids();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1], "the later retry keeps its identity");
+    }
+}
+
+#[test]
+fn an_ack_at_the_body_limit_is_accepted() {
+    let root = fixture("ack-at-limit");
+    let mut body = r#"{"accepted":1}"#.to_owned();
+    body.push_str(&" ".repeat(ai_memory_relay::http::MAX_ACK_BYTES - body.len()));
+    let server = stub(vec![Reply::Json(200, body)]);
+    let dir = bind(&root, &server.url());
+    enqueue(
+        &dir,
+        &root,
+        "in.json",
+        serde_json::json!([event("e-1", "codex", "session-start", "s-1")]),
+    )
+    .unwrap();
+
+    let report = flush(&dir);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(pending_count(&dir), 0);
+    assert_eq!(server.bodies().len(), 1);
+}
+
+#[test]
 fn a_redirect_is_refused_and_the_batch_never_reaches_the_second_host() {
     let root = fixture("redirect");
     let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -725,6 +794,117 @@ fn a_session_pinned_to_one_agent_refuses_a_second_agent() {
         "{error:#}"
     );
     assert_eq!(pending_count(&dir), 1);
+}
+
+#[test]
+fn an_offline_session_pin_survives_its_first_delivery_window() {
+    let root = fixture("offline-session-pin");
+    let dir = bind(&root, "http://127.0.0.1:9/");
+    let mut queue = Queue::open(&dir).unwrap();
+    let first = valid("first", "claude-code", "session-start", "offline-session");
+    queue.enqueue(std::slice::from_ref(&first), 0).unwrap();
+    let delivered_at = identity::RETRY_WINDOW_MS + 100;
+
+    queue.prune(delivered_at).unwrap();
+    assert_eq!(queue.stats(delivered_at).unwrap().known_sessions, 1);
+    queue
+        .stamp_attempt(std::slice::from_ref(&first.ingest_key), delivered_at)
+        .unwrap();
+    queue
+        .confirm(&[(first.ingest_key, "stored")], delivered_at)
+        .unwrap();
+    drop(queue);
+
+    let mut queue = Queue::open(&dir).unwrap();
+    queue.prune(delivered_at + 1).unwrap();
+    assert_eq!(queue.stats(delivered_at + 1).unwrap().receipts, 1);
+    assert_eq!(
+        queue.stats(delivered_at + 1).unwrap().known_sessions,
+        1,
+        "a fresh delivery receipt must not outlive its session-to-agent pin"
+    );
+    let foreign = valid("foreign", "codex", "user-prompt-submit", "offline-session");
+    let error = queue.enqueue(&[foreign], delivered_at + 1).unwrap_err();
+    assert!(error.to_string().contains("session identity conflict"));
+    assert_eq!(queue.stats(delivered_at + 1).unwrap().pending_items, 0);
+
+    let same = valid(
+        "same",
+        "claude-code",
+        "user-prompt-submit",
+        "offline-session",
+    );
+    queue
+        .enqueue(std::slice::from_ref(&same), delivered_at + 1)
+        .unwrap();
+    assert_eq!(queue.stats(delivered_at + 1).unwrap().pending_items, 1);
+    queue
+        .stamp_attempt(std::slice::from_ref(&same.ingest_key), delivered_at + 2)
+        .unwrap();
+    queue
+        .confirm(&[(same.ingest_key, "stored")], delivered_at + 2)
+        .unwrap();
+    let expired_at = delivered_at + 2 + identity::RETRY_WINDOW_MS + 1;
+    queue.prune(expired_at).unwrap();
+    assert_eq!(queue.stats(expired_at).unwrap().known_sessions, 0);
+    assert_eq!(queue.stats(expired_at).unwrap().receipts, 0);
+}
+
+#[test]
+fn delivery_attempt_refreshes_only_its_matching_agent_pin_monotonically() {
+    let root = fixture("attempt-pin");
+    let dir = bind(&root, "http://127.0.0.1:9/");
+    let mut queue = Queue::open(&dir).unwrap();
+    let first = valid("first", "claude-code", "session-start", "first-session");
+    let other = valid("other", "codex", "session-start", "other-session");
+    queue.enqueue(&[first.clone(), other], 100).unwrap();
+    queue
+        .stamp_attempt(std::slice::from_ref(&first.ingest_key), 200)
+        .unwrap();
+    queue
+        .stamp_attempt(std::slice::from_ref(&first.ingest_key), 150)
+        .unwrap();
+    queue
+        .stamp_attempt(&["missing-key".to_string()], 300)
+        .unwrap();
+
+    let conn = rusqlite::Connection::open(queue.path()).unwrap();
+    let pins: Vec<(String, i64)> = conn
+        .prepare("SELECT session_id,last_seen_ms FROM session_agent ORDER BY session_id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        pins,
+        [("first-session".into(), 200), ("other-session".into(), 100)]
+    );
+    let attempt: (i64, i64) = conn
+        .query_row(
+            "SELECT first_attempt_ms,attempts FROM pending WHERE ingest_key=?1",
+            [&first.ingest_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(attempt, (200, 2), "the retry clock must not be reset");
+
+    conn.execute(
+        "UPDATE session_agent SET agent='codex' WHERE session_id='first-session'",
+        [],
+    )
+    .unwrap();
+    queue
+        .stamp_attempt(std::slice::from_ref(&first.ingest_key), 400)
+        .unwrap();
+    let seen: i64 = conn
+        .query_row(
+            "SELECT last_seen_ms FROM session_agent WHERE session_id='first-session'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(seen, 200, "another agent's pin must not be refreshed");
 }
 
 #[test]
@@ -1870,7 +2050,7 @@ fn fresh_queue_init_and_v1_reopens_work_across_processes() {
             v1_fixture("process-reopen")
         } else {
             let sandbox = fixture("process-init");
-            let path = fsguard::prepare_queue_dir(&queue_dir(&sandbox)).unwrap();
+            let path = queue_dir(&sandbox);
             Sandbox {
                 _guard: sandbox._guard,
                 path,

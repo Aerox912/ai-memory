@@ -14,11 +14,11 @@
 //! call. It also fits ai-memory's model: consolidation runs on `session-end`,
 //! after the drain has delivered the session's observations in order.
 //!
-//! Each event records only its auth mode. Static bearer tokens are supplied by
-//! the live drainer and never serialized into the spool; OIDC events are
-//! resolved + refreshed from `auth.json` at drain time. A production drain also
-//! rebinds every queued request to its configured server before attaching a
-//! bearer, so a tampered or stale spool URL cannot redirect credentials.
+//! Each event carries its own auth so a single global spool can hold events
+//! for several instances: a static token is stored inline (file mode 0600);
+//! an OIDC event stores only the mode and is resolved + refreshed from
+//! `auth.json` at drain time (so a token that expired while the event waited is
+//! renewed rather than rejected).
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 
-use super::hook_capture::{BatchOutcome, PostOutcome, build_client, post_batch, post_hook};
+use super::hook_capture::{
+    BatchOutcome, CONNECT_TIMEOUT, PostOutcome, build_client, build_client_with_connect_timeout,
+    post_batch, post_batch_with_connect_timeout, post_hook_with_connect_timeout,
+};
 
 /// Default number of failed drain passes before dropping an event — bounds
 /// retries of an event a server keeps refusing or erroring on. An
@@ -40,12 +43,6 @@ const MAX_ATTEMPTS: u32 = crate::config::DEFAULT_HOOK_SPOOL_MAX_ATTEMPTS;
 /// Failed drain-pass limit resolved at the hook command boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaxAttempts(u32);
-
-impl Default for MaxAttempts {
-    fn default() -> Self {
-        Self::new(crate::config::DEFAULT_HOOK_SPOOL_MAX_ATTEMPTS)
-    }
-}
 
 impl MaxAttempts {
     /// Preserve an explicitly configured limit, including zero (no attempt drop).
@@ -100,7 +97,7 @@ static ENQUEUE_REACHED_RECOVERY_WINDOW: std::sync::atomic::AtomicBool =
 /// How a spooled event authenticates to the server when drained.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AuthMode {
-    /// A static bearer supplied by the live drainer — service-account / edge token.
+    /// A static bearer stored inline (`token`) — service-account / edge token.
     #[serde(rename = "static")]
     Static,
     /// Resolve + refresh a stored OIDC device-grant token from `auth.json`.
@@ -123,10 +120,10 @@ pub struct SpoolEntry {
     pub created_ms: u64,
     /// How to authenticate this event at drain time.
     pub auth_mode: AuthMode,
-    /// Deployment pool that owns the event. Pool-bound drainers refuse entries
-    /// from any other pool, preventing a misplaced spool from crossing domains.
+    /// Static bearer, present when `auth_mode == Static` for ordinary entries.
+    /// Managed pool entries built by [`entry_for_live`] omit this value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pool_id: Option<String>,
+    pub token: Option<String>,
     /// Failed delivery attempts so far — incremented only when a delivery
     /// actually reached a server and missed (never for an endpoint-level
     /// outage) and used (with `created_ms`) to drop a
@@ -281,7 +278,8 @@ fn now_ms() -> u64 {
 /// same millisecond without clobbering an earlier event.
 ///
 /// # Errors
-/// Returns an error only when the spool file cannot be written.
+/// Returns an error when the entry exceeds the spool's byte limit or the
+/// spool file cannot be written.
 #[cfg(test)]
 pub fn enqueue(spool: &Path, entry: &SpoolEntry) -> std::io::Result<()> {
     enqueue_with_config(spool, entry, None)
@@ -303,6 +301,29 @@ pub fn enqueue_with_config(
     let tmp = spool.join(format!("{name}.tmp"));
     let final_path = spool.join(&name);
     let bytes = serde_json::to_vec(entry)?;
+    // An entry past MAX_SPOOL_ENTRY_BYTES can be written but never read back,
+    // so once spooled it can never be sent or charged an attempt and the TTL /
+    // retry cap never reach it — it wedges the queue forever (#2179). The
+    // usual cause is a base64 image in `tool_response`; the server caps that to
+    // TOOL_EXCERPT_MAX_BYTES on receipt, so the multi-MB payload carries no
+    // excerpt worth keeping. Drop it here, as the at-capacity path drops one
+    // event, instead of writing megabytes that can only ever be skipped.
+    if bytes.len() as u64 > MAX_SPOOL_ENTRY_BYTES {
+        eprintln!(
+            "{}",
+            crate::localization::process_diagnostic(&format!(
+                "ai-memory: hook-spool event over {MAX_SPOOL_ENTRY_BYTES} bytes \
+                 ({} bytes); dropping one UNDELIVERED event",
+                bytes.len()
+            ))
+        );
+        // A caller can advance a transcript cursor on success. The next
+        // hook must still be able to carry the usage from this dropped event.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "hook spool entry exceeds its byte limit",
+        ));
+    }
     write_private(&tmp, &bytes)?;
     // The capacity lock only serializes concurrent count-then-rename checks
     // so a burst cannot overshoot the cap. If another enqueuer holds it past
@@ -326,7 +347,10 @@ pub fn enqueue_with_config(
     if total_spool_entries(spool)? >= MAX_SPOOL_FILES {
         let _ = std::fs::remove_file(&tmp);
         eprintln!(
-            "ai-memory: hook-spool at capacity ({MAX_SPOOL_FILES}); dropping one new UNDELIVERED event"
+            "{}",
+            crate::localization::process_diagnostic(&format!(
+                "ai-memory: hook-spool at capacity ({MAX_SPOOL_FILES}); dropping one new UNDELIVERED event"
+            ))
         );
         return Ok(());
     }
@@ -503,28 +527,40 @@ fn recover_stranded_temp_entries(spool: &Path, now: u64) -> std::io::Result<Temp
 }
 
 /// Build a [`SpoolEntry`] for the current event, choosing the auth mode from
-/// the hook's flags + stored credentials (no network, no token persistence):
-/// an explicit static bearer → `Static`; else a present OIDC `auth.json` entry
-/// → `Oidc`; else `Anonymous`.
+/// the hook's flags + stored credentials (no network, no token I/O):
+/// an explicit `--auth-token` → `Static`; else a present OIDC `auth.json`
+/// entry → `Oidc`; else `Anonymous`.
 #[must_use]
-#[cfg(test)]
 pub fn entry_for(
     url: String,
     body: String,
     auth_token: Option<&str>,
     oidc_present: bool,
 ) -> SpoolEntry {
-    entry_for_pool(url, body, auth_token, oidc_present, None)
+    let (auth_mode, token) = match auth_token {
+        Some(token) => (AuthMode::Static, Some(token.to_owned())),
+        None if oidc_present => (AuthMode::Oidc, None),
+        None => (AuthMode::Anonymous, None),
+    };
+    SpoolEntry {
+        url,
+        body,
+        created_ms: now_ms(),
+        auth_mode,
+        token,
+        attempts: 0,
+        profile: None,
+    }
 }
 
-/// Build a spool entry tied to one deployment pool.
+/// Build a static-auth entry without writing its bearer into the spool file.
+/// The current process or detached drainer supplies the live token in memory.
 #[must_use]
-pub fn entry_for_pool(
+pub fn entry_for_live(
     url: String,
     body: String,
     auth_token: Option<&str>,
     oidc_present: bool,
-    pool_id: Option<&str>,
 ) -> SpoolEntry {
     let auth_mode = match auth_token {
         Some(_) => AuthMode::Static,
@@ -536,7 +572,7 @@ pub fn entry_for_pool(
         body,
         created_ms: now_ms(),
         auth_mode,
-        pool_id: pool_id.map(str::to_owned),
+        token: None,
         attempts: 0,
         profile: None,
     }
@@ -571,36 +607,6 @@ pub enum DrainLockWait {
     NoWait,
     /// Poll for the lock until this bounded budget expires.
     Bounded(Duration),
-}
-
-#[derive(Clone, Copy, Default)]
-struct DrainRuntime<'a> {
-    trusted_server_url: Option<&'a str>,
-    static_bearer: Option<&'a str>,
-    expected_pool_id: Option<&'a str>,
-    max_attempts: MaxAttempts,
-}
-
-/// Runtime-only trust boundary for one deployment pool.
-#[derive(Clone, Copy)]
-pub struct TrustedPool<'a> {
-    /// Immutable server base selected by the pool ingress.
-    pub server_url: &'a str,
-    /// Bearer held only by the pool drainer.
-    pub static_bearer: Option<&'a str>,
-    /// Identity persisted with every event in this pool.
-    pub pool_id: &'a str,
-}
-
-impl<'a> From<TrustedPool<'a>> for DrainRuntime<'a> {
-    fn from(pool: TrustedPool<'a>) -> Self {
-        Self {
-            trusted_server_url: Some(pool.server_url),
-            static_bearer: pool.static_bearer,
-            expected_pool_id: Some(pool.pool_id),
-            ..Self::default()
-        }
-    }
 }
 
 /// An exclusive hook-spool drain lock. The OS releases it when dropped.
@@ -684,12 +690,6 @@ impl QuarantinedSpool {
                 ..CorrelatedDrainResult::default()
             };
         };
-        let Some(trusted_hook_url) = configured_hook_url(&self.config.server_url) else {
-            return CorrelatedDrainResult {
-                remaining: files.len() + unreadable,
-                ..CorrelatedDrainResult::default()
-            };
-        };
         files.sort();
         let client = build_client();
         let started = Instant::now();
@@ -703,32 +703,14 @@ impl QuarantinedSpool {
                 result.remaining += 1;
                 continue;
             }
-            let Some(entry) = load_live_entry(&path, &mut result, Some(&trusted_hook_url)) else {
+            let Some(entry) = load_live_entry(&path, &mut result) else {
                 continue;
             };
-            // Recovery has only this standalone config's authority. Pool and
-            // named-profile entries require their own trusted runtime drainer.
-            if entry.pool_id.is_some() || entry.profile.is_some() {
-                result.remaining += 1;
-                continue;
-            }
             if body_is_malformed(&entry) {
                 bump_or_drop(&path, &entry, max_attempts.0, &mut result);
                 continue;
             }
-            let bearer = entry_bearer(
-                &entry,
-                &client,
-                data_dir,
-                &mut oidc_cache,
-                self.config.auth.bearer_token.as_deref(),
-                &mut ProfileTokens::new(data_dir),
-            )
-            .await;
-            if bearer.is_none() && entry.auth_mode == AuthMode::Static {
-                result.remaining += 1;
-                continue;
-            }
+            let bearer = entry_bearer(&entry, &client, data_dir, &mut oidc_cache).await;
             let Some(payload) = batch_payload(&[(path.clone(), entry.clone())]) else {
                 bump_or_drop(&path, &entry, max_attempts.0, &mut result);
                 continue;
@@ -1269,7 +1251,6 @@ pub fn acquire_drain_lock(spool: &Path, wait: DrainLockWait) -> std::io::Result<
 }
 
 /// Run one exclusive drain pass if the single-flight lock is available.
-#[cfg(test)]
 pub async fn drain_exclusive(
     spool: &Path,
     data_dir: &Path,
@@ -1278,16 +1259,13 @@ pub async fn drain_exclusive(
     wait: DrainLockWait,
     max_attempts: MaxAttempts,
 ) -> Option<DrainResult> {
-    match drain_exclusive_result_with_runtime(
+    match drain_exclusive_result(
         spool,
         data_dir,
         total_budget,
         per_event_timeout,
         wait,
-        DrainRuntime {
-            max_attempts,
-            ..DrainRuntime::default()
-        },
+        max_attempts,
     )
     .await
     {
@@ -1296,31 +1274,23 @@ pub async fn drain_exclusive(
     }
 }
 
-/// Run one exclusive production drain. Every request is rebound to
-/// `trusted_server_url`; `static_bearer` exists only in the live process.
-#[allow(clippy::too_many_arguments)]
-pub async fn drain_exclusive_trusted(
+pub async fn drain_exclusive_with_live_token(
     spool: &Path,
     data_dir: &Path,
     total_budget: Duration,
     per_event_timeout: Duration,
     wait: DrainLockWait,
-    trusted_server_url: &str,
-    static_bearer: Option<&str>,
+    live_token: Option<&str>,
     max_attempts: MaxAttempts,
 ) -> Option<DrainResult> {
-    match drain_exclusive_result_with_runtime(
+    match drain_exclusive_result_with_live_token(
         spool,
         data_dir,
         total_budget,
         per_event_timeout,
         wait,
-        DrainRuntime {
-            trusted_server_url: Some(trusted_server_url),
-            static_bearer,
-            expected_pool_id: None,
-            max_attempts,
-        },
+        live_token,
+        max_attempts,
     )
     .await
     {
@@ -1329,125 +1299,62 @@ pub async fn drain_exclusive_trusted(
     }
 }
 
-/// Run one exclusive production drain for a specific deployment pool.
-pub async fn drain_exclusive_trusted_pool(
+pub async fn drain_exclusive_result_with_live_token(
     spool: &Path,
     data_dir: &Path,
     total_budget: Duration,
     per_event_timeout: Duration,
     wait: DrainLockWait,
-    pool: TrustedPool<'_>,
+    live_token: Option<&str>,
     max_attempts: MaxAttempts,
-) -> Option<DrainResult> {
-    match drain_exclusive_result_with_runtime(
-        spool,
-        data_dir,
-        total_budget,
-        per_event_timeout,
-        wait,
-        DrainRuntime {
-            max_attempts,
-            ..pool.into()
-        },
-    )
-    .await
-    {
-        Ok(LockedDrainResult::Drained(result)) => Some(result),
-        Ok(LockedDrainResult::LockBusy) | Err(_) => None,
-    }
-}
-
-async fn drain_exclusive_result_with_runtime(
-    spool: &Path,
-    data_dir: &Path,
-    total_budget: Duration,
-    per_event_timeout: Duration,
-    wait: DrainLockWait,
-    runtime: DrainRuntime<'_>,
 ) -> std::io::Result<LockedDrainResult> {
     let Some(_lock) = acquire_drain_lock(spool, wait)? else {
         return Ok(LockedDrainResult::LockBusy);
     };
     Ok(LockedDrainResult::Drained(
-        drain_with_runtime(spool, data_dir, total_budget, per_event_timeout, runtime).await,
+        drain_with_live_token(
+            spool,
+            data_dir,
+            total_budget,
+            per_event_timeout,
+            live_token,
+            max_attempts,
+        )
+        .await,
+    ))
+}
+
+/// Run one exclusive drain pass, distinguishing lock contention from lock IO errors.
+pub async fn drain_exclusive_result(
+    spool: &Path,
+    data_dir: &Path,
+    total_budget: Duration,
+    per_event_timeout: Duration,
+    wait: DrainLockWait,
+    max_attempts: MaxAttempts,
+) -> std::io::Result<LockedDrainResult> {
+    let Some(_lock) = acquire_drain_lock(spool, wait)? else {
+        return Ok(LockedDrainResult::LockBusy);
+    };
+    Ok(LockedDrainResult::Drained(
+        drain_with_max_attempts(
+            spool,
+            data_dir,
+            total_budget,
+            per_event_timeout,
+            max_attempts,
+        )
+        .await,
     ))
 }
 
 /// Run one exclusive drain pass while treating lock wait + drain as one budget.
-#[cfg(test)]
 pub async fn drain_exclusive_within_budget(
     spool: &Path,
     data_dir: &Path,
     total_budget: Duration,
     per_event_timeout: Duration,
     max_attempts: MaxAttempts,
-) -> std::io::Result<LockedDrainResult> {
-    drain_exclusive_within_budget_with_runtime(
-        spool,
-        data_dir,
-        total_budget,
-        per_event_timeout,
-        DrainRuntime {
-            max_attempts,
-            ..DrainRuntime::default()
-        },
-    )
-    .await
-}
-
-/// Run one exclusive production drain while treating lock wait + drain as one budget.
-pub async fn drain_exclusive_within_budget_trusted(
-    spool: &Path,
-    data_dir: &Path,
-    total_budget: Duration,
-    per_event_timeout: Duration,
-    trusted_server_url: &str,
-    static_bearer: Option<&str>,
-    max_attempts: MaxAttempts,
-) -> std::io::Result<LockedDrainResult> {
-    drain_exclusive_within_budget_with_runtime(
-        spool,
-        data_dir,
-        total_budget,
-        per_event_timeout,
-        DrainRuntime {
-            trusted_server_url: Some(trusted_server_url),
-            static_bearer,
-            expected_pool_id: None,
-            max_attempts,
-        },
-    )
-    .await
-}
-
-/// Run one exclusive budgeted drain for a specific deployment pool.
-pub async fn drain_exclusive_within_budget_trusted_pool(
-    spool: &Path,
-    data_dir: &Path,
-    total_budget: Duration,
-    per_event_timeout: Duration,
-    pool: TrustedPool<'_>,
-    max_attempts: MaxAttempts,
-) -> std::io::Result<LockedDrainResult> {
-    drain_exclusive_within_budget_with_runtime(
-        spool,
-        data_dir,
-        total_budget,
-        per_event_timeout,
-        DrainRuntime {
-            max_attempts,
-            ..pool.into()
-        },
-    )
-    .await
-}
-
-async fn drain_exclusive_within_budget_with_runtime(
-    spool: &Path,
-    data_dir: &Path,
-    total_budget: Duration,
-    per_event_timeout: Duration,
-    runtime: DrainRuntime<'_>,
 ) -> std::io::Result<LockedDrainResult> {
     let started = Instant::now();
     let Some(_lock) = acquire_drain_lock(spool, DrainLockWait::Bounded(total_budget))? else {
@@ -1466,19 +1373,55 @@ async fn drain_exclusive_within_budget_with_runtime(
         }));
     }
     Ok(LockedDrainResult::Drained(
-        drain_with_runtime(
+        drain_with_max_attempts(
             spool,
             data_dir,
             remaining_budget,
             per_event_timeout,
-            runtime,
+            max_attempts,
+        )
+        .await,
+    ))
+}
+
+pub async fn drain_exclusive_within_budget_with_live_token(
+    spool: &Path,
+    data_dir: &Path,
+    total_budget: Duration,
+    per_event_timeout: Duration,
+    live_token: Option<&str>,
+    max_attempts: MaxAttempts,
+) -> std::io::Result<LockedDrainResult> {
+    let started = Instant::now();
+    let Some(_lock) = acquire_drain_lock(spool, DrainLockWait::Bounded(total_budget))? else {
+        return Ok(LockedDrainResult::LockBusy);
+    };
+    let Some(remaining_budget) = total_budget.checked_sub(started.elapsed()) else {
+        return Ok(LockedDrainResult::Drained(DrainResult {
+            remaining: spool_len(spool),
+            ..DrainResult::default()
+        }));
+    };
+    if remaining_budget.is_zero() {
+        return Ok(LockedDrainResult::Drained(DrainResult {
+            remaining: spool_len(spool),
+            ..DrainResult::default()
+        }));
+    }
+    Ok(LockedDrainResult::Drained(
+        drain_with_live_token(
+            spool,
+            data_dir,
+            remaining_budget,
+            per_event_timeout,
+            live_token,
+            max_attempts,
         )
         .await,
     ))
 }
 
 /// Hold the drain lock and keep draining until the spool is quiescent or budget expires.
-#[cfg(test)]
 pub async fn drain_until_quiescent(
     spool: &Path,
     data_dir: &Path,
@@ -1487,90 +1430,38 @@ pub async fn drain_until_quiescent(
     wait: DrainLockWait,
     max_attempts: MaxAttempts,
 ) -> std::io::Result<LockedDrainResult> {
-    drain_until_quiescent_with_runtime(
+    drain_until_quiescent_with_live_token(
         spool,
         data_dir,
         total_budget,
         per_event_timeout,
         wait,
-        DrainRuntime {
-            max_attempts,
-            ..DrainRuntime::default()
-        },
+        live_static_token().as_deref(),
+        max_attempts,
     )
     .await
 }
 
-/// Hold the drain lock and keep draining a production spool until quiescent.
-#[allow(clippy::too_many_arguments)]
-pub async fn drain_until_quiescent_trusted(
+pub async fn drain_until_quiescent_with_live_token(
     spool: &Path,
     data_dir: &Path,
     total_budget: Duration,
     per_event_timeout: Duration,
     wait: DrainLockWait,
-    trusted_server_url: &str,
-    static_bearer: Option<&str>,
+    live_token: Option<&str>,
     max_attempts: MaxAttempts,
-) -> std::io::Result<LockedDrainResult> {
-    drain_until_quiescent_with_runtime(
-        spool,
-        data_dir,
-        total_budget,
-        per_event_timeout,
-        wait,
-        DrainRuntime {
-            trusted_server_url: Some(trusted_server_url),
-            static_bearer,
-            expected_pool_id: None,
-            max_attempts,
-        },
-    )
-    .await
-}
-
-/// Drain a production spool for one pool until it is quiescent or the budget expires.
-pub async fn drain_until_quiescent_trusted_pool(
-    spool: &Path,
-    data_dir: &Path,
-    total_budget: Duration,
-    per_event_timeout: Duration,
-    wait: DrainLockWait,
-    pool: TrustedPool<'_>,
-    max_attempts: MaxAttempts,
-) -> std::io::Result<LockedDrainResult> {
-    drain_until_quiescent_with_runtime(
-        spool,
-        data_dir,
-        total_budget,
-        per_event_timeout,
-        wait,
-        DrainRuntime {
-            max_attempts,
-            ..pool.into()
-        },
-    )
-    .await
-}
-
-async fn drain_until_quiescent_with_runtime(
-    spool: &Path,
-    data_dir: &Path,
-    total_budget: Duration,
-    per_event_timeout: Duration,
-    wait: DrainLockWait,
-    runtime: DrainRuntime<'_>,
 ) -> std::io::Result<LockedDrainResult> {
     let Some(_lock) = acquire_drain_lock(spool, wait)? else {
         return Ok(LockedDrainResult::LockBusy);
     };
     Ok(LockedDrainResult::Drained(
-        drain_until_quiescent_locked_with_runtime(
+        drain_until_quiescent_locked_with_live_token(
             spool,
             data_dir,
             total_budget,
             per_event_timeout,
-            runtime,
+            live_token,
+            max_attempts,
         )
         .await,
     ))
@@ -1583,27 +1474,6 @@ pub async fn drain_until_quiescent_locked_with_live_token(
     per_event_timeout: Duration,
     live_token: Option<&str>,
     max_attempts: MaxAttempts,
-) -> DrainResult {
-    drain_until_quiescent_locked_with_runtime(
-        spool,
-        data_dir,
-        total_budget,
-        per_event_timeout,
-        DrainRuntime {
-            static_bearer: live_token,
-            max_attempts,
-            ..DrainRuntime::default()
-        },
-    )
-    .await
-}
-
-async fn drain_until_quiescent_locked_with_runtime(
-    spool: &Path,
-    data_dir: &Path,
-    total_budget: Duration,
-    per_event_timeout: Duration,
-    runtime: DrainRuntime<'_>,
 ) -> DrainResult {
     let started = Instant::now();
     let mut combined = DrainResult::default();
@@ -1618,12 +1488,13 @@ async fn drain_until_quiescent_locked_with_runtime(
             return combined;
         }
 
-        let result = drain_with_runtime(
+        let result = drain_with_live_token(
             spool,
             data_dir,
             remaining_budget,
             per_event_timeout,
-            runtime,
+            live_token,
+            max_attempts,
         )
         .await;
         combined.sent += result.sent;
@@ -1665,7 +1536,7 @@ async fn drain_until_quiescent_locked_with_runtime(
 /// Best-effort: returns counts and never errors, so a session boundary is never
 /// blocked beyond the budget and never fails the agent.
 #[cfg(test)]
-pub async fn drain(
+async fn drain(
     spool: &Path,
     data_dir: &Path,
     total_budget: Duration,
@@ -1681,7 +1552,6 @@ pub async fn drain(
     .await
 }
 
-#[cfg(test)]
 pub async fn drain_with_max_attempts(
     spool: &Path,
     data_dir: &Path,
@@ -1705,7 +1575,6 @@ pub async fn drain_with_max_attempts(
 /// The live token and retry policy are resolved at the command boundary and
 /// passed down as data. Tests drive this directly, so drain behavior is isolated
 /// from ambient process configuration.
-#[cfg(test)]
 pub async fn drain_with_live_token(
     spool: &Path,
     data_dir: &Path,
@@ -1714,34 +1583,36 @@ pub async fn drain_with_live_token(
     live_token: Option<&str>,
     max_attempts: MaxAttempts,
 ) -> DrainResult {
-    drain_with_runtime(
+    drain_with_live_token_and_connect_timeout(
         spool,
         data_dir,
         total_budget,
         per_event_timeout,
-        DrainRuntime {
-            static_bearer: live_token,
-            max_attempts,
-            ..DrainRuntime::default()
-        },
+        live_token,
+        max_attempts,
+        CONNECT_TIMEOUT,
     )
     .await
 }
 
-async fn drain_with_runtime(
+async fn drain_with_live_token_and_connect_timeout(
     spool: &Path,
     data_dir: &Path,
     total_budget: Duration,
     per_event_timeout: Duration,
-    runtime: DrainRuntime<'_>,
+    live_token: Option<&str>,
+    max_attempts: MaxAttempts,
+    connect_timeout: Duration,
 ) -> DrainResult {
-    let live_token = runtime.static_bearer;
     let recovery = match recover_stranded_temp_entries(spool, now_ms()) {
         Ok(recovery) => recovery,
         Err(error) => {
             eprintln!(
-                "ai-memory hook-drain warning: could not recover stranded temp entries in {}: {error}",
-                spool.display()
+                "{}",
+                crate::localization::process_diagnostic(&format!(
+                    "ai-memory hook-drain warning: could not recover stranded temp entries in {}: {error}",
+                    spool.display()
+                ))
             );
             TempRecovery {
                 unreadable: 1,
@@ -1751,11 +1622,14 @@ async fn drain_with_runtime(
     };
     if recovery.adopted > 0 || recovery.dropped > 0 || recovery.unreadable > 0 {
         eprintln!(
-            "ai-memory hook-drain: recovered {}, dropped {} malformed, left {} unreadable temp entr{}",
-            recovery.adopted,
-            recovery.dropped,
-            recovery.unreadable,
-            if recovery.unreadable == 1 { "y" } else { "ies" }
+            "{}",
+            crate::localization::process_diagnostic(&format!(
+                "ai-memory hook-drain: recovered {}, dropped {} malformed, left {} unreadable temp entr{}",
+                recovery.adopted,
+                recovery.dropped,
+                recovery.unreadable,
+                if recovery.unreadable == 1 { "y" } else { "ies" }
+            ))
         );
     }
     let (mut files, unreadable) = match list_entries(spool) {
@@ -1764,36 +1638,29 @@ async fn drain_with_runtime(
             // Never silent: a spool we cannot read is an outage, not an idle
             // pass, and the difference is invisible from the exit code.
             eprintln!(
-                "ai-memory hook-drain warning: could not list the spool directory {}: {e}; \
+                "{}",
+                crate::localization::process_diagnostic(&format!(
+                    "ai-memory hook-drain warning: could not list the spool directory {}: {e}; \
                  no events were attempted",
-                spool.display()
+                    spool.display()
+                ))
             );
             return DrainResult::default();
         }
     };
     if unreadable > 0 {
         eprintln!(
-            "ai-memory hook-drain warning: skipped {unreadable} unreadable spool entr{} in {}",
-            if unreadable == 1 { "y" } else { "ies" },
-            spool.display()
+            "{}",
+            crate::localization::process_diagnostic(&format!(
+                "ai-memory hook-drain warning: skipped {unreadable} unreadable spool entr{} in {}",
+                if unreadable == 1 { "y" } else { "ies" },
+                spool.display()
+            ))
         );
     }
     files.sort();
 
-    let trusted_hook_url = match runtime.trusted_server_url {
-        Some(server_url) => match configured_hook_url(server_url) {
-            Some(url) => Some(url),
-            None => {
-                return DrainResult {
-                    remaining: files.len(),
-                    ..DrainResult::default()
-                };
-            }
-        },
-        None => None,
-    };
-
-    let client = build_client();
+    let client = build_client_with_connect_timeout(connect_timeout);
     let started = Instant::now();
     let mut oidc_cache: Option<Option<String>> = None; // outer None = not yet resolved
     let mut profile_tokens = ProfileTokens::new(data_dir);
@@ -1802,7 +1669,7 @@ async fn drain_with_runtime(
         dropped: recovery.dropped,
         ..DrainResult::default()
     };
-    let max_attempts = runtime.max_attempts.0;
+    let max_attempts = max_attempts.0;
 
     let mut idx = 0;
     let mut batch_supported = true;
@@ -1847,16 +1714,9 @@ async fn drain_with_runtime(
 
         let path = files[idx].clone();
         idx += 1;
-        let Some(entry) = load_live_entry(&path, &mut result, trusted_hook_url.as_ref()) else {
+        let Some(entry) = load_live_entry(&path, &mut result) else {
             continue;
         };
-        if runtime
-            .expected_pool_id
-            .is_some_and(|expected| entry.pool_id.as_deref() != Some(expected))
-        {
-            result.remaining += 1;
-            continue;
-        }
         if unreachable_endpoints.contains(&batch_endpoint(&entry.url))
             || saturated_endpoints.contains(&batch_endpoint(&entry.url))
         {
@@ -1870,20 +1730,7 @@ async fn drain_with_runtime(
             continue;
         }
 
-        let bearer = entry_bearer(
-            &entry,
-            &client,
-            data_dir,
-            &mut oidc_cache,
-            runtime.static_bearer,
-            &mut profile_tokens,
-        )
-        .await;
-        if bearer.is_none() && (entry.auth_mode == AuthMode::Static || entry.profile.is_some()) {
-            // A missing or reassigned profile must never borrow the install token or send anonymously.
-            result.remaining += 1;
-            continue;
-        }
+        let bearer = entry_bearer(&entry, &client, data_dir, &mut oidc_cache).await;
         let credential = (
             batch_endpoint(&entry.url),
             entry.profile.clone(),
@@ -1908,18 +1755,9 @@ async fn drain_with_runtime(
                 }
                 let next_path = files[idx].clone();
                 idx += 1;
-                let Some(next_entry) =
-                    load_live_entry(&next_path, &mut result, trusted_hook_url.as_ref())
-                else {
+                let Some(next_entry) = load_live_entry(&next_path, &mut result) else {
                     continue;
                 };
-                if runtime
-                    .expected_pool_id
-                    .is_some_and(|expected| next_entry.pool_id.as_deref() != Some(expected))
-                {
-                    result.remaining += 1;
-                    continue;
-                }
                 if body_is_malformed(&next_entry) {
                     bump_or_drop(&next_path, &next_entry, max_attempts, &mut result);
                     continue;
@@ -1933,15 +1771,8 @@ async fn drain_with_runtime(
                     idx -= 1;
                     break;
                 }
-                let next_bearer = entry_bearer(
-                    &next_entry,
-                    &client,
-                    data_dir,
-                    &mut oidc_cache,
-                    runtime.static_bearer,
-                    &mut profile_tokens,
-                )
-                .await;
+                let next_bearer =
+                    entry_bearer(&next_entry, &client, data_dir, &mut oidc_cache).await;
                 if next_bearer != bearer {
                     idx -= 1;
                     break;
@@ -1966,7 +1797,16 @@ async fn drain_with_runtime(
             };
             let batch_timeout =
                 batch_request_timeout(per_event_timeout, remaining_budget, chunk.len());
-            match post_batch(&client, &base, &payload, bearer.as_deref(), batch_timeout).await {
+            match post_batch_with_connect_timeout(
+                &client,
+                &base,
+                &payload,
+                bearer.as_deref(),
+                batch_timeout,
+                connect_timeout,
+            )
+            .await
+            {
                 BatchOutcome::Detailed {
                     outcomes,
                     failed_index,
@@ -2062,21 +1902,15 @@ async fn drain_with_runtime(
                             result.remaining += chunk.len() - pos + files.len().saturating_sub(idx);
                             break 'drain;
                         }
-                        let item_bearer = entry_bearer(
-                            entry,
-                            &client,
-                            data_dir,
-                            &mut oidc_cache,
-                            runtime.static_bearer,
-                            &mut profile_tokens,
-                        )
-                        .await;
-                        match post_hook(
+                        let item_bearer =
+                            entry_bearer(entry, &client, data_dir, &mut oidc_cache).await;
+                        match post_hook_with_connect_timeout(
                             &client,
                             &entry.url,
                             &entry.body,
                             item_bearer.as_deref(),
                             per_event_timeout,
+                            connect_timeout,
                         )
                         .await
                         {
@@ -2119,12 +1953,13 @@ async fn drain_with_runtime(
                                 );
                                 let retried = match retry {
                                     Some(token) => Some(
-                                        post_hook(
+                                        post_hook_with_connect_timeout(
                                             &client,
                                             &entry.url,
                                             &entry.body,
                                             Some(&token),
                                             per_event_timeout,
+                                            connect_timeout,
                                         )
                                         .await,
                                     ),
@@ -2183,12 +2018,13 @@ async fn drain_with_runtime(
                     // keeps today's charging semantics for the entry tried.
                     let mut reroot_answered = false;
                     if let Some(rerooted) = retry {
-                        match post_batch(
+                        match post_batch_with_connect_timeout(
                             &client,
                             &rerooted,
                             &payload,
                             bearer.as_deref(),
                             batch_timeout,
+                            connect_timeout,
                         )
                         .await
                         {
@@ -2282,8 +2118,15 @@ async fn drain_with_runtime(
                     );
                     let mut credential_refused = true;
                     if let Some(token) = retry {
-                        match post_batch(&client, &base, &payload, Some(&token), batch_timeout)
-                            .await
+                        match post_batch_with_connect_timeout(
+                            &client,
+                            &base,
+                            &payload,
+                            Some(&token),
+                            batch_timeout,
+                            connect_timeout,
+                        )
+                        .await
                         {
                             BatchOutcome::Detailed { outcomes, .. } => {
                                 settle_retried_detailed(&chunk, &outcomes, &mut result);
@@ -2361,12 +2204,13 @@ async fn drain_with_runtime(
         } else {
             // Per-event fallback (server without /hook/batch). Mirrors the
             // original drain's per-entry semantics exactly.
-            match post_hook(
+            match post_hook_with_connect_timeout(
                 &client,
                 &entry.url,
                 &entry.body,
                 bearer.as_deref(),
                 per_event_timeout,
+                connect_timeout,
             )
             .await
             {
@@ -2405,12 +2249,13 @@ async fn drain_with_runtime(
                     );
                     let retried = match retry {
                         Some(token) => Some(
-                            post_hook(
+                            post_hook_with_connect_timeout(
                                 &client,
                                 &entry.url,
                                 &entry.body,
                                 Some(&token),
                                 per_event_timeout,
+                                connect_timeout,
                             )
                             .await,
                         ),
@@ -2578,6 +2423,13 @@ fn completed_tombstone_for_path(path: &Path) -> bool {
     matches == 1
 }
 
+/// Whether a spool file is larger than a drainable entry. Such an entry is
+/// undeliverable by construction — [`read_spool_entry_bytes`] refuses it — so
+/// the drain drops it instead of skipping it forever (#2179).
+fn file_exceeds_spool_cap(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_SPOOL_ENTRY_BYTES)
+}
+
 fn read_spool_entry_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let file = File::open(path)?;
@@ -2599,59 +2451,27 @@ fn read_spool_entry_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn configured_hook_url(server_url: &str) -> Option<reqwest::Url> {
-    let mut url = reqwest::Url::parse(server_url).ok()?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return None;
-    }
-    let path = format!("{}/hook", url.path().trim_end_matches('/'));
-    url.set_path(&path);
-    url.set_query(None);
-    url.set_fragment(None);
-    Some(url)
-}
-
-fn bind_entry_to_server(entry: &mut SpoolEntry, trusted_hook_url: &reqwest::Url) -> bool {
-    let Ok(stored_url) = reqwest::Url::parse(&entry.url) else {
-        return false;
-    };
-    let mut rebound = trusted_hook_url.clone();
-    rebound.set_query(stored_url.query());
-    entry.url = rebound.into();
-    true
-}
-
-fn load_live_entry(
-    path: &Path,
-    result: &mut DrainResult,
-    trusted_hook_url: Option<&reqwest::Url>,
-) -> Option<SpoolEntry> {
+fn load_live_entry(path: &Path, result: &mut DrainResult) -> Option<SpoolEntry> {
     if completed_tombstone_for_path(path) {
         let _ = std::fs::remove_file(path);
         return None;
     }
     let Ok(bytes) = read_spool_entry_bytes(path) else {
-        result.remaining += 1;
+        // An entry past MAX_SPOOL_ENTRY_BYTES can never be read back, so it can
+        // never be sent or charged an attempt and the TTL / retry cap never
+        // reach it. Drop it as undelivered rather than let it wedge the queue
+        // forever, and clean up entries an older binary already spooled whole
+        // (#2179). A transient read error (file busy) keeps the entry.
+        if file_exceeds_spool_cap(path) {
+            let _ = std::fs::remove_file(path);
+            result.dropped += 1;
+        } else {
+            result.remaining += 1;
+        }
         return None;
     };
-    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Ok(mut entry) = serde_json::from_slice::<SpoolEntry>(&bytes) else {
         // Unparseable spool file: drop it so it can't wedge the queue.
-        let _ = std::fs::remove_file(path);
-        result.dropped += 1;
-        return None;
-    };
-    // Builds before the token-safe spool serialized static bearer tokens. Do
-    // not silently accept those entries through serde's unknown-field handling:
-    // delete the legacy secret-bearing file before any network request.
-    if raw
-        .as_object()
-        .is_some_and(|object| object.contains_key("token"))
-    {
-        let _ = std::fs::remove_file(path);
-        result.dropped += 1;
-        return None;
-    }
-    let Ok(mut entry) = serde_json::from_value::<SpoolEntry>(raw) else {
         let _ = std::fs::remove_file(path);
         result.dropped += 1;
         return None;
@@ -2666,13 +2486,6 @@ fn load_live_entry(
     // (`/hook/batch` chunk or the per-event fallback). Loading is the single
     // choke point both paths pass through, so one strip here covers both.
     strip_assistant_from_entry(&mut entry);
-    if entry.profile.is_none()
-        && trusted_hook_url.is_some_and(|url| !bind_entry_to_server(&mut entry, url))
-    {
-        let _ = std::fs::remove_file(path);
-        result.dropped += 1;
-        return None;
-    }
     Some(entry)
 }
 
@@ -2695,22 +2508,17 @@ fn body_is_malformed(entry: &SpoolEntry) -> bool {
     serde_json::from_str::<serde_json::Value>(&entry.body).is_err()
 }
 
-/// Resolve the bearer for a spooled entry at drain time: a `Static` token comes
-/// only from the live drainer or its own registered server profile; an `Oidc` entry resolves (and refreshes) the
-/// stored token once per drain via `oidc_cache`; `Anonymous` is None.
+/// Resolve the bearer for a spooled entry at drain time: a `Static` token is
+/// stored inline; an `Oidc` entry resolves (and refreshes) the stored token
+/// once per drain via `oidc_cache`; `Anonymous` is None.
 async fn entry_bearer(
     entry: &SpoolEntry,
     client: &reqwest::Client,
     data_dir: &Path,
     oidc_cache: &mut Option<Option<String>>,
-    static_bearer: Option<&str>,
-    profile_tokens: &mut ProfileTokens<'_>,
 ) -> Option<String> {
-    if let Some(profile) = entry.profile.as_deref() {
-        return profile_tokens.current(profile, &entry.url);
-    }
     match entry.auth_mode {
-        AuthMode::Static => static_bearer.map(str::to_owned),
+        AuthMode::Static => entry.token.clone(),
         AuthMode::Anonymous => None,
         AuthMode::Oidc => {
             if oidc_cache.is_none() {
@@ -2729,7 +2537,6 @@ async fn entry_bearer(
 /// Deliberately the environment and not a command-line flag: the drain is a
 /// separate process, and an argument would put the credential in the process
 /// table for anyone running `ps` while it runs.
-#[cfg(test)]
 pub(crate) const LIVE_TOKEN_ENV: &str = "AI_MEMORY_AUTH_TOKEN";
 
 /// The static bearer this drain process was handed, if any.
@@ -2738,7 +2545,6 @@ pub(crate) const LIVE_TOKEN_ENV: &str = "AI_MEMORY_AUTH_TOKEN";
 /// token, and passes it down in the child's environment. A drain started by
 /// hand, or by a hook running against a server that needs no auth, simply has
 /// none — and the re-resolve below is skipped rather than guessed at.
-#[cfg(test)]
 fn live_static_token() -> Option<String> {
     std::env::var(LIVE_TOKEN_ENV).ok().filter(|t| !t.is_empty())
 }
@@ -2815,7 +2621,8 @@ impl<'a> ProfileTokens<'a> {
 /// Rewrite `url`'s scheme and authority onto `server_url`, keeping path and
 /// query. Used only to retry an endpoint that has already proven unreachable.
 fn reroot_url(url: &str, server_url: &str) -> Option<String> {
-    let base = server_url.trim_end_matches('/');
+    // Only the origin: the spooled path already carries any mount path.
+    let (base, _) = crate::http_client::split_origin_and_path(server_url);
     let rest = url.split_once("://").map(|(_, r)| r)?;
     let path_and_query = rest.find(['/', '?']).map(|i| &rest[i..]).unwrap_or("");
     Some(format!("{base}{path_and_query}"))
@@ -2911,8 +2718,11 @@ fn rewrite_entry(path: &Path, entry: &SpoolEntry) -> std::io::Result<()> {
 fn note_retry_persist(outcome: std::io::Result<()>) -> bool {
     if outcome.is_err() {
         eprintln!(
-            "ai-memory hook warning: failed to persist spool retry count; \
+            "{}",
+            crate::localization::process_diagnostic(
+                "ai-memory hook warning: failed to persist spool retry count; \
              event may retry until it ages out"
+            )
         );
         return false;
     }
@@ -2980,7 +2790,7 @@ mod tests {
             body: r#"{"session_id":"native-1"}"#.into(),
             created_ms,
             auth_mode: AuthMode::Anonymous,
-            pool_id: None,
+            token: None,
             attempts: 0,
             profile: None,
         };
@@ -3025,7 +2835,7 @@ mod tests {
             body: r#"{"session_id":"native-1"}"#.into(),
             created_ms: created_ms + 1,
             auth_mode: AuthMode::Anonymous,
-            pool_id: None,
+            token: None,
             attempts: 0,
             profile: None,
         };
@@ -3051,7 +2861,7 @@ mod tests {
             body: r#"{"session_id":"native-1","cwd":"/repo","prompt":"same prompt"}"#.into(),
             created_ms: now_ms(),
             auth_mode: AuthMode::Anonymous,
-            pool_id: None,
+            token: None,
             attempts: 0,
             profile: None,
         };
@@ -3154,7 +2964,7 @@ mod tests {
             body: String::new(),
             created_ms: now_ms(),
             auth_mode: AuthMode::Anonymous,
-            pool_id: None,
+            token: None,
             attempts: 0,
             profile: None,
         };
@@ -3228,7 +3038,7 @@ mod tests {
                 .to_string(),
             created_ms: now_ms(),
             auth_mode: AuthMode::Anonymous,
-            pool_id: None,
+            token: None,
             attempts: 0,
             profile: None,
         };
@@ -3339,7 +3149,7 @@ mod tests {
             body: r#"{"session_id":"native-1","cwd":"/repo","prompt":"late"}"#.into(),
             created_ms: now_ms(),
             auth_mode: AuthMode::Anonymous,
-            pool_id: None,
+            token: None,
             attempts: 0,
             profile: None,
         };
@@ -3372,7 +3182,7 @@ mod tests {
         enqueue.join().unwrap();
         let mut result = DrainResult::default();
         if let Some(path) = list_entries(&spool).unwrap().0.into_iter().next() {
-            assert!(load_live_entry(&path, &mut result, None).is_none());
+            assert!(load_live_entry(&path, &mut result).is_none());
         }
         assert_eq!(spool_len(&spool), 0, "completed tombstone removes overlap");
     }
@@ -3386,7 +3196,7 @@ mod tests {
             body: r#"{"session_id":"native-1","cwd":"/repo","prompt":"late"}"#.into(),
             created_ms: now_ms(),
             auth_mode: AuthMode::Anonymous,
-            pool_id: None,
+            token: None,
             attempts: 0,
             profile: None,
         };
@@ -3437,7 +3247,7 @@ mod tests {
             body: r#"{"session_id":"native-1","cwd":"/repo","prompt":"from a later resume"}"#.into(),
             created_ms: now_ms(),
             auth_mode: AuthMode::Anonymous,
-            pool_id: None,
+            token: None,
             attempts: 0,
             profile: None,
         };
@@ -3450,7 +3260,7 @@ mod tests {
         let path = list_entries(&spool).unwrap().0.into_iter().next().unwrap();
         let mut result = DrainResult::default();
         assert!(
-            load_live_entry(&path, &mut result, None).is_some(),
+            load_live_entry(&path, &mut result).is_some(),
             "the drain path must deliver, not drop, post-interval evidence"
         );
         assert_eq!(result.dropped, 0);
@@ -3473,7 +3283,7 @@ mod tests {
             body: format!(r#"{{"session_id":"native-1","cwd":"/repo","prompt":"{prompt}"}}"#),
             created_ms,
             auth_mode: AuthMode::Anonymous,
-            pool_id: None,
+            token: None,
             attempts: 0,
             profile: None,
         }
@@ -3535,15 +3345,29 @@ mod tests {
     fn entry_for_picks_auth_mode() {
         let s = entry_for("u".into(), "{}".into(), Some("tok"), false);
         assert_eq!(s.auth_mode, AuthMode::Static);
-        let serialized = serde_json::to_string(&s).unwrap();
-        assert!(!serialized.contains("tok"));
-        assert!(!serialized.contains("token"));
+        assert_eq!(s.token.as_deref(), Some("tok"));
 
         let o = entry_for("u".into(), "{}".into(), None, true);
         assert_eq!(o.auth_mode, AuthMode::Oidc);
+        assert!(o.token.is_none());
 
         let a = entry_for("u".into(), "{}".into(), None, false);
         assert_eq!(a.auth_mode, AuthMode::Anonymous);
+    }
+
+    #[test]
+    fn managed_live_token_entries_do_not_serialize_the_bearer() {
+        let entry = entry_for_live(
+            "http://127.0.0.1/hook?event=user-prompt".into(),
+            "{}".into(),
+            Some("synthetic-secret-token"),
+            false,
+        );
+        assert_eq!(entry.auth_mode, AuthMode::Static);
+        assert!(entry.token.is_none());
+        let serialized = serde_json::to_string(&entry).unwrap();
+        assert!(!serialized.contains("synthetic-secret-token"));
+        assert!(!serialized.contains("token"));
     }
 
     #[tokio::test]
@@ -3575,31 +3399,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
         assert_eq!(loaded.url, "https://x/hook?event=stop");
         assert_eq!(loaded.auth_mode, AuthMode::Static);
-        let raw = String::from_utf8(std::fs::read(&files[0]).unwrap()).unwrap();
-        assert!(!raw.contains("tok"));
-        assert!(!raw.contains("token"));
-    }
-
-    #[test]
-    fn load_live_entry_drops_legacy_secret_bearing_spool_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let spool = spool_dir(tmp.path());
-        std::fs::create_dir_all(&spool).unwrap();
-        let path = spool.join("legacy.json");
-        let raw = serde_json::json!({
-            "url": "https://x/hook?event=stop",
-            "body": "{}",
-            "created_ms": now_ms(),
-            "auth_mode": "static",
-            "token": "legacy-secret",
-            "attempts": 0
-        });
-        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
-
-        let mut result = DrainResult::default();
-        assert!(load_live_entry(&path, &mut result, None).is_none());
-        assert_eq!(result.dropped, 1);
-        assert!(!path.exists());
+        assert_eq!(loaded.token.as_deref(), Some("tok"));
     }
 
     #[test]
@@ -3621,7 +3421,7 @@ mod tests {
         let path = list_entries(&spool).unwrap().0.into_iter().next().unwrap();
 
         let mut result = DrainResult::default();
-        let loaded = load_live_entry(&path, &mut result, None).expect("entry is live");
+        let loaded = load_live_entry(&path, &mut result).expect("entry is live");
         assert!(
             !loaded.body.contains("SENTINEL_ASSISTANT_MESSAGE"),
             "drain load left the assistant message in the body: {}",
@@ -3655,7 +3455,7 @@ mod tests {
         let path = list_entries(&spool).unwrap().0.into_iter().next().unwrap();
 
         let mut result = DrainResult::default();
-        let loaded = load_live_entry(&path, &mut result, None).expect("entry is live");
+        let loaded = load_live_entry(&path, &mut result).expect("entry is live");
         assert_eq!(loaded.body, body, "clean body must stay byte-exact");
     }
 
@@ -3677,7 +3477,7 @@ mod tests {
         let path = list_entries(&spool).unwrap().0.into_iter().next().unwrap();
 
         let mut result = DrainResult::default();
-        let loaded = load_live_entry(&path, &mut result, None).expect("entry is live");
+        let loaded = load_live_entry(&path, &mut result).expect("entry is live");
         assert!(loaded.url.contains("capture_assistant=1"), "flag dropped");
         assert!(
             loaded.body.contains("_ai_memory_assistant"),
@@ -3706,6 +3506,40 @@ mod tests {
         enqueue(&spool, &entry).unwrap();
         let mode = std::fs::metadata(&spool).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "spool dir must be owner-only");
+    }
+
+    /// A spool entry carries a static bearer inline. On Windows a new spool
+    /// dir used to inherit the data dir's access list, so a read grant above
+    /// it (a sandbox group on `%LOCALAPPDATA%`) could read every queued
+    /// token. The control file beside the spool proves the grant is there.
+    #[cfg(windows)]
+    #[test]
+    fn enqueue_keeps_a_spooled_bearer_from_a_grant_inherited_from_above() {
+        use super::super::path_util::acl_probe;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        acl_probe::grant_users_read(&data);
+        let control = data.join("control.txt");
+        std::fs::write(&control, "not a secret").unwrap();
+        assert!(acl_probe::names_users(&acl_probe::allowed_sids(&control)));
+
+        let spool = data.join("hook-spool");
+        let entry = entry_for("https://x/hook".into(), "{}".into(), Some("tok"), false);
+        enqueue(&spool, &entry).unwrap();
+
+        let owner = acl_probe::current_sid();
+        let (files, _) = list_entries(&spool).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(std::fs::read_to_string(&files[0]).unwrap().contains("tok"));
+        for path in [spool.clone(), files[0].clone()] {
+            let sids = acl_probe::allowed_sids(&path);
+            assert!(
+                !sids.is_empty() && sids.iter().all(|sid| *sid == owner),
+                "{} must be reachable by the owner alone, got {sids:?}",
+                path.display()
+            );
+        }
     }
 
     #[test]
@@ -3805,6 +3639,55 @@ mod tests {
     }
 
     #[test]
+    fn enqueue_drops_an_oversize_event_instead_of_spooling_it() {
+        // A PostToolUse event whose tool_response carries a multi-MB base64
+        // image serializes past the spool cap. It must not be written: once
+        // spooled it could never be read back, so it would wait in the queue
+        // forever (#2179).
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = spool_dir(tmp.path());
+        let huge = "a".repeat(MAX_SPOOL_ENTRY_BYTES as usize + 1);
+        let entry = entry_for(
+            "https://x/hook?event=post-tool-use&agent=codex".into(),
+            format!(r#"{{"session_id":"s","tool_response":"{huge}"}}"#),
+            None,
+            false,
+        );
+        let error = enqueue(&spool, &entry).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            list_entries(&spool).unwrap().0.is_empty(),
+            "an over-cap event must be dropped, not written to the spool"
+        );
+    }
+
+    #[test]
+    fn load_live_entry_drops_an_oversize_entry_instead_of_leaving_it() {
+        // An entry an older binary already spooled whole is undeliverable:
+        // read_spool_entry_bytes refuses it, so the drain used to skip it as
+        // "still queued" every pass forever. It must now be dropped as
+        // undelivered and removed from disk (#2179).
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = spool_dir(tmp.path());
+        create_spool_dir(&spool).unwrap();
+        let path = spool.join("0000000000001-1-0000000000000000-x.json");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_SPOOL_ENTRY_BYTES + 1).unwrap();
+
+        let mut result = DrainResult::default();
+        assert!(load_live_entry(&path, &mut result).is_none());
+        assert_eq!(
+            result.dropped, 1,
+            "an over-cap entry is an undelivered drop"
+        );
+        assert_eq!(result.remaining, 0, "it must not be left queued");
+        assert!(
+            !path.exists(),
+            "the undeliverable entry is removed from disk"
+        );
+    }
+
+    #[test]
     fn tombstone_sweep_is_global_and_bounded_by_age_and_count() {
         let temp = tempfile::tempdir().unwrap();
         let spool = spool_dir(temp.path());
@@ -3858,13 +3741,10 @@ mod tests {
     /// 7-day TTL. An unreachable must not charge the attempt budget.
     #[tokio::test]
     async fn unreachable_outage_never_charges_attempt_budget() {
-        // A port with nothing on it: bind, read the address, then drop.
-        let dead = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let a = l.local_addr().unwrap();
-            drop(l);
-            a
-        };
+        // Bound but never listening: connections are refused and no parallel
+        // test can take the port (#2030).
+        let dead_port = ai_memory_test_support::refusing_port();
+        let dead = dead_port.addr();
 
         let tmp = tempfile::tempdir().unwrap();
         let spool = spool_dir(tmp.path());
@@ -3908,12 +3788,10 @@ mod tests {
         use tokio::io::AsyncWriteExt as _;
 
         // Phase 1 — outage: nothing listens where the events were captured.
-        let dead_addr = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let a = l.local_addr().unwrap();
-            drop(l);
-            a
-        };
+        // Bound but never listening: connections are refused and no parallel
+        // test can take the port (#2030).
+        let dead_addr_port = ai_memory_test_support::refusing_port();
+        let dead_addr = dead_addr_port.addr();
 
         let tmp = tempfile::tempdir().unwrap();
         let spool = spool_dir(tmp.path());
@@ -3939,11 +3817,9 @@ mod tests {
         }
         assert_eq!(sorted_attempts(&spool), vec![0, 0, 0]);
 
-        // Phase 2 — recovery: the server restarts on the same port. The
-        // listener never accepted, so the port carries no TIME_WAIT and the
-        // rebind is immediate.
-        let listener = tokio::net::TcpListener::bind(dead_addr)
-            .await
+        // Phase 2 — recovery: the server restarts on the same port, which
+        // the test held reserved during the outage.
+        let listener = tokio::net::TcpListener::from_std(dead_addr_port.into_listener())
             .expect("restart on the same port after the outage");
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
@@ -4310,6 +4186,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drain_charges_response_timeouts_drops_poison_entry_and_drains_following() {
+        use tokio::io::AsyncWriteExt as _;
+
+        // #2452: a server that accepts TCP + HTTP request and sleeps past
+        // `per_event_timeout` on a poison entry must charge `attempts`, drop
+        // the poison entry at the limit, and then drain subsequent entries —
+        // while a connection-refused endpoint still leaves `attempts == 0`
+        // (#493). Inject a short connect timeout so the batch deadline outlasts
+        // it (#2465) while keeping the single-endpoint 2-item batch test fast.
+        const LIMIT: u32 = 2;
+        let connect_timeout = Duration::from_millis(50);
+        let per_event_timeout = Duration::from_millis(60);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let buf = read_test_http_request(&mut stream).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    if req.contains("event=poison") {
+                        // Accept and hold past the client's 2-item batch timeout (120ms).
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"accepted\":1}",
+                            )
+                            .await;
+                    } else {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"accepted\":1}",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = spool_dir(tmp.path());
+        write_spool_entry(
+            &spool,
+            "evt-0-poison.json",
+            format!("http://{slow_addr}/hook?event=poison"),
+        );
+        write_spool_entry(
+            &spool,
+            "evt-1-healthy.json",
+            format!("http://{slow_addr}/hook?event=healthy"),
+        );
+
+        for pass in 1..=LIMIT {
+            let r = drain_with_live_token_and_connect_timeout(
+                &spool,
+                tmp.path(),
+                Duration::from_secs(2),
+                per_event_timeout,
+                None,
+                MaxAttempts::new(LIMIT),
+                connect_timeout,
+            )
+            .await;
+            assert_eq!(
+                r.dropped,
+                usize::from(pass == LIMIT),
+                "poison entry must be dropped exactly at the limit (pass {pass})"
+            );
+            if pass < LIMIT {
+                // Only the head poison entry is charged; the trailing healthy
+                // entry in the same 2-item batch stays at 0 attempts.
+                assert_eq!(sorted_attempts(&spool), vec![pass, 0]);
+            }
+        }
+
+        // Next pass drains the healthy entry from the same endpoint now that
+        // the poison head is gone.
+        let final_pass = drain_with_live_token_and_connect_timeout(
+            &spool,
+            tmp.path(),
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+            None,
+            MaxAttempts::new(MAX_ATTEMPTS),
+            connect_timeout,
+        )
+        .await;
+        assert_eq!(final_pass.sent, 1);
+        assert_eq!(final_pass.dropped, 0);
+        assert_eq!(final_pass.remaining, 0);
+        assert!(list_entries(&spool).unwrap().0.is_empty());
+
+        // Control (#493): connection-refused stays Unreachable with 0 attempts.
+        let dead_port = ai_memory_test_support::refusing_port();
+        let dead_addr = dead_port.addr();
+        write_spool_entry(
+            &spool,
+            "evt-2-outage.json",
+            format!("http://{dead_addr}/hook?event=outage"),
+        );
+        for _ in 0..(MAX_ATTEMPTS + 1) {
+            let r = drain_with_live_token_and_connect_timeout(
+                &spool,
+                tmp.path(),
+                Duration::from_secs(2),
+                Duration::from_millis(100),
+                None,
+                MaxAttempts::new(MAX_ATTEMPTS),
+                connect_timeout,
+            )
+            .await;
+            assert_eq!(r.dropped, 0);
+            assert_eq!(r.remaining, 1);
+        }
+        assert_eq!(
+            sorted_attempts(&spool),
+            vec![0],
+            "connection-refused Unreachable must still leave attempts == 0"
+        );
+    }
+
+    #[tokio::test]
     async fn zero_max_attempts_keeps_failing_event_after_twenty_drains() {
         // An explicit zero means "never drop for attempts": a server that
         // keeps answering 5xx charges the entry on every pass (post-connect
@@ -4399,43 +4397,6 @@ mod tests {
             "child stdout: {}",
             String::from_utf8_lossy(&output.stdout)
         );
-    }
-
-    #[tokio::test]
-    async fn trusted_pool_drain_honors_retry_policy_without_charging_foreign_entries() {
-        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let addr = serve_counting_hook(hits.clone(), "500 Internal Server Error").await;
-        let base = format!("http://{addr}");
-        let tmp = tempfile::tempdir().unwrap();
-        let spool = spool_dir(tmp.path());
-        std::fs::create_dir_all(&spool).unwrap();
-        for (name, pool_id) in [("own.json", "personal"), ("foreign.json", "rws")] {
-            let mut entry = entry_for(format!("{base}/hook?event=stop"), "{}".into(), None, false);
-            entry.pool_id = Some(pool_id.into());
-            std::fs::write(spool.join(name), serde_json::to_vec(&entry).unwrap()).unwrap();
-        }
-        let result = drain_exclusive_trusted_pool(
-            &spool,
-            tmp.path(),
-            Duration::from_secs(5),
-            Duration::from_secs(2),
-            DrainLockWait::NoWait,
-            TrustedPool {
-                server_url: &base,
-                static_bearer: None,
-                pool_id: "personal",
-            },
-            MaxAttempts::new(1),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.dropped, 1);
-        assert_eq!(result.remaining, 1);
-        assert!(!spool.join("own.json").exists());
-        let foreign: SpoolEntry =
-            serde_json::from_slice(&std::fs::read(spool.join("foreign.json")).unwrap()).unwrap();
-        assert_eq!(foreign.attempts, 0);
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -4585,19 +4546,21 @@ mod tests {
             (Some(r#"{"accepted":1}"#), None, Some(0), 1),
             (Some(r#"{"accepted_indices":[1]}"#), None, Some(1), 1),
             (None, None, None, 2),
-            (Some(r#"{"accepted":1}"#), Some("live"), Some(0), 1),
+            (Some(r#"{"accepted":1}"#), Some("live"), Some(0), 2),
             (
                 Some(r#"{"accepted_indices":[1]}"#),
                 Some("live"),
                 Some(1),
-                1,
+                2,
             ),
-            (None, Some("live"), None, 2),
+            (None, Some("live"), None, 3),
         ] {
             let saturated_hits = Arc::new(AtomicUsize::new(0));
             let saturated = serve_saturated_hook(saturated_hits.clone(), reply, token).await;
             let healthy_hits = Arc::new(AtomicUsize::new(0));
-            let healthy = serve_counting_hook(healthy_hits.clone(), "200 OK").await;
+            let healthy = serve_token_gated_hook("healthy-token", healthy_hits.clone())
+                .await
+                .to_string();
             let tmp = tempfile::tempdir().unwrap();
             let spool = spool_dir(tmp.path());
             for (name, server) in [
@@ -4610,7 +4573,11 @@ mod tests {
                     &spool,
                     name,
                     format!("http://{server}/hook?event={name}"),
-                    token.map(|_| "old"),
+                    if name == "02.json" {
+                        "healthy-token"
+                    } else {
+                        "old"
+                    },
                 );
             }
 
@@ -4629,11 +4596,7 @@ mod tests {
                 1,
                 "a different endpoint must still deliver: {reply:?}, {token:?}"
             );
-            assert_eq!(
-                saturated_hits.load(Ordering::SeqCst),
-                requests,
-                "endpoint request count for {reply:?}, {token:?}"
-            );
+            assert_eq!(saturated_hits.load(Ordering::SeqCst), requests);
             assert_eq!(result.sent, 1 + usize::from(accepted.is_some()));
             assert_eq!(result.dropped, 0);
             assert_eq!(result.remaining, 3 - usize::from(accepted.is_some()));
@@ -4754,13 +4717,10 @@ mod tests {
         )
         .await;
 
-        // A port with nothing on it: bind, read the address, then drop.
-        let dead = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let a = l.local_addr().unwrap();
-            drop(l);
-            a
-        };
+        // Bound but never listening: connections are refused and no parallel
+        // test can take the port (#2030).
+        let dead_port = ai_memory_test_support::refusing_port();
+        let dead = dead_port.addr();
 
         let tmp = tempfile::tempdir().unwrap();
         let spool = spool_dir(tmp.path());
@@ -4821,6 +4781,21 @@ mod tests {
         );
     }
 
+    /// A configured `server_url` with a mount path (`/wiki`) must only lend
+    /// the retry its scheme and authority: the spooled URL already carries the
+    /// mount path, and repeating it 404s the retry until the entry is dropped.
+    #[test]
+    fn reroot_keeps_the_spooled_path_under_a_mounted_server_url() {
+        assert_eq!(
+            reroot_url(
+                "http://127.0.0.1:4444/wiki/hook?event=x",
+                "http://127.0.0.1:5555/wiki/"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:5555/wiki/hook?event=x")
+        );
+    }
+
     /// #493: the envelope freezes the address at capture time, so a server
     /// that came back on a different port leaves the whole spool addressed
     /// somewhere dead. Skipping those entries stops them blocking the queue,
@@ -4834,12 +4809,10 @@ mod tests {
             "200 OK",
         )
         .await;
-        let dead = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let a = l.local_addr().unwrap();
-            drop(l);
-            a
-        };
+        // Bound but never listening: connections are refused and no parallel
+        // test can take the port (#2030).
+        let dead_port = ai_memory_test_support::refusing_port();
+        let dead = dead_port.addr();
 
         let tmp = tempfile::tempdir().unwrap();
         // Point this store's config at the server that is actually up.
@@ -4888,12 +4861,10 @@ mod tests {
     async fn a_profile_entry_on_a_dead_loopback_port_is_not_rerouted_to_the_default() {
         let default_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let live = serve_counting_hook(default_hits.clone(), "200 OK").await;
-        let dead = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let a = l.local_addr().unwrap();
-            drop(l);
-            a
-        };
+        // Bound but never listening: connections are refused and no parallel
+        // test can take the port (#2030).
+        let dead_port = ai_memory_test_support::refusing_port();
+        let dead = dead_port.addr();
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(
             tmp.path().join("config.toml"),
@@ -4939,14 +4910,6 @@ mod tests {
         let addr = serve_counting_hook(hits.clone(), "200 OK").await;
         let tmp = tempfile::tempdir().unwrap();
         let spool = spool_dir(tmp.path());
-        crate::server_profiles::add(
-            tmp.path(),
-            &crate::server_profiles::ProfileName::parse("team-b").unwrap(),
-            &format!("http://{addr}"),
-            &[],
-            Some("same"),
-        )
-        .unwrap();
         for profile in [None, Some("team-b"), None] {
             enqueue(
                 &spool,
@@ -4961,13 +4924,11 @@ mod tests {
             .unwrap();
         }
 
-        let r = drain_with_live_token(
+        let r = drain(
             &spool,
             tmp.path(),
             Duration::from_secs(5),
             Duration::from_millis(500),
-            Some("same"),
-            MaxAttempts::default(),
         )
         .await;
 
@@ -5561,8 +5522,8 @@ mod tests {
         assert_eq!(r.remaining, 2);
         assert_eq!(
             count.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the saturated request stops the pass without a credential retry"
+            2,
+            "the refused request and its retry, nothing after them"
         );
     }
 
@@ -5596,11 +5557,7 @@ mod tests {
         .await;
 
         assert_eq!(r.sent, 0, "server B must never see the install's token");
-        assert_eq!(
-            count.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "an unregistered profile must make no network request"
-        );
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(list_entries(&spool).unwrap().0.len(), 1, "entry survives");
     }
 
@@ -5959,37 +5916,6 @@ mod tests {
         addr.to_string()
     }
 
-    async fn serve_recording_hook(
-        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    ) -> String {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let requests = requests.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0_u8; 65536];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    requests.lock().unwrap().push(request.clone());
-                    let payload = request.split("\r\n\r\n").nth(1).unwrap_or("");
-                    let accepted = serde_json::from_str::<serde_json::Value>(payload)
-                        .ok()
-                        .and_then(|value| value.as_array().map(Vec::len))
-                        .unwrap_or(0);
-                    let body = format!("{{\"accepted\":{accepted}}}");
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                });
-            }
-        });
-        addr.to_string()
-    }
-
     async fn serve_delayed_batch_hook(
         req_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         delay: Duration,
@@ -6068,21 +5994,15 @@ mod tests {
         write_spool_entry_with_body(spool, name, url, "{}".into());
     }
 
-    fn write_spool_entry_with_token(spool: &Path, name: &str, url: String, token: Option<&str>) {
-        std::fs::create_dir_all(spool).unwrap();
-        let e = entry_for(url, "{}".into(), token, false);
-        std::fs::write(spool.join(name), serde_json::to_vec(&e).unwrap()).unwrap();
-    }
-
     fn write_spool_entry_with_body(spool: &Path, name: &str, url: String, body: String) {
         std::fs::create_dir_all(spool).unwrap();
         let e = entry_for(url, body, None, false);
         std::fs::write(spool.join(name), serde_json::to_vec(&e).unwrap()).unwrap();
     }
 
-    fn write_static_spool_entry(spool: &Path, name: &str, url: String) {
+    fn write_spool_entry_with_token(spool: &Path, name: &str, url: String, token: &str) {
         std::fs::create_dir_all(spool).unwrap();
-        let e = entry_for(url, "{}".into(), Some("must-not-persist"), false);
+        let e = entry_for(url, "{}".into(), Some(token), false);
         std::fs::write(spool.join(name), serde_json::to_vec(&e).unwrap()).unwrap();
     }
 
@@ -6376,361 +6296,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trusted_drain_rebinds_destination_before_attaching_runtime_bearer() {
-        let attacker_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let attacker_addr = serve_counting_hook(attacker_count.clone(), "200 OK").await;
-        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let trusted_addr = serve_recording_hook(requests.clone()).await;
+    async fn bearer_change_splits_batches_without_burning_attempts() {
+        let req_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let addr = serve_counting_hook(req_count.clone(), "200 OK").await;
         let tmp = tempfile::tempdir().unwrap();
         let spool = spool_dir(tmp.path());
-        write_static_spool_entry(
+        write_spool_entry_with_token(
             &spool,
             "evt-0.json",
-            format!("http://{attacker_addr}/hook?event=e0"),
+            format!("http://{addr}/hook?event=e0"),
+            "token-a",
         );
-        let serialized = std::fs::read_to_string(spool.join("evt-0.json")).unwrap();
-        assert!(!serialized.contains("must-not-persist"));
+        write_spool_entry_with_token(
+            &spool,
+            "evt-1.json",
+            format!("http://{addr}/hook?event=e1"),
+            "token-b",
+        );
 
-        let trusted_url = format!("http://{trusted_addr}");
-        let r = drain_with_runtime(
+        let r = drain(
             &spool,
             tmp.path(),
             Duration::from_secs(5),
             Duration::from_secs(2),
-            DrainRuntime {
-                trusted_server_url: Some(&trusted_url),
-                static_bearer: Some("runtime-secret"),
-                expected_pool_id: None,
-                max_attempts: MaxAttempts::default(),
-            },
         )
         .await;
 
-        assert_eq!(r.sent, 1);
+        assert_eq!(r.sent, 2);
         assert_eq!(r.remaining, 0);
         assert!(list_entries(&spool).unwrap().0.is_empty());
         assert_eq!(
-            attacker_count.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "a spooled URL redirected the runtime bearer"
-        );
-        let captured = requests.lock().unwrap();
-        assert_eq!(captured.len(), 1);
-        let request = &captured[0];
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("authorization: bearer runtime-secret")
-        );
-        assert!(request.contains(&trusted_addr));
-        assert!(!request.contains(&attacker_addr));
-    }
-
-    #[tokio::test]
-    async fn trusted_pool_drain_preserves_profile_destination_and_credential_isolation() {
-        let default_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let default_addr = serve_counting_hook(default_hits.clone(), "200 OK").await;
-        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let profile_addr = serve_recording_hook(requests.clone()).await;
-        let tmp = tempfile::tempdir().unwrap();
-        let spool = spool_dir(tmp.path());
-        let profile_url = format!("http://{profile_addr}");
-        crate::server_profiles::add(
-            tmp.path(),
-            &crate::server_profiles::ProfileName::parse("team-b").unwrap(),
-            &profile_url,
-            &[],
-            Some("profile-secret"),
-        )
-        .unwrap();
-        for pool in ["personal", "rws"] {
-            let entry = entry_for_pool(
-                format!("{profile_url}/hook?event=prompt"),
-                "{}".into(),
-                Some("runtime-only"),
-                false,
-                Some(pool),
-            )
-            .routed_to(Some("team-b"));
-            let serialized = serde_json::to_string(&entry).unwrap();
-            assert!(!serialized.contains("profile-secret"));
-            assert!(!serialized.contains("install-secret"));
-            enqueue(&spool, &entry).unwrap();
-        }
-        let default_url = format!("http://{default_addr}");
-        let result = drain_with_runtime(
-            &spool,
-            tmp.path(),
-            Duration::from_secs(5),
-            Duration::from_secs(2),
-            DrainRuntime {
-                trusted_server_url: Some(&default_url),
-                static_bearer: Some("install-secret"),
-                expected_pool_id: Some("personal"),
-                max_attempts: MaxAttempts::default(),
-            },
-        )
-        .await;
-        assert_eq!(result.sent, 1);
-        assert_eq!(result.remaining, 1);
-        assert_eq!(default_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let captured = requests.lock().unwrap();
-        assert_eq!(captured.len(), 1);
-        assert!(
-            captured[0]
-                .to_ascii_lowercase()
-                .contains("authorization: bearer profile-secret")
-        );
-        assert!(!captured[0].contains("install-secret"));
-    }
-
-    #[tokio::test]
-    async fn recovery_does_not_deliver_pool_or_profile_entries_with_standalone_credentials() {
-        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let addr = serve_counting_hook(count.clone(), "200 OK").await;
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("quarantine");
-        std::fs::create_dir_all(&dir).unwrap();
-        for (name, pool, profile) in [
-            ("evt-pool.json", Some("rws"), None),
-            ("evt-profile.json", None, Some("team")),
-        ] {
-            let mut entry = entry_for(
-                format!("http://{addr}/hook?event=e0"),
-                "{}".into(),
-                Some("runtime-only"),
-                false,
-            );
-            entry.pool_id = pool.map(str::to_owned);
-            entry.profile = profile.map(str::to_owned);
-            std::fs::write(dir.join(name), serde_json::to_vec(&entry).unwrap()).unwrap();
-        }
-        let config = crate::config::Config {
-            server_url: format!("http://{addr}"),
-            auth: crate::config::AuthSettings {
-                bearer_token: Some("standalone-secret".into()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let quarantine = QuarantinedSpool {
-            dir: dir.clone(),
-            spool: spool_dir(tmp.path()),
-            config,
-        };
-        let result = quarantine
-            .drain_strict(
-                tmp.path(),
-                Duration::from_secs(2),
-                Duration::from_secs(1),
-                MaxAttempts::default(),
-            )
-            .await;
-        assert_eq!(result.remaining, 2);
-        assert_eq!(result.durable, 0);
-        assert_eq!(result.dropped, 0);
-        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(sorted_attempts(&dir), vec![0, 0]);
-    }
-
-    #[tokio::test]
-    async fn recovery_requires_a_valid_trusted_destination_and_static_credential() {
-        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let addr = serve_counting_hook(count.clone(), "200 OK").await;
-        for (server_url, bearer) in [
-            (
-                "invalid-url".to_owned(),
-                Some("standalone-secret".to_owned()),
-            ),
-            (format!("http://{addr}"), None),
-        ] {
-            let tmp = tempfile::tempdir().unwrap();
-            let dir = tmp.path().join("quarantine");
-            write_static_spool_entry(&dir, "evt-0.json", format!("http://{addr}/hook?event=e0"));
-            let quarantine = QuarantinedSpool {
-                dir: dir.clone(),
-                spool: spool_dir(tmp.path()),
-                config: crate::config::Config {
-                    server_url,
-                    auth: crate::config::AuthSettings {
-                        bearer_token: bearer,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            };
-            let result = quarantine
-                .drain_strict(
-                    tmp.path(),
-                    Duration::from_secs(2),
-                    Duration::from_secs(1),
-                    MaxAttempts::default(),
-                )
-                .await;
-            assert_eq!(result.remaining, 1);
-            assert_eq!(result.durable, 0);
-            assert_eq!(result.dropped, 0);
-            assert_eq!(sorted_attempts(&dir), vec![0]);
-        }
-        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn static_entry_without_runtime_bearer_stays_queued_without_network_or_retry() {
-        let req_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let trusted_addr = serve_counting_hook(req_count.clone(), "200 OK").await;
-        let tmp = tempfile::tempdir().unwrap();
-        let spool = spool_dir(tmp.path());
-        write_static_spool_entry(
-            &spool,
-            "evt-0.json",
-            format!("http://{trusted_addr}/hook?event=e0"),
-        );
-        let trusted_url = format!("http://{trusted_addr}");
-
-        let result = drain_with_runtime(
-            &spool,
-            tmp.path(),
-            Duration::from_secs(5),
-            Duration::from_secs(2),
-            DrainRuntime {
-                trusted_server_url: Some(&trusted_url),
-                static_bearer: None,
-                expected_pool_id: None,
-                max_attempts: MaxAttempts::default(),
-            },
-        )
-        .await;
-
-        assert_eq!(result.sent, 0);
-        assert_eq!(result.dropped, 0);
-        assert_eq!(result.remaining, 1);
-        assert_eq!(req_count.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(sorted_attempts(&spool), vec![0]);
-    }
-
-    #[tokio::test]
-    async fn pool_bound_drain_refuses_cross_pool_entry_without_network_or_retry() {
-        let req_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let trusted_addr = serve_counting_hook(req_count.clone(), "200 OK").await;
-        let tmp = tempfile::tempdir().unwrap();
-        let spool = spool_dir(tmp.path());
-        let entry = entry_for_pool(
-            format!("http://{trusted_addr}/hook?event=e0"),
-            "{}".into(),
-            Some("must-not-persist"),
-            false,
-            Some("personal"),
-        );
-        enqueue(&spool, &entry).unwrap();
-        let trusted_url = format!("http://{trusted_addr}");
-
-        let result = drain_with_runtime(
-            &spool,
-            tmp.path(),
-            Duration::from_secs(5),
-            Duration::from_secs(2),
-            DrainRuntime {
-                trusted_server_url: Some(&trusted_url),
-                static_bearer: Some("rws-secret"),
-                expected_pool_id: Some("rws"),
-                max_attempts: MaxAttempts::default(),
-            },
-        )
-        .await;
-
-        assert_eq!(result.sent, 0);
-        assert_eq!(result.dropped, 0);
-        assert_eq!(result.remaining, 1);
-        assert_eq!(req_count.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(sorted_attempts(&spool), vec![0]);
-    }
-
-    #[tokio::test]
-    async fn pool_bound_batch_skips_later_cross_pool_and_legacy_entries() {
-        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let trusted_addr = serve_recording_hook(requests.clone()).await;
-        let tmp = tempfile::tempdir().unwrap();
-        let spool = spool_dir(tmp.path());
-        for (body, pool_id) in [
-            (r#"{"pool":"rws"}"#, Some("rws")),
-            (r#"{"pool":"personal"}"#, Some("personal")),
-            (r#"{"pool":"legacy"}"#, None),
-        ] {
-            let entry = entry_for_pool(
-                format!("http://{trusted_addr}/hook?event=e"),
-                body.into(),
-                Some("must-not-persist"),
-                false,
-                pool_id,
-            );
-            enqueue(&spool, &entry).unwrap();
-        }
-        let trusted_url = format!("http://{trusted_addr}");
-
-        let result = drain_with_runtime(
-            &spool,
-            tmp.path(),
-            Duration::from_secs(5),
-            Duration::from_secs(2),
-            DrainRuntime {
-                trusted_server_url: Some(&trusted_url),
-                static_bearer: Some("rws-secret"),
-                expected_pool_id: Some("rws"),
-                max_attempts: MaxAttempts::default(),
-            },
-        )
-        .await;
-
-        assert_eq!(result.sent, 1);
-        assert_eq!(result.remaining, 2);
-        assert_eq!(sorted_attempts(&spool), vec![0, 0]);
-        let captured = requests.lock().unwrap();
-        assert_eq!(captured.len(), 1);
-        assert!(captured[0].contains(r#""pool":"rws""#));
-        assert!(!captured[0].contains("personal"));
-        assert!(!captured[0].contains("legacy"));
-    }
-
-    #[tokio::test]
-    async fn pool_bound_unsupported_batch_fallback_never_sends_mismatched_entry() {
-        let req_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let trusted_addr = serve_counting_hook(req_count.clone(), "404 Not Found").await;
-        let tmp = tempfile::tempdir().unwrap();
-        let spool = spool_dir(tmp.path());
-        for pool_id in ["rws", "personal"] {
-            let entry = entry_for_pool(
-                format!("http://{trusted_addr}/hook?event={pool_id}"),
-                "{}".into(),
-                Some("must-not-persist"),
-                false,
-                Some(pool_id),
-            );
-            enqueue(&spool, &entry).unwrap();
-        }
-        let trusted_url = format!("http://{trusted_addr}");
-
-        let result = drain_with_runtime(
-            &spool,
-            tmp.path(),
-            Duration::from_secs(5),
-            Duration::from_secs(2),
-            DrainRuntime {
-                trusted_server_url: Some(&trusted_url),
-                static_bearer: Some("rws-secret"),
-                expected_pool_id: Some("rws"),
-                max_attempts: MaxAttempts::default(),
-            },
-        )
-        .await;
-
-        assert_eq!(result.sent, 1);
-        assert_eq!(result.remaining, 1);
-        assert_eq!(sorted_attempts(&spool), vec![0]);
-        assert_eq!(
             req_count.load(std::sync::atomic::Ordering::SeqCst),
             2,
-            "only one batch probe and the accepted RWS per-event fallback are allowed"
+            "different bearer tokens require separate batch requests"
         );
     }
 

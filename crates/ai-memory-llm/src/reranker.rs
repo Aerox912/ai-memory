@@ -74,14 +74,14 @@ pub trait Reranker: Send + Sync {
 /// Per-candidate snippet budget in the rerank prompt. Enough to judge
 /// relevance, small enough that 30 candidates stay well inside a
 /// single request.
-const SNIPPET_BUDGET_BYTES: usize = 600;
+pub(crate) const SNIPPET_BUDGET_BYTES: usize = 600;
 /// Title budget in the rerank prompt.
-const TITLE_BUDGET_BYTES: usize = 200;
+pub(crate) const TITLE_BUDGET_BYTES: usize = 200;
 /// Query budget in the rerank prompt.
-const QUERY_BUDGET_BYTES: usize = 1_000;
+pub(crate) const QUERY_BUDGET_BYTES: usize = 1_000;
 const ELLIPSIS_BYTES: usize = "…".len();
 
-fn truncate_prompt_value(value: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_prompt_value(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
         return value.to_owned();
     }
@@ -237,6 +237,7 @@ pub const RERANK_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct RerankStage {
     reranker: Arc<dyn Reranker>,
     gate: Arc<Semaphore>,
+    timeout: Duration,
 }
 
 impl RerankStage {
@@ -246,7 +247,25 @@ impl RerankStage {
         Self {
             reranker,
             gate: Arc::new(Semaphore::new(RERANK_MAX_IN_FLIGHT)),
+            timeout: RERANK_TIMEOUT,
         }
+    }
+
+    /// Replace the per-call wall-clock budget ([`RERANK_TIMEOUT`] by
+    /// default). Free-tier hosted providers can spend most of the default
+    /// budget on a single slow 503 before a fallback candidate answers.
+    ///
+    /// Example: `RerankStage::new(reranker).with_timeout(Duration::from_secs(60))`.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// The per-call wall-clock budget every search surface applies.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     /// The wrapped reranker.
@@ -680,7 +699,13 @@ mod tests {
         assert_eq!(input["candidates"][0]["title"], candidates[0].title);
         assert_eq!(input["candidates"][0]["text"], candidates[0].snippet);
         assert_eq!(
-            provider.operation_id.lock().unwrap().unwrap().workload(),
+            provider
+                .operation_id
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .workload(),
             LlmWorkload::Rerank
         );
     }
