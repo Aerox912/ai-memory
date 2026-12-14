@@ -3,8 +3,9 @@ name: CodeQL
 # Advanced setup in place of GitHub's default setup, for one reason: the
 # results pass through .github/codeql/filter_test_alerts.py before upload, so
 # the name-based Rust queries stop re-opening alerts on synthetic test
-# fixtures. Languages, triggers and the weekly schedule match what default
-# setup ran. Rust runs the same code-scanning suite through the CLI so the
+# fixtures. Swift analysis is local because it requires a compilation step.
+# The four build-free languages retain the existing triggers and schedule.
+# Rust runs the same code-scanning suite through the CLI so the
 # repository's local model pack is loaded explicitly.
 
 on:
@@ -38,7 +39,6 @@ jobs:
           - { language: javascript-typescript, build-mode: none, os: ubuntu-latest }
           - { language: python, build-mode: none, os: ubuntu-latest }
           - { language: rust, build-mode: none, os: ubuntu-latest }
-          - { language: swift, build-mode: manual, os: macos-latest }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,9 +48,6 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
-      - name: Build the macOS companion
-        if: matrix.language == 'swift'
-        run: swift build --package-path companions/ai-memory-macos
       - id: analyze
         uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
         with:
