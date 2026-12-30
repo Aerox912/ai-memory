@@ -698,6 +698,16 @@ fn docker_compose_templates_do_not_track_latest() {
         .find_map(|line| line.strip_prefix("version = \""))
         .and_then(|rest| rest.strip_suffix('"'))
         .expect("workspace Cargo.toml has a version line");
+    let image_version = match workspace_version.split_once("-aerox.") {
+        Some((canonical, serial))
+            if !canonical.is_empty()
+                && !serial.is_empty()
+                && serial.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            canonical
+        }
+        _ => workspace_version,
+    };
     let release = read_repo("bin/release");
     for file in [
         "docker/docker-compose.prod.yml.example",
@@ -726,11 +736,16 @@ fn docker_compose_templates_do_not_track_latest() {
                 !trimmed.ends_with(":latest"),
                 "{file} tracks a mutable ai-memory tag: {trimmed}"
             );
-            // The pinned tag must be the version the workspace ships, so
-            // the template does not drift from Cargo.toml between releases.
+            // No Aerox Docker image was published, so these upstream templates
+            // keep the canonical release tag.
+            assert_eq!(
+                trimmed,
+                format!("image: akitaonrails/ai-memory:{image_version}"),
+                "{file} uses an unexpected image name/tag: {trimmed}"
+            );
             assert!(
-                trimmed.ends_with(&format!(":{workspace_version}")),
-                "{file} pins a tag that is not the workspace version: {trimmed}"
+                trimmed.ends_with(&format!(":{image_version}")),
+                "{file} pins a tag that is not the canonical release: {trimmed}"
             );
         }
     }
@@ -2320,10 +2335,8 @@ fn all_repo_workflows() -> Vec<(String, String)> {
 
 #[test]
 fn workflow_checkouts_do_not_store_the_job_token() {
-    let problems = stored_checkout_tokens(
-        &all_repo_workflows(),
-        JOBS_PUSHING_WITH_THE_CHECKOUT_TOKEN,
-    );
+    let problems =
+        stored_checkout_tokens(&all_repo_workflows(), JOBS_PUSHING_WITH_THE_CHECKOUT_TOKEN);
     assert!(
         problems.is_empty(),
         "set `persist-credentials: false`, or allowlist a job that pushes with the \
