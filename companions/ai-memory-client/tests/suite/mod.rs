@@ -364,12 +364,17 @@ fn shared_sanitizer_vectors_hold() {
         "../../../../tests/fixtures/sanitizer_vectors.json"
     ))
     .unwrap();
+    // An entry may be an array of parts joined at run time, so a registry
+    // token shape never sits in the fixture as one credential-shaped literal.
     let strings = |key: &str| -> Vec<String> {
         vectors[key]
             .as_array()
             .unwrap()
             .iter()
-            .map(|value| value.as_str().unwrap().to_string())
+            .map(|value| match value.as_array() {
+                Some(parts) => parts.iter().map(|part| part.as_str().unwrap()).collect(),
+                None => value.as_str().unwrap().to_string(),
+            })
             .collect()
     };
     for secret in strings("credentials") {
@@ -408,6 +413,35 @@ fn shared_sanitizer_vectors_hold() {
     }
     for text in strings("unchanged") {
         assert_eq!(sanitize_external_text(&text), text);
+    }
+}
+
+/// The auth-word names mirror the server's `auth_header` rule with a flat
+/// character class, and `regex` is backtracking-free: an adversarial hyphen
+/// run still redacts the secret after it and leaves a harmless header alone.
+#[test]
+fn auth_word_names_handle_adversarial_hyphen_runs() {
+    let long_name = format!("X{}", "-a".repeat(4_000));
+    let secret = "F".repeat(40);
+    let matching = format!("{long_name}-auth-token: {secret}");
+    let out = sanitize_external_text(&matching);
+    assert!(out.contains("[REDACTED") && !out.contains(&secret), "{out}");
+    let harmless = format!("{long_name}-harmless: {secret}");
+    assert_eq!(sanitize_external_text(&harmless), harmless);
+}
+
+/// The relay and importer refuse a request URL the scrub would change, so
+/// their `ingest_key=<sha256>` idempotency hash must stay as written while
+/// an uppercase `*_KEY` assignment and a lowercase `*_token` are redacted.
+#[test]
+fn env_style_key_names_spare_the_ingest_key_query_parameter() {
+    let hash = "0123456789abcdef".repeat(4);
+    let url = format!("http://127.0.0.1:49374/hook?event=Stop&agent=codex&ingest_key={hash}");
+    assert!(reject_sensitive(&json!(url)).is_ok());
+    assert_eq!(sanitize_external_text(&url), url);
+    for secret in [format!("INGEST_KEY={hash}"), format!("ingest_token={hash}")] {
+        assert!(reject_sensitive(&json!(secret)).is_err(), "{secret}");
+        assert!(!sanitize_external_text(&secret).contains(&hash), "{secret}");
     }
 }
 
@@ -461,4 +495,187 @@ fn a_key_glued_onto_a_word_by_a_stripped_character_is_still_redacted() {
             "credential must be redacted: {input:?} -> {out:?}"
         );
     }
+}
+
+/// Overlapping credential and bearer rules must merge spans before rewriting so
+/// inner matches never inject `[` and leave outer prefix/suffix fragments in
+/// clear, and one-layer JSON string escapes (`\u0069`, `\u200b`) must not hide
+/// a credential or let an earlier `Bearer` swallow a later one
+/// (GHSA-m7mm-crc8-ffcq).
+#[test]
+fn overlapping_credential_and_bearer_rules_leave_no_clear_fragment() {
+    let z19 = "Z".repeat(19);
+    let a20 = "A".repeat(20);
+    let z42 = "Z".repeat(42);
+
+    // 1. `sk-…` embedded inside an `aim_…` key.
+    let aim_with_sk = format!("wordaim_{z19}_sk-{a20}");
+    let out = sanitize_external_text(&aim_with_sk);
+    assert_eq!(out, "word[REDACTED CREDENTIAL]");
+    assert!(!out.contains(&z19) && !out.contains(&a20) && !out.contains("aim_"));
+    assert_eq!(sanitize_external_text(&out), out);
+
+    // 2. `aim_…` inside a `Bearer` token with a `.YYYYYYY` suffix.
+    let bearer_aim = format!("Authorization: Bearer aim_{z42}A.YYYYYYY");
+    let out = sanitize_external_text(&bearer_aim);
+    assert_eq!(out, "Authorization: Bearer [REDACTED CREDENTIAL]");
+    assert!(!out.contains(&z42) && !out.contains("YYYYYYY") && !out.contains("aim_"));
+    assert_eq!(sanitize_external_text(&out), out);
+
+    // 3. One-layer JSON-escaped prefix (`a\u0069m_…`).
+    let escaped_aim = format!(r#""a\u0069m_{z42}A""#);
+    let out = sanitize_external_text(&escaped_aim);
+    assert_eq!(out, r#""[REDACTED CREDENTIAL]""#);
+    assert!(!out.contains(&z42));
+    assert_eq!(sanitize_external_text(&out), out);
+
+    // 4. JSON string escaping both an invisible boundary (`\u200b`) and a
+    // prefix letter (`\u0069`).
+    let escaped_bearer = format!(r#""Bearer ABCDEFGH\u200bBearer a\u0069m_{z42}A=YYYYYYY""#);
+    let out = sanitize_external_text(&escaped_bearer);
+    assert!(
+        !out.contains("ABCDEFGH")
+            && !out.contains(&z42)
+            && !out.contains("YYYYYYY")
+            && !out.contains(r"a\u0069m_"),
+        "{escaped_bearer} -> {out}"
+    );
+    assert!(
+        serde_json::from_str::<Value>(&out).is_ok(),
+        "redaction must preserve valid JSON: {out}"
+    );
+    assert_eq!(sanitize_external_text(&out), out);
+
+    // Controls: Bearer-only emits `[REDACTED]`, and benign text stays unchanged.
+    let bearer_only = sanitize_external_text("Authorization: Bearer abcdefghijklmnop");
+    assert_eq!(bearer_only, "Authorization: Bearer [REDACTED]");
+    assert_eq!(sanitize_external_text(&bearer_only), bearer_only);
+
+    let benign = "wordaim_short and ordinary prose";
+    assert_eq!(sanitize_external_text(benign), benign);
+}
+
+#[test]
+fn scrubs_gitlab_npm_and_pypi_tokens_and_leaves_lookalikes_alone() {
+    let gl_tail = "FAKEfake0123456789ab";
+    for prefix in [
+        "glpat", "gldt", "glrt", "glrtr", "glcbt", "glptt", "glft", "glwt", "gloas", "glsoat",
+        "glagent", "glffct",
+    ] {
+        let raw = format!("--token {prefix}-{gl_tail}");
+        assert_eq!(
+            sanitize_external_text(&raw),
+            "--token [REDACTED CREDENTIAL]",
+            "{raw}"
+        );
+        let routable = format!("--token {prefix}-{gl_tail}.01.1a2b3c4d5");
+        assert_eq!(
+            sanitize_external_text(&routable),
+            "--token [REDACTED CREDENTIAL]",
+            "{routable}"
+        );
+    }
+
+    let glpat = format!("{}-{gl_tail}", "glpat");
+    let glpat_routable = format!("{glpat}.01.1a2b3c4d5");
+    let npm_tok = format!("{}_{}", "npm", "FAKEfake0123456789abcdefghijklmnopqr");
+    let pypi_tok = format!(
+        "{}-{}{}",
+        "pypi", "AgEIcHlwaS5vcmc", "FAKEfake0123456789FAKEfake0123456789abcdefghij"
+    );
+    let testpypi_tok = format!(
+        "{}-{}{}",
+        "pypi", "AgENdGVzdC5weXBpLm9yZw", "FAKEfake0123456789FAKEfake0123456789"
+    );
+
+    for (raw, expected) in [
+        (
+            format!("Private-Token: {glpat_routable}"),
+            "Private-Token: [REDACTED CREDENTIAL]",
+        ),
+        (
+            format!("Used {glpat} in CI."),
+            "Used [REDACTED CREDENTIAL] in CI.",
+        ),
+        (
+            format!("Used {glpat_routable}."),
+            "Used [REDACTED CREDENTIAL].",
+        ),
+        (
+            format!("npm token revoke {npm_tok}"),
+            "npm token revoke [REDACTED CREDENTIAL]",
+        ),
+        (
+            format!("uv publish --token {pypi_tok}"),
+            "uv publish --token [REDACTED CREDENTIAL]",
+        ),
+        (
+            format!("poetry config pypi-token.testpypi {testpypi_tok}"),
+            "poetry config pypi-token.testpypi [REDACTED CREDENTIAL]",
+        ),
+    ] {
+        assert_eq!(sanitize_external_text(&raw), expected, "{raw}");
+        assert!(reject_sensitive(&json!(raw)).is_err(), "{raw}");
+    }
+
+    let short_glpat = format!("replace {}-xxxx with your token", "glpat");
+    let glimt_slug = format!(
+        "https://example.com/sport/bodo-{}-{}",
+        "glimt", "wins-the-champions-league-final"
+    );
+    for control in [
+        short_glpat.as_str(),
+        glimt_slug.as_str(),
+        "npm_config_cache=/home/user/.npm npm_lifecycle_event=build",
+        "uses: pypa/gh-action-pypi-publish@release/v1",
+        "docs/pypi-trusted-publishing-with-github-actions-and-oidc-tokens.md",
+    ] {
+        assert_eq!(sanitize_external_text(control), control, "{control}");
+        assert!(reject_sensitive(&json!(control)).is_ok(), "{control}");
+    }
+}
+
+/// A redacted JSON fragment at the end of a value used to change again on a
+/// second scrub, so `check_body` refused what the scrub had just produced and
+/// the relay and importer rejected the whole input file.
+#[test]
+fn a_scrubbed_body_always_passes_the_delivery_check() {
+    for text in [
+        r#"{"password":"hunter2hunter2"}"#,
+        r#"cfg {"db_password":"hunter2hunter2"}"#,
+        r#"{"a":{"clientSecret":"hunter2hunter2"}}"#,
+        "export DB_PASSWORD='hunter2hunter2'; next",
+    ] {
+        let mut body = json!({"session_id": "s", "cwd": "/w", "prompt": text});
+        assert!(check_body(&body).is_err(), "raw body must be refused");
+        sanitize_external_value(&mut body).unwrap();
+        check_body(&body).unwrap();
+        assert!(!body.to_string().contains("hunter2"), "{body}");
+        assert_eq!(body["session_id"], "s");
+    }
+}
+
+/// Outputs recorded from the 3.7.5 binary. The relay hashes this function's
+/// result to recognize a body that release recorded, so it must not follow
+/// later rule changes.
+#[test]
+fn the_3_7_5_scrub_reproduces_what_that_release_recorded() {
+    let url = ["postgres", "://app:pw12345@db/app"].concat();
+    for (raw, recorded) in [
+        ("DB_PASSWORD=hunter2hunter2", "DB_PASSWORD=hunter2hunter2"),
+        (url.as_str(), url.as_str()),
+        ("password=hunter2hunter2 ok", "password=[REDACTED] ok"),
+        ("Bearer abcdefghijklmnop", "Bearer [REDACTED]"),
+        ("which test fails?", "which test fails?"),
+    ] {
+        assert_eq!(
+            sanitize_as_v3_7_5(&json!({"prompt": raw})).unwrap(),
+            json!({"prompt": recorded})
+        );
+    }
+    // The current rules redact the first two; that gap is why this exists.
+    for raw in ["DB_PASSWORD=hunter2hunter2", url.as_str()] {
+        assert_ne!(sanitize_external_text(raw), raw);
+    }
+    assert!(sanitize_as_v3_7_5(&json!({"Bearer abcdefghijklmnop": 1})).is_none());
 }

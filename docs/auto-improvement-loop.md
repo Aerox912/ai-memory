@@ -23,7 +23,12 @@ What that means for you:
 - **Shared / team server**: set `[auto_improve] require_approval =
   true`. On a server several people trust, an LLM should not
   auto-apply edits nobody reviewed. Proposals then wait in
-  `_pending/` until a human approves each one.
+  `_pending/` until a human approves each one. If only part of the wiki
+  needs that protection, `require_approval_prefixes` (for example
+  `["_rules/"]`) holds just the proposals under the configured prefixes
+  while the rest of each run is auto-approved. Both keys cover
+  auto-improve proposals only: ordinary consolidation writes a page of kind
+  `rule` to `_rules/` through its own path, without review.
 - **Cost**: one bounded LLM call per completed session that passes the
   preflight filters (minimum observations/duration); prompt and output
   sizes are capped in `[auto_improve]`.
@@ -47,6 +52,14 @@ the audit trail and advances past the session instead of retrying the same
 infeasible configuration. After raising the input budget, rerun with an
 explicit session ID to review that session again.
 
+If the provider ends a review with `finish_reason=length`, check the
+output limit. Some models spend part of it on reasoning before producing
+the proposal JSON. Set `[auto_improve] max_output_tokens` on the server
+and restart it to change the limit for scheduled, CLI and MCP session
+reviews. The default is 16,000 tokens. Choose a positive value that fits
+the model's context window alongside the input. A higher limit can
+increase latency and cost, and a model that loops may still truncate.
+
 The rest of this page is the original design research plus
 implementation notes, kept for depth.
 
@@ -58,7 +71,8 @@ implementation notes, kept for depth.
 > targeted runs and catch-up. Both paths record validated proposals in the
 > pending-writes audit trail and auto-approve them through the normal wiki write
 > path by default. Admins can set `[auto_improve] require_approval = true` for
-> manual review.
+> manual review, or `require_approval_prefixes` to hold only the proposals
+> under a set of path prefixes.
 
 ## Executive Summary
 
@@ -236,7 +250,13 @@ The shipped feature is an audit-first learning reviewer:
 Auto-approval is the default, but it still records staged proposals and applies
 them through the same approval path. Admins who want a human queue set
 `[auto_improve] require_approval = true`; admins who want no automatic review set
-`[auto_improve.scheduler] enabled = false`.
+`[auto_improve.scheduler] enabled = false`. Admins who want to protect only a
+subset of the wiki set `require_approval_prefixes` (for example
+`["_rules/"]`): proposals whose stored target path starts with a configured
+prefix stay pending while the rest of the same run is auto-approved. `require_approval = true`
+still holds every proposal; the decision reads the stored target path, never
+the path the model claimed, and an unreadable stored detail is held, not
+approved.
 
 High-impact targets can also be guarded by an operator-supplied executable eval
 gate. `[auto_improve.eval]` defaults to disabled; when enabled, proposals whose
@@ -402,10 +422,12 @@ The exact names can change, but the shape should be explicit and conservative:
 ```toml
 [auto_improve]
 require_approval = false      # true leaves proposals pending for manual review
+# require_approval_prefixes = ["_rules/"]  # holds only the matching proposals
 min_observations = 8
 min_session_duration_secs = 120
 min_confidence = 0.75
 max_input_tokens = 24000
+max_output_tokens = 16000
 max_proposals_per_run = 5
 max_patchable_pages = 8
 patchable_page_prefixes = ["_rules/", "procedures/"]
@@ -484,7 +506,9 @@ reviewer and the cross-session experience pass both follow it.
 
 `[auto_improve.scheduler]` controls whether and how often the server launches
 background review. `[auto_improve] require_approval` controls whether validated
-proposals are applied automatically or left pending. They intentionally do not
+proposals are applied automatically or left pending. `require_approval_prefixes`
+refines that policy: when the global switch is off, only proposals whose stored
+target path starts with one of the prefixes are held. They intentionally do not
 imply each other.
 
 `max_rejection_context` and `rejection_context_days` bound the persistent
@@ -544,7 +568,7 @@ them by default through the wiki mutation path. With `require_approval = true`,
 | `memory_auto_improve` | Manually review the newest completed session with no persisted auto-improvement run, or explicitly rerun a named session, and apply or stage validated proposals through the same path. An empty run records a preflight skip so the next implicit call advances. |
 | `ai-memory curator` | Rule-based, report-only maintenance review. |
 | `ai-memory curator --stage` | Stage exactly one curator report page for pending-writes approval. |
-| `ai-memory pending-writes list` | Show staged wiki changes. |
+| `ai-memory pending-writes list` | Show staged wiki changes in one workspace and project; an empty answer names the scope it read. |
 | `ai-memory pending-writes diff <id>` | Show markdown diff. |
 | `ai-memory pending-writes approve <id>` | Apply through the normal wiki mutation path. |
 | `ai-memory pending-writes reject <id>` | Discard proposal with audit trail. |
@@ -630,8 +654,9 @@ can notice already exists, and therefore what it may redundantly re-propose:
   proposals stay limited to `_rules/` and `procedures/` either way.
 - **The "recent pages" list is recency-ordered, one line per page** (path,
   title, kind, updated_at), drawn from the project briefing. With
-  `include_global_titles` on, a second list of the same shape carries up to 100
-  pages from the reserved `_global` scope. Because it is a flat
+  `include_global_titles` on, a second list of the same shape carries the 100
+  most recently updated pages of the reserved `_global` scope, `sessions/`
+  pages left out before the cut. Because it is a flat
   bounded list, a project with many pages only shows the reviewer the most
   recently updated ones. To keep those slots for durable knowledge, the
   auto-improve reviewer excludes `sessions/` pages from *its* recent-page context

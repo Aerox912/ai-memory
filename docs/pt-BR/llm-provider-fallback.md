@@ -40,9 +40,12 @@ Quando uma tarefa não possui perfil, ela compartilha a mesma instância de prov
 cadeia de fallback. O perfil de uma tarefa substitui essa cadeia por seu próprio primário e seus
 fallbacks ordenados; fallbacks globais não são anexados. Perfis de tarefas funcionam quando
 o provedor global não está definido, sem habilitar outras tarefas. Configurações existentes de timeout,
-compatibilidade, cabeçalhos e raciocínio se aplicam globalmente, assim como
+compatibilidade e raciocínio se aplicam globalmente, assim como
 `llm_quota_cooldown_secs` (veja
-[Exaustão de crédito e cota](#exaustão-de-crédito-e-cota)).
+[Exaustão de crédito e cota](#exaustão-de-crédito-e-cota)). `llm_headers`
+também se aplica a todos os candidatos, e um primário ou fallback de tarefa pode
+aplicar seus próprios `headers` por cima (veja
+[Cabeçalhos por candidato](#cabeçalhos-por-candidato)).
 
 Campos escalares possuem formas aninhadas de variáveis de ambiente, como
 `AI_MEMORY_LLM__BOOTSTRAP__PROVIDER` e `AI_MEMORY_LLM__BOOTSTRAP__MODEL`.
@@ -75,7 +78,8 @@ O texto a seguir descreve a cadeia global de fallback original.
 - Tentar novamente falhas determinísticas, como autenticação, requisições inválidas,
   esquema incompatível ou respostas malformadas.
 - Alterar embeddings, latência de hook, comportamento de wiki/armazenamento ou esquemas MCP na
-  primeira implementação.
+  primeira implementação. Depois, os embeddings ganharam chaves de API reserva para o
+  mesmo provedor; veja [Fallback de chave de API dos embeddings](#fallback-de-chave-de-api-dos-embeddings).
 
 ## Formato de configuração
 
@@ -111,6 +115,48 @@ serviço), e não exportada em todo shell.
 
 O primário executa primeiro e, em seguida, os fallbacks na ordem de declaração. Perfis
 de fallback não possuem atalho por variável de ambiente.
+
+### Cabeçalhos por candidato
+
+`llm_headers` vai para todos os candidatos. Uma entrada de fallback, um primário
+de tarefa (`[llm.<task>]`) e um fallback de tarefa podem definir `headers`, uma
+lista no mesmo formato `Nome: Valor` ou `Nome=Valor`, enviada só por aquele
+candidato. A lista da entrada é aplicada por cima de `llm_headers`: um cabeçalho
+presente nas duas fica com o valor da entrada, e os nomes são comparados sem
+diferenciar maiúsculas, então exatamente um valor vai na requisição. Entradas
+sem `headers` mantêm `llm_headers` como está. Uma lista pode acrescentar ou
+substituir um cabeçalho, mas não removê-lo: numa cadeia que também tem um
+fallback `openai`, um `anthropic-workspace-id` em `llm_headers` chega também a
+esse fallback. Deixe cabeçalhos específicos de um provedor em `llm_headers` só
+quando todos os candidatos os aceitam.
+
+Isso atende chaves que precisam de um valor de cabeçalho diferente por chave.
+Uma chave da Anthropic que pertence a uma service account restrita a um
+workspace é recusada sem o cabeçalho `anthropic-workspace-id`, e um workspace id
+de outra organização é recusado como não encontrado, então um único valor
+global não serve duas dessas chaves:
+
+```toml
+llm_provider = "anthropic"
+llm_model = "claude-haiku-4-5"
+llm_headers = ["anthropic-workspace-id: wrkspc_PRIMARY"]
+
+[[llm_fallbacks]]
+provider = "anthropic"
+model = "claude-haiku-4-5"
+api_key_env = "SECOND_ANTHROPIC_KEY"
+headers = ["anthropic-workspace-id: wrkspc_SECOND"]
+```
+
+Cada lista é validada no carregamento como `llm_headers`, inclusive contra os
+cabeçalhos que o próprio ai-memory define (`authorization`, `x-api-key`,
+`anthropic-version`, ...), e um erro nomeia a lista
+(`llm_fallbacks[0].headers entry 1`) sem repetir a entrada. Os valores nunca
+aparecem em logs, status ou health. Ao contrário de `llm_headers`, que pode vir
+de `AI_MEMORY_LLM_HEADERS`, essas listas vivem só no `config.toml`, então mantenha
+esse arquivo privado se algum valor for uma credencial. O módulo NixOS as recusa
+em `settings` pelo mesmo motivo que recusa `llm_headers`: esse arquivo vai para o
+Nix store, legível por todos.
 
 ## Fronteira de implementação
 
@@ -163,7 +209,7 @@ entrada da cadeia. Duas entradas com o mesmo provedor e modelo, mas credenciais 
 portanto, alternam de forma independente. Um erro transitório abre apenas o circuito daquela
 entrada. O tempo de espera (cooldown) padrão é de 30 segundos; um cabeçalho `Retry-After` em delta de segundos
 ou detalhe de resposta `RetryInfo.retryDelay` do Google o estende, limitado a
-uma hora. Outros candidatos continuam elegíveis. Uma resposta bem-sucedida fecha o
+uma hora. Se requisições sobrepostas falharem, o circuito mantém o prazo mais tardio. Outros candidatos continuam elegíveis. Uma resposta bem-sucedida fecha o
 circuito daquele candidato. Reiniciar o servidor limpa os circuitos. A implementação
 não usa estado de circuito durável nem prazo de requisição forçado separado.
 
@@ -172,6 +218,12 @@ contendo rótulos de provedor/modelo e classes de erro, nunca corpos de resposta
 ou segredos. Um candidato ignorado porque seu circuito está aberto aparece como
 `provider/model: skipped (circuit open: quota-exhausted)` (ou `transient`), de
 modo que o erro diz por que um candidato não foi tentado.
+
+Quando todos os candidatos falham na camada de transporte HTTP ou permanecem em um
+circuito aberto por essa falha, a fila durável de SessionEnd usa o mesmo recuo
+delimitado de indisponibilidade e recuperação passiva de um provedor direto
+inacessível. A cadeia continua retornando imediatamente para chamadores que não
+usam a fila durável.
 
 ## Exaustão de crédito e cota
 
@@ -213,10 +265,7 @@ desativada da Anthropic.
 
 Os laços de nova tentativa da consolidação e do bootstrap não reenviam um erro
 de cota esgotada dois segundos depois, mesmo quando ele chega como um `429`,
-porque ele não é transitório. A fila de consolidação do SessionEnd mantém esse
-trabalho em seu backoff delimitado em vez de marcá-lo como terminal: uma
-recarga ou reinício de cota pode resolvê-lo dentro dessa janela, como sempre
-pôde para um `429`.
+porque ele não é transitório.
 
 Uma falha de cota abre o circuito do candidato por `llm_quota_cooldown_secs`
 (padrão 900, faixa aceita de 30 a 86400, env
@@ -227,7 +276,26 @@ a janela está aberta não a encurta nem muda seu motivo. O candidato não receb
 tráfego enquanto seu circuito está aberto. A primeira chamada real após a
 janela o tenta de novo: se ele responder, volta a assumir e seu circuito fecha;
 se ainda estiver esgotado, essa chamada custa uma requisição rejeitada e a
-janela recomeça. Nada sonda em segundo plano, e um reinício limpa o estado.
+janela recomeça. Nada sonda em segundo plano. Uma reinicialização limpa os circuitos individuais dos candidatos.
+
+Para a consolidação enfileirada de SessionEnd e de pontos de verificação, uma falha
+direta de faturamento ou uma cadeia totalmente esgotada por cota pausa a coleta de
+tarefas para aquela rota de consolidação. O servidor persiste a pausa em seu diretório
+de dados. Tarefas novas e existentes permanecem enfileiradas sem gastar tentativas, e as
+páginas heurísticas existentes continuam disponíveis. Um fallback funcional conclui a
+tarefa sem pausar a fila.
+
+Enquanto o servidor está em execução, o worker retoma a partir da tarefa vencida mais
+antiga assim que o primeiro candidato se torna elegível. Após uma reinicialização, o
+worker aguarda o prazo mais recente conhecido da rota para respeitar a dica de espera de
+cada provedor depois que os circuitos individuais foram limpos, o que pode atrasar um
+candidato anterior até o prazo mais tardio. Um sucesso real da fila limpa a pausa.
+
+Alterar a rota de consolidação ao reiniciar também permite que o worker retome.
+Substituir uma credencial sob o mesmo nome pode manter a pausa ativa até seu prazo. Se a
+rota continuar esgotada quando o trabalho retomar, o worker pausa novamente e desconta
+apenas a tentativa efetiva daquela tarefa em seu limite de tentativas. A recuperação
+sempre usa uma tarefa real da fila.
 
 Exemplo, Anthropic como primário com a OpenAI assumindo quando o saldo da
 Anthropic acaba:
@@ -245,6 +313,50 @@ api_key_env = "OPENAI_API_KEY"
 
 `ANTHROPIC_API_KEY` e `OPENAI_API_KEY` precisam estar ambos no ambiente do
 servidor.
+
+## Fallback de chave de API dos embeddings
+
+Issue: #2746
+
+O embedder não tem cadeia de provedores: um vetor só é comparável com vetores
+do mesmo provedor, modelo e dimensão, então trocar de modelo durante uma
+falha dividiria o índice. O que ele pode fazer é trocar de chave.
+`embedding_fallback_api_key_envs` lista variáveis de ambiente com chaves de API
+reserva para o provedor de embeddings configurado:
+
+```toml
+embedding_provider = "gemini"
+embedding_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+```
+
+`build_embedder_with_key_fallbacks` monta um embedder por chave com as mesmas
+configurações, mudando só a chave, e os envolve em `EmbeddingKeyFallback`. A
+chave do próprio provedor (aqui `GEMINI_API_KEY`) vem primeiro, depois a lista
+na ordem. Toda chave mantém a identidade gravada `(provider, model, dim)`, então
+nenhuma página é reprocessada.
+
+Uma chave só é posta de lado quando a falha é daquela chave:
+
+| Falha | Próxima chave? |
+| --- | --- |
+| crédito ou cota esgotados, qualquer status (`LlmError::is_quota_exhausted`, mesmos marcadores acima) | Sim, por `llm_quota_cooldown_secs`, ou pelo prazo de reset do provedor quando ele for maior, limitado a uma hora, a menos que a própria pausa seja mais longa |
+| limite de taxa `429` | Sim, pelo prazo sugerido ou 30 segundos, no máximo uma hora |
+| `400`, `401` ou `403` simples, `5xx`, erros de transporte | Não, o erro volta na hora |
+
+Um `401` simples mantém a regra acima: é uma chave a corrigir, não a contornar.
+Falhas sobrepostas na mesma chave mantêm o prazo mais tardio da pausa. Quando a
+pausa termina, a próxima chamada real testa a chave de novo, então uma primária
+recarregada volta a responder sem reiniciar. Quando todas as chaves estão em
+pausa, a chamada testa a primária e devolve o erro dela. Reiniciar limpa as
+pausas.
+
+Cada nome é lido uma vez do retrato do ambiente que `Config::load` tira. Uma
+variável ausente ou vazia interrompe o `ai-memory serve` ao montar o embedder,
+nomeando a variável. Uma lista não vazia é recusada para `local` e `copilot`,
+que não usam chave de API, e também quando `embedding_provider` não está
+definido, porque o padrão local sem chave rodaria e ignoraria as chaves. A lista fica no `config.toml`, como as outras listas de
+fallback. O log do servidor identifica uma chave só pela posição, nunca pelo
+valor.
 
 ## Relatório de integridade
 

@@ -32,6 +32,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
         .with_store_reader(store.reader.clone());
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -42,6 +43,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -152,6 +154,7 @@ async fn seed_session(
             cwd: Some(cwd.into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -181,7 +184,7 @@ async fn seed_session(
     store.writer.end_session(sid, None).await.unwrap();
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_session_id: Some(sid),
@@ -193,7 +196,7 @@ async fn seed_session(
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
     assert!(
@@ -596,6 +599,7 @@ async fn move_session_pending_job_or_open_session_needs_force() {
         ))
         .await
         .unwrap();
+    store.writer.end_session(sid, None).await.unwrap();
     assert!(
         store
             .writer
@@ -654,6 +658,7 @@ async fn move_session_pending_job_or_open_session_needs_force() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -772,6 +777,7 @@ async fn move_session_batch_stops_at_first_error_and_reports_progress() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1123,6 +1129,7 @@ async fn move_session_rehome_of_open_session_needs_no_force() {
             cwd: Some("/repo/dst".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1176,6 +1183,7 @@ async fn rooted_in_dst_with_stray_page(
             cwd: Some("/repo/dst".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1324,4 +1332,9 @@ async fn move_session_rehome_move_refuses_when_destination_file_exists() {
         std::fs::read_to_string(&dst_file).unwrap(),
         "pre-existing destination page"
     );
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

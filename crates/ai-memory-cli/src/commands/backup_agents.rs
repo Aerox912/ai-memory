@@ -9,6 +9,7 @@ use ai_memory_core::agent_backup::{
     AgentAssetKind, AgentAssetScope, AgentBackupEntry, AgentBackupManifest, HostInfo,
 };
 use ai_memory_core::ids::AgentKind;
+use ai_memory_core::lower_hex;
 use ai_memory_core::routing_skills::{COPILOT_SKILL_DIR, GITHUB_SKILL_DIR, SKILLS_DIR};
 use ai_memory_core::sanitize::{SanitizeConfig, Sanitizer};
 use anyhow::{Context, Result};
@@ -20,10 +21,21 @@ use tracing::info;
 
 use crate::cli::{AgentBackupScope, BackupAgentsArgs, McpClient};
 use crate::commands::backup::human_bytes;
-use crate::commands::path_util::{agent_config_home, claude_config_dir, home_dir};
+use crate::commands::path_util::{
+    agent_config_home, claude_config_dir, devin_user_config_dir_in, home_dir,
+};
 use crate::config::{Config, RuntimeEnv};
 
-const MAX_BACKUP_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+// `restore-agents` shares these limits so new backups fit its archive budget.
+pub(super) const MAX_ARCHIVE_ENTRIES: usize = 20_000;
+pub(super) const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+pub(super) const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
+// The Docker wrappers request this private result when they would otherwise
+// require an archive on the host. Keep the code in sync with bin/ai-memory*
+// and outside the Docker engine's reserved 125–127 range.
+const WRAPPER_EMPTY_BACKUP_STATUS: i32 = 42;
 
 /// An asset candidate discovered on the host filesystem.
 #[derive(Debug, Clone)]
@@ -44,10 +56,12 @@ pub struct DiscoveredAsset {
 
 /// Run the `backup-agents` subcommand.
 ///
+/// Returns the CLI status, including the optional empty-backup wrapper status.
+///
 /// # Errors
 /// Returns an error if directory traversal fails, source files cannot be read,
 /// or writing the output archive fails.
-pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<()> {
+pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<i32> {
     let i18n = &config.i18n;
     let home = home_dir().context(i18n.text("cli-backup-agents-locating-user-home-directory"))?;
     let cwd = std::env::current_dir()
@@ -70,12 +84,20 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<()> {
             "{}",
             i18n.text("cli-backup-agents-no-ai-agent-assets-detected-for-backup")
         );
-        return Ok(());
+        let report_empty = config
+            .runtime_env
+            .var_os("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS")
+            .is_some_and(|value| value == "1");
+        return Ok(if report_empty && !args.dry_run {
+            WRAPPER_EMPTY_BACKUP_STATUS
+        } else {
+            0
+        });
     }
 
     if args.dry_run {
         print_dry_run(i18n, &discovered);
-        return Ok(());
+        return Ok(0);
     }
 
     let dest = &args.to;
@@ -144,7 +166,7 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<()> {
             "{}", i18n.text("cli-backup-agents-warning-secrets-were-included-without-sanitization-archive-mode-is-0600-on-u"));
     }
 
-    Ok(())
+    Ok(0)
 }
 
 fn print_dry_run(i18n: &ai_memory_core::i18n::Localizer, discovered: &[DiscoveredAsset]) {
@@ -196,8 +218,13 @@ pub fn discover_assets(
     // 1. Claude Code / Desktop
     if filter_agent(AgentKind::ClaudeCode) {
         if want_global {
-            let claude_dir = claude_config_dir(std::env::var_os("CLAUDE_CONFIG_DIR"))
-                .unwrap_or_else(|| home.join(".claude"));
+            let claude_override = claude_config_dir(env.var_os("CLAUDE_CONFIG_DIR"));
+            // Without an override, .claude.json sits beside the .claude directory.
+            let claude_mcp = claude_override
+                .as_deref()
+                .unwrap_or(home)
+                .join(".claude.json");
+            let claude_dir = claude_override.unwrap_or_else(|| home.join(".claude"));
             // Global MCP / Settings
             push_if_file(
                 &mut assets,
@@ -213,7 +240,7 @@ pub fn discover_assets(
                 AgentKind::ClaudeCode,
                 AgentAssetKind::McpConfig,
                 AgentAssetScope::Global,
-                home.join(".claude.json"),
+                claude_mcp,
                 ".claude.json",
                 "claude/mcp/claude.json",
             );
@@ -265,20 +292,16 @@ pub fn discover_assets(
     // Reuse the installer path so platform-specific Claude Desktop configs
     // are backed up and restored at the same location.
     if filter_agent(AgentKind::ClaudeDesktop) && want_global {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        {
-            let desktop_cfg =
-                crate::commands::install_mcp::mcp_config_path(McpClient::ClaudeDesktop)?;
-            push_if_file(
-                &mut assets,
-                AgentKind::ClaudeDesktop,
-                AgentAssetKind::McpConfig,
-                AgentAssetScope::Global,
-                desktop_cfg,
-                ".claude/claude_desktop_config.json",
-                "claude-desktop/claude_desktop_config.json",
-            );
-        }
+        let desktop_cfg = crate::commands::install_mcp::mcp_config_path(McpClient::ClaudeDesktop)?;
+        push_if_file(
+            &mut assets,
+            AgentKind::ClaudeDesktop,
+            AgentAssetKind::McpConfig,
+            AgentAssetScope::Global,
+            desktop_cfg,
+            ".claude/claude_desktop_config.json",
+            "claude-desktop/claude_desktop_config.json",
+        );
     }
 
     // 2. OpenAI Codex CLI
@@ -491,7 +514,7 @@ pub fn discover_assets(
 
     // 4b. Qwen Code
     if filter_agent(AgentKind::QwenCode) {
-        let qwen_dir = home.join(".qwen");
+        let qwen_dir = crate::commands::install_mcp::qwen_home_at(home, env.var_os("QWEN_HOME"));
         if want_global {
             push_if_file(
                 &mut assets,
@@ -586,6 +609,184 @@ pub fn discover_assets(
                 "AGENTS.md",
                 "project/qoder/AGENTS.md",
             );
+        }
+    }
+
+    // 4d. MiniMax Code (`mcode`)
+    if filter_agent(AgentKind::MinimaxCode) {
+        let mcode_dir = crate::commands::install_mcp::minimax_data_dir_at(
+            home,
+            env.var_os(crate::commands::install_mcp::MINIMAX_DATA_DIR_ENV),
+        );
+        if want_global {
+            push_if_file(
+                &mut assets,
+                AgentKind::MinimaxCode,
+                AgentAssetKind::McpConfig,
+                AgentAssetScope::Global,
+                mcode_dir.join("mcp.json"),
+                ".minimax/mcp.json",
+                "mcode/mcp.json",
+            );
+            collect_dir_assets(
+                &mut assets,
+                AgentKind::MinimaxCode,
+                AgentAssetKind::Plugin,
+                AgentAssetScope::Global,
+                &mcode_dir.join("plugins"),
+                ".minimax/plugins",
+                "mcode/plugins",
+            )?;
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+            {
+                collect_dir_assets(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Skill,
+                    AgentAssetScope::Global,
+                    &home.join(".agents").join("skills"),
+                    ".agents/skills",
+                    "mcode/skills/agents",
+                )?;
+            }
+        }
+        if want_project {
+            if !filter_agent(AgentKind::Codex) && !filter_agent(AgentKind::AntigravityCli) {
+                collect_dir_assets(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Skill,
+                    AgentAssetScope::Project,
+                    &cwd.join(".agents").join("skills"),
+                    ".agents/skills",
+                    "project/mcode/skills",
+                )?;
+            }
+            if !filter_agent(AgentKind::ClaudeCode) {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("CLAUDE.md"),
+                    "CLAUDE.md",
+                    "project/mcode/CLAUDE.md",
+                );
+            }
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+            {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("AGENTS.md"),
+                    "AGENTS.md",
+                    "project/mcode/AGENTS.md",
+                );
+            }
+        }
+    }
+    // 4d. JetBrains Junie CLI
+    if filter_agent(AgentKind::Junie) {
+        let junie_dir = crate::commands::path_util::agent_config_home(env.var_os("JUNIE_HOME"))
+            .unwrap_or_else(|| home.join(".junie"));
+        if want_global {
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::McpConfig,
+                AgentAssetScope::Global,
+                junie_dir.join("config.json"),
+                ".junie/config.json",
+                "junie/config.json",
+            );
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::McpConfig,
+                AgentAssetScope::Global,
+                junie_dir.join("mcp").join("mcp.json"),
+                ".junie/mcp/mcp.json",
+                "junie/mcp/mcp.json",
+            );
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Instruction,
+                AgentAssetScope::Global,
+                junie_dir.join("AGENTS.md"),
+                ".junie/AGENTS.md",
+                "junie/AGENTS.md",
+            );
+            collect_dir_assets(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Skill,
+                AgentAssetScope::Global,
+                &junie_dir.join("skills"),
+                ".junie/skills",
+                "junie/skills",
+            )?;
+        }
+        if want_project {
+            // Leave the shared file with its existing owner in mixed backups.
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+                && !filter_agent(AgentKind::MinimaxCode)
+                && !filter_agent(AgentKind::OpenCode)
+            {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::Junie,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("AGENTS.md"),
+                    "AGENTS.md",
+                    "project/AGENTS.md",
+                );
+            }
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Instruction,
+                AgentAssetScope::Project,
+                cwd.join(".junie").join("AGENTS.md"),
+                ".junie/AGENTS.md",
+                "project/junie/AGENTS.md",
+            );
+            push_if_file(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::McpConfig,
+                AgentAssetScope::Project,
+                cwd.join(".junie").join("mcp").join("mcp.json"),
+                ".junie/mcp/mcp.json",
+                "project/junie/mcp/mcp.json",
+            );
+            collect_dir_assets(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Skill,
+                AgentAssetScope::Project,
+                &cwd.join(".junie").join("skills"),
+                ".junie/skills",
+                "project/junie/skills",
+            )?;
+            collect_dir_assets(
+                &mut assets,
+                AgentKind::Junie,
+                AgentAssetKind::Instruction,
+                AgentAssetScope::Project,
+                &cwd.join(".junie").join("rules"),
+                ".junie/rules",
+                "project/junie/rules",
+            )?;
         }
     }
 
@@ -698,13 +899,33 @@ pub fn discover_assets(
                 "opencode.jsonc",
                 "project/opencode/opencode.jsonc",
             );
+            // Keep the existing owner of AGENTS.md in mixed archives so
+            // restore never sees two entries for the same project file.
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+                && !filter_agent(AgentKind::MinimaxCode)
+            {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::OpenCode,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("AGENTS.md"),
+                    "AGENTS.md",
+                    "project/opencode/AGENTS.md",
+                );
+            }
         }
     }
 
     // 6. Devin
     if filter_agent(AgentKind::Devin) {
         if want_global {
-            let devin_dir = home.join(".config").join("devin");
+            // Devin reads its user config from %APPDATA%\devin on Windows, where
+            // the installers write it; `.config/devin/` stays the archive path.
+            let devin_dir = devin_user_config_dir_in(env.var_os("APPDATA"), None, cfg!(windows))
+                .unwrap_or_else(|| home.join(".config").join("devin"));
             push_if_file(
                 &mut assets,
                 AgentKind::Devin,
@@ -931,7 +1152,7 @@ pub fn discover_assets(
     }
 
     // 13. VS Code / Copilot
-    if want_project {
+    if want_project && filter_agent(AgentKind::Other) {
         push_if_file(
             &mut assets,
             AgentKind::Other,
@@ -983,43 +1204,59 @@ fn collect_dir_assets(
         let entry = entry?;
         let path = entry.path();
         let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
         if file_type.is_dir() {
-            let dir_name = entry.file_name();
-            let dir_name_str = dir_name.to_string_lossy();
             // A plugin's manifest directory is the one dot-directory a
             // restored plugin or marketplace cannot load without.
-            if (dir_name_str.starts_with('.')
-                && dir_name_str != ".claude-plugin"
-                && dir_name_str != ".codex-plugin")
-                || dir_name_str == "cache"
-                || dir_name_str == "node_modules"
-                || dir_name_str == "target"
-                || dir_name_str == "venv"
-                || dir_name_str == "__pycache__"
-                || dir_name_str == "site-packages"
+            if (bytes.starts_with(b".") && name != ".claude-plugin" && name != ".codex-plugin")
+                || name == "cache"
+                || name == "node_modules"
+                || name == "target"
+                || name == "venv"
+                || name == "__pycache__"
+                || name == "site-packages"
             {
                 continue;
             }
-            let sub_target = format!("{target_prefix}/{dir_name_str}");
-            let sub_archive = format!("{archive_prefix}/{dir_name_str}");
-            collect_dir_assets(assets, agent, kind, scope, &path, &sub_target, &sub_archive)?;
-        } else if file_type.is_file() {
-            let file_name = entry.file_name();
-            let file_name_str = file_name.to_string_lossy();
-            if file_name_str == ".DS_Store"
-                || file_name_str.ends_with(".pyc")
-                || file_name_str.ends_with(".pyo")
-            {
-                continue;
-            }
-            let target_rel = format!("{target_prefix}/{file_name_str}");
-            let archive_path = format!("{archive_prefix}/{file_name_str}");
+        } else if !file_type.is_file()
+            || name == ".DS_Store"
+            || bytes.ends_with(b".pyc")
+            || bytes.ends_with(b".pyo")
+        {
+            continue;
+        }
+
+        // Lossy conversion can merge distinct filenames. Restore also rejects
+        // literal backslashes even on hosts where they are legal in a name.
+        let name = name
+            .to_str()
+            .filter(|name| !name.contains('\\'))
+            .with_context(|| {
+                format!(
+                    "cannot archive {:?}. Use UTF-8 names without backslashes.",
+                    path
+                )
+            })?;
+        let target_relative = format!("{target_prefix}/{name}");
+        let archive_path = format!("{archive_prefix}/{name}");
+        if file_type.is_dir() {
+            collect_dir_assets(
+                assets,
+                agent,
+                kind,
+                scope,
+                &path,
+                &target_relative,
+                &archive_path,
+            )?;
+        } else {
             assets.push(DiscoveredAsset {
                 agent,
                 kind,
                 scope,
                 source_path: path,
-                target_relative: target_rel,
+                target_relative,
                 archive_path,
             });
         }
@@ -1032,29 +1269,37 @@ fn build_archive(
     discovered: &[DiscoveredAsset],
     include_secrets: bool,
 ) -> Result<usize> {
-    let encoder = GzEncoder::new(output_file, Compression::default());
-    let mut tar = Builder::new(encoder);
-    tar.mode(tar::HeaderMode::Deterministic);
-    tar.follow_symlinks(false);
-
+    if discovered.len() >= MAX_ARCHIVE_ENTRIES {
+        anyhow::bail!(
+            "agent backup would exceed {MAX_ARCHIVE_ENTRIES} entries including manifest.json. \
+             Select fewer assets with --agents or --scope."
+        );
+    }
     let sanitizer = if include_secrets {
         None
     } else {
         Some(Sanitizer::new(&SanitizeConfig::default())?)
     };
+    refuse_oversized_selection(discovered, sanitizer.is_some())?;
+
+    let encoder = GzEncoder::new(output_file, Compression::default());
+    let mut tar = Builder::new(encoder);
+    tar.mode(tar::HeaderMode::Deterministic);
+    tar.follow_symlinks(false);
 
     let mut entries = Vec::with_capacity(discovered.len());
+    let mut total_bytes = 0;
 
     for asset in discovered {
         let source_size = fs::symlink_metadata(&asset.source_path)
             .with_context(|| format!("inspecting {}", asset.source_path.display()))?
             .len();
-        if source_size > MAX_BACKUP_ASSET_BYTES {
+        if source_size > MAX_ASSET_BYTES {
             anyhow::bail!(
                 "refusing to archive {}: {} bytes exceeds the per-asset limit of {}",
                 asset.source_path.display(),
                 source_size,
-                MAX_BACKUP_ASSET_BYTES
+                MAX_ASSET_BYTES
             );
         }
         let raw_bytes = fs::read(&asset.source_path)
@@ -1073,12 +1318,24 @@ fn build_archive(
             (raw_bytes, false)
         };
 
+        let size = final_bytes.len() as u64;
+        if size > MAX_ASSET_BYTES {
+            anyhow::bail!(
+                "refusing to archive {}: stored size of {size} bytes exceeds the per-asset limit of {MAX_ASSET_BYTES}",
+                asset.source_path.display()
+            );
+        }
+        total_bytes = checked_archive_payload_size(total_bytes, size).context(
+            "agent backup exceeds the restore payload limit. \
+             Select fewer assets with --agents or --scope.",
+        )?;
+
         let mut hasher = Sha256::new();
         hasher.update(&final_bytes);
-        let sha256 = format!("{:x}", hasher.finalize());
+        let sha256 = lower_hex(hasher.finalize());
 
         let mut header = Header::new_gnu();
-        header.set_size(final_bytes.len() as u64);
+        header.set_size(size);
         let mode = portable_mode(&asset.source_path)?;
         header.set_mode(mode.unwrap_or(0o600));
         header.set_mtime(0);
@@ -1112,9 +1369,20 @@ fn build_archive(
 
     let manifest_bytes =
         serde_json::to_vec_pretty(&manifest).context("serializing agent backup manifest")?;
+    let manifest_size = manifest_bytes.len() as u64;
+    if manifest_size > MAX_MANIFEST_BYTES {
+        anyhow::bail!(
+            "backup manifest exceeds the {MAX_MANIFEST_BYTES} byte limit. \
+             Select fewer assets with --agents or --scope."
+        );
+    }
+    checked_archive_payload_size(total_bytes, manifest_size).context(
+        "agent backup exceeds the restore payload limit. \
+         Select fewer assets with --agents or --scope.",
+    )?;
 
     let mut manifest_header = Header::new_gnu();
-    manifest_header.set_size(manifest_bytes.len() as u64);
+    manifest_header.set_size(manifest_size);
     manifest_header.set_mode(0o644);
     manifest_header.set_mtime(0);
     manifest_header.set_cksum();
@@ -1130,6 +1398,49 @@ fn build_archive(
     let output = encoder.finish().context("finalising gzip stream")?;
     output.sync_all().context("syncing gzip stream")?;
     Ok(discovered.len())
+}
+
+/// Refuse a selection whose on-disk sizes already prove the archive cannot
+/// fit the restore limits, before any asset is read, hashed or compressed.
+/// Redacted MCP configs can shrink, so they are left out of the sum, and the
+/// manifest counts only the bytes every entry is certain to add. The checks in
+/// [`build_archive`] on the stored bytes remain the authoritative ones.
+fn refuse_oversized_selection(discovered: &[DiscoveredAsset], redacting: bool) -> Result<()> {
+    let mut total_bytes = 0;
+    for asset in discovered {
+        let manifest_floor = (asset.archive_path.len() + asset.target_relative.len() + 64) as u64;
+        let stored_verbatim = !(redacting && matches!(asset.kind, AgentAssetKind::McpConfig));
+        let source_size = if stored_verbatim {
+            let size = fs::symlink_metadata(&asset.source_path)
+                .with_context(|| format!("inspecting {}", asset.source_path.display()))?
+                .len();
+            if size > MAX_ASSET_BYTES {
+                anyhow::bail!(
+                    "refusing to archive {}: {} bytes exceeds the per-asset limit of {}",
+                    asset.source_path.display(),
+                    size,
+                    MAX_ASSET_BYTES
+                );
+            }
+            size
+        } else {
+            0
+        };
+        total_bytes = checked_archive_payload_size(total_bytes, source_size)
+            .and_then(|total| checked_archive_payload_size(total, manifest_floor))
+            .context(
+                "agent backup exceeds the restore payload limit. \
+                 Select fewer assets with --agents or --scope.",
+            )?;
+    }
+    Ok(())
+}
+
+pub(super) fn checked_archive_payload_size(total: u64, entry_size: u64) -> Result<u64> {
+    total
+        .checked_add(entry_size)
+        .filter(|total| *total <= MAX_ARCHIVE_BYTES)
+        .ok_or_else(|| anyhow::anyhow!("archive expands beyond the {MAX_ARCHIVE_BYTES} byte limit"))
 }
 
 /// Redact secrets inside an MCP configuration file while preserving valid
@@ -1501,6 +1812,117 @@ pub(crate) fn matches_agent_filter(agent: AgentKind, filter_list: &[String]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_reserves_an_archive_entry_for_the_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("notes.md");
+        fs::write(&source, "Test asset").unwrap();
+        let discovered: Vec<_> = (0..MAX_ARCHIVE_ENTRIES)
+            .map(|index| DiscoveredAsset {
+                agent: AgentKind::ClaudeCode,
+                kind: AgentAssetKind::Skill,
+                scope: AgentAssetScope::Project,
+                source_path: source.clone(),
+                target_relative: format!(".claude/skills/{index}/notes.md"),
+                archive_path: format!("project/claude/skills/{index}/notes.md"),
+            })
+            .collect();
+        let err = build_archive(tempfile::tempfile().unwrap(), &discovered, false).unwrap_err();
+        assert!(
+            err.to_string().contains("including manifest.json"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn archive_payload_size_accepts_exactly_the_limit_and_refuses_one_byte_more() {
+        let remaining = 1024;
+        let assets = MAX_ARCHIVE_BYTES - remaining;
+        assert_eq!(
+            checked_archive_payload_size(assets, remaining).unwrap(),
+            MAX_ARCHIVE_BYTES
+        );
+        assert!(checked_archive_payload_size(assets, remaining + 1).is_err());
+        assert!(checked_archive_payload_size(u64::MAX, 1).is_err());
+    }
+
+    // The tests below rely on sparse files, which NTFS does not create by
+    // extending a file, so they run where `set_len` stays free.
+    #[cfg(unix)]
+    fn skill_asset(source_path: PathBuf, index: usize) -> DiscoveredAsset {
+        DiscoveredAsset {
+            agent: AgentKind::ClaudeCode,
+            kind: AgentAssetKind::Skill,
+            scope: AgentAssetScope::Project,
+            source_path,
+            target_relative: format!(".claude/skills/{index}/resource.bin"),
+            archive_path: format!("project/claude/skills/{index}/resource.bin"),
+        }
+    }
+
+    /// An oversized selection is refused from its metadata alone. The first
+    /// asset is a directory, which `fs::read` rejects: had the backup started
+    /// reading, the error would name it instead of the payload limit.
+    #[cfg(unix)]
+    #[test]
+    fn oversized_selection_is_refused_before_any_asset_is_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let unreadable = temp.path().join("not-a-file");
+        fs::create_dir(&unreadable).unwrap();
+        let mut discovered = vec![skill_asset(unreadable, 0)];
+        // Sparse files: each fits the per-asset limit, together they exceed
+        // the payload limit, and nothing is ever written to disk.
+        for index in 1..=5 {
+            let resource = temp.path().join(format!("resource-{index}.bin"));
+            fs::File::create(&resource)
+                .unwrap()
+                .set_len(105 * 1024 * 1024)
+                .unwrap();
+            discovered.push(skill_asset(resource, index));
+        }
+        let output = tempfile::NamedTempFile::new().unwrap();
+
+        let err = build_archive(output.reopen().unwrap(), &discovered, false).unwrap_err();
+
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("restore payload limit"), "{rendered}");
+        assert_eq!(fs::metadata(output.path()).unwrap().len(), 0);
+        let translated =
+            ai_memory_core::i18n::Localizer::new(ai_memory_core::i18n::Language::PortugueseBrazil)
+                .diagnostic(&rendered);
+        assert!(
+            translated.contains("Selecione menos itens com --agents ou --scope.")
+                && translated.contains("o arquivo expande além do limite"),
+            "{translated}"
+        );
+    }
+
+    /// Redaction can shrink an MCP config, so its on-disk size proves nothing
+    /// about the stored payload and must not trip the early refusal.
+    #[cfg(unix)]
+    #[test]
+    fn early_refusal_ignores_mcp_configs_that_redaction_rewrites() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("mcp.json");
+        fs::File::create(&config)
+            .unwrap()
+            .set_len(MAX_ASSET_BYTES)
+            .unwrap();
+        let discovered: Vec<_> = (0..5)
+            .map(|index| DiscoveredAsset {
+                kind: AgentAssetKind::McpConfig,
+                ..skill_asset(config.clone(), index)
+            })
+            .collect();
+
+        refuse_oversized_selection(&discovered, true).unwrap();
+        let err = refuse_oversized_selection(&discovered, false).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("restore payload limit"),
+            "{err:#}"
+        );
+    }
 
     fn test_sanitizer() -> Sanitizer {
         Sanitizer::new(&SanitizeConfig::default()).unwrap()

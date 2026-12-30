@@ -8,11 +8,14 @@
 pub mod active_project;
 pub mod actor;
 pub mod agent_backup;
+pub mod auto_improve_approval;
 pub mod compaction_recap;
 pub mod error;
 pub mod excerpt;
 pub mod fix_lines;
 pub mod handoff;
+pub mod hex;
+pub use hex::lower_hex;
 pub mod ingest_metrics;
 pub use ingest_metrics::{FilePathOutcome, IngestMetrics, IngestMetricsSnapshot};
 pub mod i18n;
@@ -70,10 +73,13 @@ pub use agent_backup::{
     AGENT_BACKUP_SCHEMA_VERSION, AgentAssetKind, AgentAssetScope, AgentBackupEntry,
     AgentBackupManifest, HostInfo,
 };
+pub use auto_improve_approval::{
+    auto_improve_approval_policy, auto_improve_prefixes_active, auto_improve_requires_approval,
+};
 pub use error::{MemoryError, MemoryResult};
 pub use handoff::{
-    Handoff, HandoffAcceptance, HandoffContent, HandoffLifecycle, HandoffOrigin, HandoffScope,
-    HandoffState, NewHandoff,
+    Handoff, HandoffAcceptance, HandoffContent, HandoffLifecycle, HandoffMetadata, HandoffOrigin,
+    HandoffScope, HandoffState, NewHandoff,
 };
 pub use ids::{
     AgentKind, ApiCredentialId, AutoImproveProposalId, AutoImproveRunId, EntityId, HandoffId,
@@ -82,27 +88,31 @@ pub use ids::{
     portable_page_key,
 };
 pub use message::{
-    AgentMessage, MessageBox, MessageClaim, MessageNature, MessageOrigin, MessageState,
-    NewAgentMessage, UNTRUSTED_MESSAGE_NOTICE,
+    AgentMessage, DEFAULT_INBOX_CAPACITY, ENVIRONMENT_LABEL_MAX_LEN, EnvironmentLabel,
+    INBOX_CAPACITY_CEILING, InboxUsage, InboxUsageWarning, MessageBox, MessageClaim, MessageEdit,
+    MessageIntent, MessageNature, MessageOrigin, MessageState, NewAgentMessage,
+    UNTRUSTED_MESSAGE_NOTICE, parse_message_expires_at,
 };
 pub use observation::{
     FAILED_TOOL_OUTCOME_LINE, FILE_PATH_MAX_CHARS, NewObservation, NewSession, NewSessionUsage,
-    Observation, ObservationKind, SessionDisplayName, SessionOrigin, TOOL_BODY_HEADER_MAX_CHARS,
-    TOOL_BODY_SEPARATOR, TOOL_OUTCOME_LINE_PREFIX, TokenCall, TokenCallContext, TokenToolRef,
-    TokenToolRelation, valid_file_path_key,
+    Observation, ObservationKind, SessionDisplayName, SessionLineage, SessionOrigin,
+    TOOL_BODY_HEADER_MAX_CHARS, TOOL_BODY_SEPARATOR, TOOL_OUTCOME_LINE_PREFIX, TokenCall,
+    TokenCallContext, TokenToolRef, TokenToolRelation, valid_file_path_key,
 };
 pub use page::{
-    FeedbackKind, LinkTarget, MAX_ENTITIES_PER_PAGE, MAX_ENTITY_LEN, NewPage, Page, PageEvidence,
-    PageEvidenceKind, Relation, SourceObservations, Tier, frontmatter_entity_names,
-    normalize_entities, normalize_entity, parse_expires_at_instant,
+    FeedbackKind, LinkTarget, MAX_ENTITIES_PER_PAGE, MAX_ENTITY_LEN, MAX_PAGE_SOURCE_PATH_LEN,
+    NewPage, Page, PageEvidence, PageEvidenceKind, PageSource, Relation, SourceObservations, Tier,
+    frontmatter_entity_names, normalize_entities, normalize_entity, parse_expires_at_instant,
 };
 pub use routing_snippet::{
     COMPACT_SNIPPET_BODY, MARKER_END, MARKER_START, SNIPPET_BODY, compact_block,
     find_managed_block, find_marker_line, full_block,
 };
 pub use sanitize::{
-    OBSERVATION_BODY_MAX_BYTES, SanitizeConfig, Sanitized, Sanitizer, truncate_for_title,
-    truncate_utf8_bytes, truncate_utf8_bytes_head_tail,
+    AllowTextError, ExemptionReport, MAX_ALLOW_TEXT_BYTES, MAX_ALLOW_TEXT_ENTRIES,
+    MIN_ALLOW_TEXT_BYTES, MIN_ALLOW_TEXT_CHARS, OBSERVATION_BODY_MAX_BYTES, SanitizeConfig,
+    Sanitized, Sanitizer, Scrub, strip_atx_heading, truncate_for_title, truncate_utf8_bytes,
+    truncate_utf8_bytes_head_tail, truncate_utf8_bytes_head_tail_around, validate_allow_text,
 };
 pub use slots::{
     SLOT_PREFIX, SlotPlacement, SlotVisibility, is_slot_named, is_slot_path, slot_owner,
@@ -112,15 +122,17 @@ pub use trust::TrustClass;
 pub use user::{
     ApiCredential, EXTERNAL_API_KEY_PREFIX, MAX_EMAIL_LEN, MAX_HUMAN_PASSWORD_BYTES,
     MAX_USERNAME_LEN, MIN_HUMAN_PASSWORD_BYTES, NATIVE_API_KEY_PREFIX, NewUser,
-    SESSION_SECRET_PREFIX, User, UserRole, validate_email, validate_human_password,
-    validate_username,
+    SESSION_SECRET_PREFIX, User, UserRole, normalize_user_email, normalize_user_name,
+    validate_email, validate_human_password, validate_username,
 };
 pub use workstream::{
+    AttachedSessionState, CancelManagedRunsByLeaseRequest, CancelManagedRunsByLeaseResponse,
     FinishManagedRunRequest, FinishManagedRunResponse, LinkManagedRunRequest,
     ListManagedWorkstreamsRequest, MANAGED_WORKSTREAM_PACKET_MARKER, ManagedNativeSessionReference,
     ManagedProjectCandidatesRequest, ManagedProjectCandidatesResponse, ManagedProjectScope,
     ManagedRunContextResponse, ManagedRunStatus, ManagedWorkstreamSummary, NativeSessionIdentity,
-    NewWorkstreamEvent, PrepareManagedRunRequest, PrepareManagedRunResponse,
-    RenameManagedWorkstreamRequest, RenamedManagedWorkstream, UNTRUSTED_MEMORY_NOTICE,
-    WorkstreamCheckpoint, WorkstreamEvent, WorkstreamEventKind, scrub_workstream_provenance,
+    NewWorkstreamEvent, PollAttachedSessionResponse, PrepareManagedRunRequest,
+    PrepareManagedRunResponse, RenameManagedWorkstreamRequest, RenamedManagedWorkstream,
+    UNTRUSTED_MEMORY_NOTICE, WorkstreamCheckpoint, WorkstreamEvent, WorkstreamEventKind,
+    scrub_workstream_provenance,
 };

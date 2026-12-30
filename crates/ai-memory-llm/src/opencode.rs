@@ -23,8 +23,9 @@ use crate::openai::{
 use crate::openai_compat::OpenAiCompatProvider;
 use crate::provider::LlmProvider;
 use crate::response::{provider_error, response_json_limited};
+use crate::types::ResponsesUsage;
 use crate::types::{
-    ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, ReasoningEffort, Usage,
+    ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, ReasoningEffort, StructuredResponse,
 };
 
 /// Primary OpenCode Go OpenAI-compatible base URL.
@@ -194,10 +195,23 @@ impl LlmProvider for OpenCodeProvider {
         schema: serde_json::Value,
         operation_id: LlmOperationId,
     ) -> LlmResult<serde_json::Value> {
+        Ok(self
+            .complete_structured_with_usage(request, schema, Some(operation_id))
+            .await?
+            .value)
+    }
+
+    async fn complete_structured_with_usage(
+        &self,
+        request: ChatRequest,
+        schema: serde_json::Value,
+        operation_id: Option<LlmOperationId>,
+    ) -> LlmResult<StructuredResponse> {
+        let operation_id = operation_id.unwrap_or_default();
         match self.api() {
             OpenCodeApi::ChatCompletions => {
                 self.chat_completions
-                    .complete_structured_raw_with_operation_id(request, schema, operation_id)
+                    .complete_structured_with_usage(request, schema, Some(operation_id))
                     .await
             }
             OpenCodeApi::Responses => {
@@ -207,7 +221,7 @@ impl LlmProvider for OpenCodeProvider {
             }
             OpenCodeApi::AnthropicMessages => {
                 self.anthropic_messages
-                    .complete_structured_raw_with_operation_id(request, schema, operation_id)
+                    .complete_structured_with_usage(request, schema, Some(operation_id))
                     .await
             }
         }
@@ -380,12 +394,10 @@ impl OpenCodeResponsesProvider {
         let response = self
             .post(&self.build_request(&request, None), operation_id)
             .await?;
+        reject_unfinished(&response)?;
         Ok(ChatResponse {
             text: extract_output_text(&response).unwrap_or_default(),
-            usage: response.usage.map(|usage| Usage {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-            }),
+            usage: response.usage.and_then(ResponsesUsage::reported),
             model: response.model,
         })
     }
@@ -395,7 +407,7 @@ impl OpenCodeResponsesProvider {
         request: ChatRequest,
         mut schema: serde_json::Value,
         operation_id: LlmOperationId,
-    ) -> LlmResult<serde_json::Value> {
+    ) -> LlmResult<StructuredResponse> {
         enforce_strict_object_schemas(&mut schema);
         let text = ResponsesText {
             format: ResponsesTextFormat::JsonSchema {
@@ -407,6 +419,7 @@ impl OpenCodeResponsesProvider {
         let response = self
             .post(&self.build_request(&request, Some(text)), operation_id)
             .await?;
+        reject_unfinished(&response)?;
         // An output-budget stop can arrive before any visible text. Keep it
         // distinct so callers can split structured batches instead of parsing
         // partial JSON or treating the answer as empty.
@@ -420,7 +433,10 @@ impl OpenCodeResponsesProvider {
         {
             return Err(LlmError::TruncatedResponse {
                 model: self.model.clone(),
-                completion_tokens: response.usage.as_ref().map(|usage| usage.output_tokens),
+                completion_tokens: response
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| usage.output_tokens),
             });
         }
         // No content at all is a distinct terminal failure, not a JSON parse
@@ -432,7 +448,10 @@ impl OpenCodeResponsesProvider {
                 model: self.model.clone(),
             });
         };
-        serde_json::from_str(&text).map_err(LlmError::from)
+        Ok(StructuredResponse {
+            value: serde_json::from_str(&text)?,
+            usage: response.usage.and_then(ResponsesUsage::reported),
+        })
     }
 
     fn build_request<'a>(
@@ -548,6 +567,8 @@ struct ResponsesResponse {
     #[serde(default)]
     incomplete_details: Option<ResponsesIncompleteDetails>,
     #[serde(default)]
+    error: Option<ResponsesError>,
+    #[serde(default)]
     output: Vec<ResponsesOutputItem>,
     #[serde(default)]
     usage: Option<ResponsesUsage>,
@@ -560,6 +581,41 @@ struct ResponsesIncompleteDetails {
 }
 
 #[derive(Deserialize)]
+struct ResponsesError {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// A failed, cancelled or filtered run is an error even when it carries
+/// partial output. An output-budget stop is left to the caller: only the
+/// structured path has to refuse it.
+fn reject_unfinished(response: &ResponsesResponse) -> LlmResult<()> {
+    let Some(status) = response.status.as_deref().filter(|s| *s != "completed") else {
+        return Ok(());
+    };
+    let reason = response
+        .incomplete_details
+        .as_ref()
+        .and_then(|details| details.reason.as_deref());
+    // An incomplete run with no text stays the caller's empty-content case.
+    let no_text = extract_output_text(response).is_none_or(|text| text.trim().is_empty());
+    if reason == Some("max_output_tokens") || (status == "incomplete" && no_text) {
+        return Ok(());
+    }
+    let detail = response
+        .error
+        .as_ref()
+        .and_then(|error| error.message.as_deref().or(error.code.as_deref()))
+        .or(reason)
+        .unwrap_or("no error detail");
+    Err(LlmError::UnexpectedShape(format!(
+        "opencode /responses finished with status {status:?}: {detail}"
+    )))
+}
+
+#[derive(Deserialize)]
 struct ResponsesOutputItem {
     #[serde(default)]
     content: Vec<ResponsesOutputContent>,
@@ -569,14 +625,6 @@ struct ResponsesOutputItem {
 struct ResponsesOutputContent {
     #[serde(default)]
     text: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ResponsesUsage {
-    #[serde(default)]
-    input_tokens: u32,
-    #[serde(default)]
-    output_tokens: u32,
 }
 
 fn extract_output_text(response: &ResponsesResponse) -> Option<String> {
@@ -809,6 +857,7 @@ mod tests {
                             OpenCodeApi::AnthropicMessages if body.get("tools").is_some() => {
                                 json!({
                                     "content": [{"type": "tool_use", "input": {"ok": true}}],
+                                    "usage": {"input_tokens": 1, "output_tokens": 1},
                                 })
                             }
                             OpenCodeApi::AnthropicMessages => {
@@ -834,6 +883,7 @@ mod tests {
                     compat_stream: None,
                     request_timeout_secs: 5,
                     reasoning_effort: Some(ReasoningEffort::High),
+                    temperature: None,
                     extra_headers: ExtraHeaders::parse(["x-test: routed"]).unwrap(),
                     request_metadata_headers: false,
                 })
@@ -847,14 +897,12 @@ mod tests {
                 assert_eq!(response.model, model);
                 let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]});
                 let result = provider
-                    .complete_structured_raw_with_operation_id(
-                        request,
-                        schema,
-                        operation_id.clone(),
-                    )
+                    .complete_structured_with_usage(request, schema, Some(operation_id.clone()))
                     .await
                     .unwrap();
-                assert_eq!(result, json!({"ok": true}));
+                assert_eq!(result.value, json!({"ok": true}));
+                let usage = result.usage.unwrap();
+                assert_eq!((usage.input_tokens, usage.output_tokens), (1, 1));
                 let requests = server.received_requests().await.unwrap();
                 assert_eq!(requests.len(), 2, "{model} at {catalogue}");
                 for (index, request) in requests.iter().enumerate() {
@@ -1294,6 +1342,107 @@ mod tests {
             }
             let requests = server.received_requests().await.unwrap();
             assert_eq!(requests.len(), 1, "{label}: exactly one upstream call");
+        }
+    }
+
+    /// A run that failed or was filtered can still carry partial output.
+    #[tokio::test]
+    async fn an_unfinished_responses_status_is_an_error_not_an_answer() {
+        for (extra, detail) in [
+            (
+                json!({ "status": "failed", "error": { "code": "server_error", "message": "upstream broke" } }),
+                "upstream broke",
+            ),
+            (
+                json!({ "status": "incomplete", "incomplete_details": { "reason": "content_filter" } }),
+                "content_filter",
+            ),
+        ] {
+            let mut body = responses_response_with_content(r#"{"ok":true}"#);
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/responses"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+            let provider = OpenCodeProvider::new_with_base_url(
+                SecretString::from("sk-test"),
+                "gpt-5.6-luna",
+                server.uri(),
+            )
+            .unwrap();
+
+            let structured = provider
+                .complete_structured_raw(
+                    ChatRequest::user_prompt("emit JSON"),
+                    json!({ "type": "object" }),
+                )
+                .await
+                .map(|_| ());
+            let plain = provider
+                .complete(ChatRequest::user_prompt("hello"))
+                .await
+                .map(|_| ());
+            for result in [structured, plain] {
+                let err = result.expect_err("an unfinished run must not be an answer");
+                assert!(matches!(err, LlmError::UnexpectedShape(_)), "{err:?}");
+                assert!(err.to_string().contains(detail), "{err}");
+            }
+        }
+    }
+
+    /// The two non-completed runs `reject_unfinished` leaves to the callers
+    /// keep their typed errors: an output-budget stop is `TruncatedResponse`
+    /// so structured batches can split, and an incomplete run with no text is
+    /// `EmptyContent`, not an unexpected shape.
+    #[tokio::test]
+    async fn an_output_budget_stop_and_an_empty_incomplete_run_keep_their_errors() {
+        let truncated = {
+            let mut body = responses_response_with_content(r#"{"ok":"#);
+            body.as_object_mut().unwrap().extend(
+                json!({
+                    "status": "incomplete",
+                    "incomplete_details": { "reason": "max_output_tokens" },
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+            body
+        };
+        let empty = json!({
+            "model": "gpt-5.6-luna",
+            "status": "incomplete",
+            "incomplete_details": { "reason": "content_filter" },
+            "output": [],
+        });
+        for (label, body, class) in [
+            ("output budget", truncated, "truncated-response"),
+            ("no text", empty, "empty-content"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/responses"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+            let provider = OpenCodeProvider::new_with_base_url(
+                SecretString::from("sk-test"),
+                "gpt-5.6-luna",
+                server.uri(),
+            )
+            .unwrap();
+            let err = provider
+                .complete_structured_raw(
+                    ChatRequest::user_prompt("emit JSON"),
+                    json!({ "type": "object" }),
+                )
+                .await
+                .expect_err("an unfinished structured run is never an answer");
+            assert_eq!(err.class(), class, "{label}: {err:?}");
         }
     }
 

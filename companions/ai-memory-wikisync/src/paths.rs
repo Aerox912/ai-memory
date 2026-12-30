@@ -14,8 +14,10 @@ use anyhow::{Context, Result, bail};
 /// Longest wiki path accepted, in bytes. Stays well under the shortest
 /// common filesystem limit once joined onto a repository path.
 pub const MAX_PATH_BYTES: usize = 180;
-/// Longest single path segment accepted, in bytes.
-pub const MAX_SEGMENT_BYTES: usize = 64;
+/// Longest single path segment accepted, in bytes. Stays well under NTFS/ext4/APFS
+/// (255) and eCryptfs (143) component limits while allowing longer server-generated
+/// ASCII filenames.
+pub const MAX_SEGMENT_BYTES: usize = 128;
 /// Deepest wiki path accepted, in segments.
 pub const MAX_DEPTH: usize = 8;
 
@@ -231,6 +233,16 @@ pub fn prepare_dest(dest: &Path) -> Result<PathBuf> {
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Creating first would leave directories behind the link that the
+            // check below then refuses. Walk `dest` as written: a `..` after
+            // a link climbs from the link's target, which a lexically
+            // normalized ancestor would hide. A relative `dest` with no
+            // existing component is created under the working directory.
+            let existing = dest
+                .ancestors()
+                .find(|dir| dir.exists())
+                .unwrap_or(Path::new("."));
+            refuse_linked(existing)?;
             fs::create_dir_all(dest)
                 .with_context(|| format!("cannot create --dest {}", dest.display()))?;
         }
@@ -239,9 +251,14 @@ pub fn prepare_dest(dest: &Path) -> Result<PathBuf> {
                 .context(format!("cannot inspect --dest {}", dest.display()));
         }
     }
-    let lexical = lexical_absolute(dest);
-    let canonical = fs::canonicalize(dest)
-        .with_context(|| format!("cannot canonicalize --dest {}", dest.display()))?;
+    refuse_linked(dest)
+}
+
+/// Canonicalize an existing `path`, refusing one reached through a link.
+fn refuse_linked(path: &Path) -> Result<PathBuf> {
+    let lexical = lexical_absolute(path);
+    let canonical = fs::canonicalize(path)
+        .with_context(|| format!("cannot canonicalize --dest {}", path.display()))?;
     if !destination_paths_match(&canonical, &lexical) {
         bail!(
             "--dest reaches through a symlink ({} -> {}); pass the resolved path instead",
@@ -375,6 +392,24 @@ mod tests {
     }
 
     #[test]
+    fn accepts_long_segments_up_to_limit_and_refuses_over_limit() {
+        let seg_80 = format!("{}.md", "a".repeat(77));
+        assert_eq!(seg_80.len(), 80);
+        validate_page_path(&format!("gotchas/{seg_80}")).unwrap();
+
+        let seg_128 = format!("{}.md", "a".repeat(MAX_SEGMENT_BYTES - 3));
+        assert_eq!(seg_128.len(), 128);
+        validate_page_path(&format!("gotchas/{seg_128}")).unwrap();
+
+        let seg_129 = format!("{}.md", "a".repeat(MAX_SEGMENT_BYTES - 2));
+        assert_eq!(seg_129.len(), 129);
+        let over_limit = format!("gotchas/{seg_129}");
+        assert!(over_limit.len() <= MAX_PATH_BYTES);
+        let err = validate_page_path(&over_limit).unwrap_err().to_string();
+        assert!(err.contains("non-portable path segment refused"), "{err}");
+    }
+
+    #[test]
     fn family_allowlist_is_explicit() {
         assert!(validate_family("decisions").is_ok());
         assert!(validate_family("_rules").is_ok());
@@ -425,6 +460,21 @@ mod tests {
             let through = link.join("sub");
             let err = prepare_dest(&through).unwrap_err().to_string();
             assert!(err.contains("symlink"), "{err}");
+            assert!(!child.join("sub").exists(), "created through the symlink");
+            // `..` after the link climbs from the link's target, not from
+            // the directory holding the link, so a lexical ancestor check
+            // would pass and create beside the target.
+            let outside = dest.join("outside");
+            let inner = outside.join("inner");
+            fs::create_dir_all(&inner).unwrap();
+            let climb = child.join("climb");
+            std::os::unix::fs::symlink(&inner, &climb).unwrap();
+            let err = prepare_dest(&climb.join("..").join("new"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("symlink"), "{err}");
+            assert!(!outside.join("new").exists(), "created beside the target");
+            assert!(!child.join("new").exists());
         }
 
         let file = dest.join("file");
@@ -527,12 +577,20 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
 
-        for dest in [&junction, &junction.join("child")] {
+        for dest in [
+            &junction,
+            &junction.join("child"),
+            &junction.join("new").join("nested"),
+        ] {
             let err = prepare_dest(dest).unwrap_err().to_string();
             assert!(err.contains("symlink"), "{err}");
         }
         assert_eq!(fs::read(&canary).unwrap(), b"untouched");
         assert_eq!(fs::read_dir(&child).unwrap().count(), 1);
+        assert!(
+            !outside.join("new").exists(),
+            "created through the junction"
+        );
         fs::remove_dir(&junction).unwrap();
         assert!(canary.is_file());
     }

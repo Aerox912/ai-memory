@@ -112,8 +112,8 @@ fn read_json(path: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-/// Every manifest version is the workspace version. Canonical builds point at
-/// their tag; maintained Aerox builds point at the fork branch until tagged.
+/// Every manifest version is the workspace version. Canonical catalogs pin
+/// versioned releases; maintained fork catalogs use main.
 #[test]
 fn plugin_versions_and_catalog_refs_match_the_workspace() {
     let root = repo_root();
@@ -482,8 +482,7 @@ mod launcher {
         let url = spooled[0]["url"].as_str().unwrap();
         assert!(url.starts_with("https://profile.example/hook?"), "{url}");
         assert_eq!(spooled[0]["profile"], "team-p");
-        assert!(spooled[0].get("token").is_none());
-        assert!(!spooled[0].to_string().contains("PROFILE-TOKEN-P"));
+        assert_eq!(spooled[0]["token"], "PROFILE-TOKEN-P");
     }
 
     /// Front door 4 (adversarial): with a settings-file ai-memory hook for the

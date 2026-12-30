@@ -661,6 +661,11 @@ pub fn list_workspace_grants(
 
 #[cfg(test)]
 mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     use super::*;
     use crate::Store;
     use ai_memory_core::{NewUser, UserRole};
@@ -1005,6 +1010,59 @@ mod tests {
         );
     }
 
+    /// A path prefix narrows only what the viewer may already read. Bob names
+    /// the prefix of a page in a repository he holds no grant on and gets
+    /// nothing; alice, who holds one, gets the page, and bob's own prefix
+    /// still works once he is granted his repository.
+    #[tokio::test]
+    async fn a_filtered_recent_listing_shows_only_what_the_viewer_may_read() {
+        let f = fixture().await;
+        let r = &f.store.reader;
+        page(
+            &f.store,
+            f.client,
+            "secrets/rates.md",
+            "confidential day rate",
+        )
+        .await;
+        page(&f.store, f.personal, "notes/rates.md", "personal day rate").await;
+        f.store
+            .writer
+            .grant_memory(f.alice, f.client, GrantLevel::Read, None)
+            .await
+            .unwrap();
+        f.store
+            .writer
+            .grant_memory(f.bob, f.personal, GrantLevel::Read, None)
+            .await
+            .unwrap();
+
+        let listed = |viewer, path_prefix: &'static str| async move {
+            let filter = crate::PageFilter {
+                path_prefix: Some(path_prefix),
+                ..crate::PageFilter::default()
+            };
+            paths(
+                &r.recent_pages_global_filtered(10, viewer, filter)
+                    .await
+                    .unwrap(),
+                |h| h.path.as_str(),
+            )
+        };
+
+        assert!(
+            listed(Some(f.bob), "secrets/").await.is_empty(),
+            "a prefix must never reach a repository the viewer may not read"
+        );
+        let secrets = vec!["secrets/rates.md".to_owned()];
+        assert_eq!(listed(Some(f.alice), "secrets/").await, secrets);
+        assert_eq!(listed(None, "secrets/").await, secrets);
+        assert_eq!(
+            listed(Some(f.bob), "notes/").await,
+            vec!["notes/rates.md".to_owned()]
+        );
+    }
+
     #[tokio::test]
     async fn the_limit_counts_only_what_the_viewer_may_see() {
         // Filtering after LIMIT would hand bob a short page: of the first ten
@@ -1203,7 +1261,8 @@ mod tests {
             params![probe.as_bytes()],
         )
         .unwrap();
-        let swept = crate::ops::sweep_hollow_projects(&mut conn, 1).unwrap();
+        let swept =
+            crate::ops::sweep_hollow_projects(&mut conn, 1, crate::relink::NO_RELINK).unwrap();
         assert!(swept.contains(&"probe".to_owned()), "{swept:?}");
         assert!(all_rows(&f.store, f.alice, probe).is_empty());
     }
@@ -1283,6 +1342,15 @@ mod tests {
         w.grant_workspace(carol, team, GrantLevel::Read, None)
             .await
             .unwrap();
+        let alice_profile = crate::create_profile_scope(
+            &f.store.reader,
+            w,
+            ai_memory_core::profile::EffectiveProfileShare::User,
+            f.ws,
+            Some(f.alice),
+        )
+        .await
+        .unwrap();
 
         let conn = Connection::open(f.store.db_path()).unwrap();
         let ids = |sql: String, binds: Vec<rusqlite::types::Value>| -> Vec<ProjectId> {
@@ -1301,22 +1369,36 @@ mod tests {
             v.sort_by_key(|id| *id.as_bytes());
             v
         };
-        for (viewer, expected) in [
-            (f.alice, sorted(vec![f.client, global.project_id])),
+        for (caller, expected) in [
+            (
+                crate::ScopeCaller::User(f.alice),
+                sorted(vec![f.client, global.project_id, alice_profile.project_id]),
+            ),
             // bob's only grant was revoked: the shared scope is all that is left.
-            (f.bob, vec![global.project_id]),
-            (carol, sorted(vec![api, global.project_id])),
+            (crate::ScopeCaller::User(f.bob), vec![global.project_id]),
+            (
+                crate::ScopeCaller::User(carol),
+                sorted(vec![api, global.project_id]),
+            ),
+            // ProxyUser sees every project except private `_profile.*` scopes.
+            (
+                crate::ScopeCaller::ProxyUser,
+                sorted(vec![f.client, f.personal, api, global.project_id]),
+            ),
         ] {
             let (bound, binds) =
-                crate::reader::readable_repository_filter("projects.id", Some(viewer), 1);
-            let spliced = crate::reader::readable_repository_predicate("projects.id", Some(viewer));
+                crate::reader::readable_repository_filter("projects.id", caller, 1);
+            let spliced = crate::reader::readable_repository_predicate("projects.id", caller);
             let via_binds = ids(format!("SELECT id FROM projects WHERE 1 = 1{bound}"), binds);
             let via_splice = ids(
                 format!("SELECT id FROM projects WHERE 1 = 1{spliced}"),
                 Vec::new(),
             );
-            assert_eq!(via_binds, expected, "bound filter");
-            assert_eq!(via_splice, via_binds, "the two forms disagree");
+            assert_eq!(via_binds, expected, "bound filter for {caller:?}");
+            assert_eq!(
+                via_splice, via_binds,
+                "the two forms disagree for {caller:?}"
+            );
         }
         assert!(
             crate::reader::readable_repository_predicate("projects.id", None).is_empty(),
@@ -1358,12 +1440,20 @@ mod tests {
         w.grant_memory(f.bob, f.personal, GrantLevel::Read, None)
             .await
             .unwrap();
-        w.insert_handoff(unowned_handoff(f.ws, f.personal, "bob's older baton"))
-            .await
-            .unwrap();
-        w.insert_handoff(unowned_handoff(f.ws, f.client, "alice's client baton"))
-            .await
-            .unwrap();
+        w.insert_handoff(sanitized(unowned_handoff(
+            f.ws,
+            f.personal,
+            "bob's older baton",
+        )))
+        .await
+        .unwrap();
+        w.insert_handoff(sanitized(unowned_handoff(
+            f.ws,
+            f.client,
+            "alice's client baton",
+        )))
+        .await
+        .unwrap();
         let latest = |viewer| {
             let reader = f.store.reader.clone();
             let ws = f.ws;

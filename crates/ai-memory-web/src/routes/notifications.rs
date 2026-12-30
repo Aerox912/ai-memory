@@ -29,22 +29,15 @@ struct Notifications {
 
 pub(crate) async fn handler(
     State(state): State<Arc<WebState>>,
+    level: Option<Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<Extension<AuthorizedViewer>>,
 ) -> Response {
-    let mut counts = match state
-        .reader
-        .pending_inbox_counts(viewer.map(|v| v.0.user()))
-        .await
-    {
+    let caller = super::caller_from_auth(level, viewer);
+    let mut counts = match state.reader.pending_inbox_counts(caller).await {
         Ok(counts) => counts,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    counts.sort_by(|a, b| {
-        b.pending
-            .cmp(&a.pending)
-            .then_with(|| a.workspace_name.cmp(&b.workspace_name))
-            .then_with(|| a.project_name.cmp(&b.project_name))
-    });
+    sort_counts(&mut counts);
     let notifications = Notifications {
         pending: counts
             .iter()
@@ -61,4 +54,15 @@ pub(crate) async fn handler(
             .collect(),
     };
     ([(header::CACHE_CONTROL, "no-store")], Json(notifications)).into_response()
+}
+
+/// Most pending first, then by workspace and project name: the order the
+/// navigation badge and `GET /api/v1/inbox/pending-counts` both list.
+pub(crate) fn sort_counts(counts: &mut [ai_memory_store::InboxCount]) {
+    counts.sort_by(|a, b| {
+        b.pending
+            .cmp(&a.pending)
+            .then_with(|| a.workspace_name.cmp(&b.workspace_name))
+            .then_with(|| a.project_name.cmp(&b.project_name))
+    });
 }

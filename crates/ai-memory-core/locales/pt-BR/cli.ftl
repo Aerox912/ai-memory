@@ -38,6 +38,13 @@ cli-backup-wrote-backup-to = ✓ backup gravado em { $value0 } ({ $value1 })
 cli-bootstrap-note-no-git-found-at-bootstrapping-from-readme-docs-rules-only-git-commit-hi = nota: nenhum .git encontrado em { $value0 }; inicializando apenas com README/documentação/regras (histórico de commits ignorado). Informe --repo-path ou execute `git init` para incluir commits.
 cli-bootstrap-machine-readable-report = { "\u000A" }--- formato legível por máquina ---{ "\u000A" }{ $value0 }
 cli-checkpoints-no-wiki-checkpoints-found = nenhum checkpoint da wiki encontrado
+cli-check-diff-not-a-git-repository = `{ $value0 }` não está dentro de um repositório git
+cli-check-diff-invalid-git-revision = revisão git inválida `{ $value0 }`: { $value1 }
+cli-check-diff-source-files-route-missing = `/api/v1/source-files` retornou 404; inicie o servidor com `--enable-api` ou `--enable-web` (ou atualize um servidor antigo)
+cli-check-diff-no-changed-files = Nenhum arquivo alterado no diff do repositório.
+cli-check-diff-no-matches = Nenhuma página de memória referencia o(s) { $value0 } arquivo(s) alterado(s).
+cli-check-diff-matches-header = { $value0 } página(s) de memória correspondem a { $value1 } arquivo(s) alterado(s):
+cli-check-diff-matched-files = arquivos: { $value0 }
 cli-commit-committed = commit criado: { $value0 }
 cli-commit-nothing-to-commit = nada para registrar em commit{ $value0 }
 cli-compact-compact-rewrites-the-whole-database-under-an-exclusive-lock-every-write-bloc = compact reescreve todo o banco de dados com bloqueio exclusivo: todas as gravações ficam bloqueadas até o término, e é necessário espaço livre em disco aproximadamente igual ao tamanho do banco.{ "\u000A" }{ "\u000A" }Verifique primeiro o espaço recuperável em `ai-memory status`, depois execute:{ "\u000A" }{ "\u000A" }  ai-memory compact --confirm
@@ -48,10 +55,11 @@ cli-continue-session-skipping-client-registry-has-an-invalid-linked-at-timestamp
 cli-continue-session-skipping-label = ignorando { $value0 }: { $value1 }
 cli-continue-session-continuing-in = continuando { $value0 } em { $value1 }
 cli-continue-session-no-linked-checkout-is-still-usable-skipped-pick-one-explicitly-with-ai-memor = nenhum checkout vinculado continua utilizável ({ $value0 } ignorados); escolha um explicitamente com `ai-memory show`
-cli-continue-session-checkout-now-resolves-to = o checkout agora resolve para { $value0 }/{ $value1 }
+cli-continue-session-checkout-now-resolves-to = o checkout agora resolve para { $value0 }/{ $value1 }. Execute `ai-memory run` neste checkout para religá-lo.
 cli-curator-choose-either-dry-run-or-stage-not-both = escolha --dry-run ou --stage, não ambos
 cli-delete-page-path-was-passed-empty-specify-the-wiki-page-path-to-delete = --path foi informado vazio; especifique o caminho da página da wiki a excluir
 cli-delete-page-under = { $value0 } { $value1 } em { $value2 }/{ $value3 }
+cli-delete-page-dry-run-would-delete = delete-page --dry-run: excluiria { $value0 } em { $value1 }/{ $value2 }
 cli-doctor-resolving-the-current-working-directory = resolvendo o diretório de trabalho atual
 cli-doctor-invalid-home-route-map-doctor-did-not-query-a-fallback-server-scope = mapa de rotas do diretório pessoal inválido; doctor não consultou um escopo alternativo do servidor
 cli-embed-dry-run-would-embed-would-page-s-skipped-already-up-to-date = simulação: geraria embeddings de { $value0 } página(s), { $value1 } já atualizada(s)
@@ -76,12 +84,45 @@ cli-message-sent-message-from-from-workspace-from-project-to = Mensagem { $value
 cli-message-no-pending-mailbox-messages-for-workspace-project = Nenhuma mensagem { $value0 } pendente para { $value1 }/{ $value2 }.
 cli-message-pending-mailbox-messages-for-workspace-project-oldest-first = Mensagens { $value0 } pendentes para { $value1 }/{ $value2 } (mais antigas primeiro):
 cli-message-id = { "    " }id: { $value0 }
+cli-message-for-session = { "    " }só a sessão { $value0 } pode coletá-la
+cli-message-for-environment = { "    " }só o ambiente { $value0 } pode retirá-la
+cli-message-expires-at = { "    " }expira em { $value0 }
+cli-message-broadcast = { "    " }transmissão: cada sessão pode coletá-la uma vez
+cli-message-broadcast-claimed = { "    " }transmissão: você já a coletou
+cli-message-server-does-not-filter-claimable-mail = este servidor não aceita --claimable-only; atualize-o ou liste sem a opção
+cli-message-server-does-not-broadcast = este servidor não aceita --broadcast e enfileirou a mensagem { $value0 } como correio comum que uma só sessão coleta; retire-a com `ai-memory message cancel --id { $value0 }` e atualize o servidor
+cli-message-server-does-not-address-session = este servidor não suporta --to-session e enfileirou a mensagem { $value0 } como correio que qualquer sessão pode retirar; retire-a com `ai-memory message cancel --id { $value0 }` e atualize o servidor
+cli-message-server-does-not-route-environment = este servidor não suporta --to-environment e enfileirou a mensagem { $value0 } como correio que qualquer ambiente pode retirar; retire-a com `ai-memory message cancel --id { $value0 }` e atualize o servidor
+cli-message-invalid-expiry = --expires-at deve indicar um instante futuro em RFC 3339 ou uma data no formato AAAA-MM-DD
+cli-message-unconfirmed-expiry = o servidor enfileirou a mensagem { $value0 }, mas não confirmou --expires-at. Ela pode ficar disponível por tempo indeterminado. Cancele a mensagem com `ai-memory message cancel --id { $value0 }` e atualize o servidor
 cli-message-no-pending-messages-in-workspace-project-s-inbox = Nenhuma mensagem pendente na caixa de entrada de { $value0 }/{ $value1 }.
 cli-message-message-cancel-requires-exactly-one-of-id-message-id-or-all = message cancel exige exatamente um de --id <MESSAGE_ID> ou --all
 cli-message-cancelled-message-in-workspace-project = { $value0 } { $value1 ->
         [one] mensagem cancelada
        *[other] mensagens canceladas
     } em { $value2 }/{ $value3 }.
+cli-message-purge-none = Nenhuma mensagem foi coletada ou cancelada há pelo menos { $value0 } { $value0 ->
+        [one] dia
+       *[other] dias
+    }.
+cli-message-purge-would-remove = Removeria { $value0 } { $value0 ->
+        [one] mensagem finalizada
+       *[other] mensagens finalizadas
+    } (coletadas ou canceladas há pelo menos { $value1 } { $value1 ->
+        [one] dia
+       *[other] dias
+    }) (simulação).
+cli-message-purge-removed = { $value0 } { $value0 ->
+        [one] mensagem finalizada removida
+       *[other] mensagens finalizadas removidas
+    } (coletadas ou canceladas há pelo menos { $value1 } { $value1 ->
+        [one] dia
+       *[other] dias
+    }).
+cli-message-purge-project = { "  " }{ $value0 }/{ $value1 }: { $value2 } removidas, { $value3 } mantidas
+cli-message-purge-last-message = { " " }(última mensagem)
+cli-message-purge-last-message-note = Um projeto marcado com "última mensagem" fica sem mensagens após esta limpeza, então as mensagens deixam de impedir que a limpeza agendada de projetos vazios o remova.
+cli-message-purge-confirm-hint = Nada foi apagado. Execute de novo com --confirm para apagar estas mensagens.
 cli-mod-ai-memory-scope-workspace-project-from = ai-memory: escopo { $value0 }/{ $value1 } ({ $value2 } de { $value3 })
 cli-mod-project-candidate-does-not-exist = o projeto candidato não existe: { $value0 }
 cli-mod-could-not-derive-project-name-from = não foi possível derivar o nome do projeto de { $value0 }
@@ -97,7 +138,7 @@ cli-move-project-moved-pages-pages-copied-merged-into-existing-project-tail = Mo
 cli-move-project-warning-skipped-count-page-s-could-not-be-read-from-the-source-and-were-skip = Aviso: { $value0 } página(s) da origem não puderam ser lidas e foram ignoradas; a origem NÃO foi eliminada. Corrija e execute novamente.
 cli-move-project-path-conflict-s-source-page-kept-under-a-de-duplicated-path-both-versions-pr = { $value0 } conflito(s) de caminho — página de origem mantida em caminho sem duplicação (ambas as versões preservadas):
 cli-move-session-dry-run-nothing-was-written-re-run-with-confirm-to-apply = { "\u000A" }(simulação; nada foi gravado){ "\u000A" }Execute novamente com --confirm para aplicar:{ "\u000A" }{ "\u000A" }  { $value0 }
-cli-pending-writes-no-pending-writes = (nenhuma gravação pendente)
+cli-pending-writes-no-pending-writes = (nenhuma gravação pendente em { $value0 }/{ $value1 })
 cli-pending-writes-body = { "\u000A" }{ $value0 }{ "\u000A" }{ "\u000A" }--- conteúdo ---{ "\u000A" }{ $value1 }
 cli-pending-writes-approved = ✓ aprovado { $value0 }
 cli-pending-writes-rejected = ✓ rejeitado { $value0 }
@@ -119,6 +160,7 @@ cli-purge-project-purge-project-is-destructive-and-irreversible-re-run-with-conf
 cli-purge-project-the-following-workstream-segment-directories-are-now-orphaned-under-data-dir = Os seguintes diretórios de segmentos de workstreams ficaram órfãos em <data_dir>/raw/workstreams/ e podem ser removidos:
 cli-purge-project-warning-wiki-file-s-could-not-be-removed-from-disk-db-rows-are-gone = Aviso: { $value0 } arquivo(s) da wiki não puderam ser removidos do disco (os registros do banco foram removidos).
 cli-purge-project-database-compacted-freed-bytes-reclaimed = Banco de dados compactado: bytes liberados recuperados.
+cli-purge-project-registry-warning = O servidor excluiu o projeto, mas o cliente não conseguiu atualizar o registro local de checkouts ({ $value0 }).
 cli-purge-project-note-this-was-a-logical-delete-the-project-is-unreachable-through-the-api-an = Nota: esta foi uma exclusão lógica. O projeto está inacessível pela API e pela busca, mas seus bytes permanecem no arquivo do banco até sua reescrita. Execute novamente com --compact para recuperá-los (operação lenta) e veja docs/lifecycle-ops.md para entender suas garantias e limitações.
 cli-purge-session-session-id-session-id-is-not-a-uuid-pass-the-full-sessions-id-value-a-prefix = `--session-id { $value0 }` não é um UUID. Informe o valor completo de `sessions.id`; um prefixo ou ID de workstream não corresponderá.
 cli-purge-session-purge-session-is-destructive-and-irreversible-re-run-with-confirm-to-proceed = purge-session é destrutivo e irreversível.{ "\u000A" }Execute novamente com --confirm para prosseguir:{ "\u000A" }{ "\u000A" }  ai-memory purge-session --workspace { $value0 } --project { $value1 } --session-id { $value2 } --confirm
@@ -163,6 +205,8 @@ cli-reset-dry-run-pass-confirm-to-wipe = (simulação; informe --confirm para ap
 cli-restore-source-tarball-not-found = arquivo de origem { $value0 } não encontrado
 cli-restore-restored = restaurado { $value0 } -> { $value1 }
 cli-restore-restored-the-backup-s-config-toml = config.toml do backup restaurado
+cli-restore-kept-explicit-config = A configuração explícita em { $value0 } foi mantida. A cópia do backup está em { $value1 }. Revise a cópia antes de adotá-la, pois uma configuração pode executar comandos e redirecionar dados.
+cli-restore-explicit-config-pepper-mismatch = A restauração foi interrompida antes de substituir os dados porque as chaves de API do backup exigem outro pepper. Defina o [auth].token_pepper original na configuração explícita em { $value0 } ou pela variável AI_MEMORY_AUTH__TOKEN_PEPPER antes de tentar novamente.
 cli-restore-reading-backup-config = lendo o config.toml do backup
 cli-restore-backup-config-invalid-toml = o config.toml do backup contém TOML inválido; os dados atuais foram preservados
 cli-restore-kept-the-live-config-toml-the-backup-s-copy-is-at-a-config-can-run-commands = config.toml atual mantido; a cópia do backup está em { $value0 }. Uma configuração pode executar comandos e redirecionar dados: revise antes de adotá-la ou execute novamente com --with-config para restaurá-la no local.
@@ -199,6 +243,7 @@ cli-setup-agent-opencode-dialect-is-valid-only-with-agent-opencode-not = --openc
 cli-setup-agent-cline-discovers-generated-hook-files-in-the-host-user-s-hook-directory-run-a = O Cline descobre arquivos de hooks gerados no diretório de hooks do usuário do host; execute `ai-memory install-hooks --agent cline --apply` nesse host
 cli-setup-agent-internal-generated-integration-should-have-returned-before-staging-hooks = interno: a integração gerada deveria ter retornado antes de preparar os hooks
 cli-setup-agent-ai-memory-setup-agent-emits-shell-powershell-hook-bundles-for-agent-sub-thes = [ai-memory] setup-agent emite pacotes de hooks shell/PowerShell para { $value0 }; esses pacotes remotos/de compatibilidade não impõem a capacidade de política de captura v1. Instale hooks nativos locais quando for necessário impor a política.
+cli-setup-agent-empty-hook-bundle = Nenhum script de hook encontrado em { $value0 }. Verifique o pacote ou passe --source <dir>.
 cli-setup-agent-extracted-copied-hook-script-s-from-to = ✓ { $value0 } script(s) de hooks extraído(s) de { $value1 } para { $value2 }
 cli-setup-agent-internal-generated-integration-should-have-returned-before-emitting-staged-h = interno: a integração gerada deveria ter retornado antes de emitir os hooks preparados
 cli-setup-agent-label-uses-a-typescript-extension-plugin-not-extracted-shell-scripts = # { $value0 } usa uma extensão/plugin TypeScript, não scripts shell extraídos.
@@ -219,6 +264,7 @@ cli-show-ai-memory-client-project-registry-unavailable-using-scan-results = ai-m
 cli-show-ai-memory-ignored-stale-client-project-link = ai-memory: vínculo de projeto desatualizado ignorado { $value0 }/{ $value1 } ({ $value2 })
 cli-show-ai-memory-ignored-additional-stale-client-project-links = ai-memory: { $value0 } vínculos adicionais de projetos desatualizados ignorados
 cli-show-checkout-scope-changed-after-it-was-listed-expected-found-rerun-ai-memory-sh = o escopo do checkout mudou desde a listagem: esperado { $value0 }/{ $value1 }, encontrado { $value2 }/{ $value3 }; execute `ai-memory show` novamente
+cli-show-renamed-checkout-needs-the-server = { $value0 }/{ $value1 } é selecionado pelo ID do projeto porque o marcador do checkout ainda indica { $value2 }. Assim como `ai-memory run` nesse checkout, uma inicialização selecionada por ID precisa de um servidor acessível; inicie-o e tente novamente.
 cli-uninstall-would-run-program = executaria `{ $value0 } { $value1 }`
 cli-uninstall-note-run-ai-memory-uninstall-only-hooks-apply-inside-every-other-checkout-th = nota: execute `ai-memory uninstall --only hooks --apply` em cada outro checkout que usou `install-hooks --scope project`; seu .claude/settings.local.json continua chamando este binário e diretório de dados.
 cli-uninstall-would-purge = eliminaria { $value0 }
@@ -243,20 +289,24 @@ cli-upgrade-skipped-err-re-run-ai-memory-install-hooks-agent-name-scope-project-
 cli-upgrade-skipped-err-re-run-with-the-same-server-url-auth-token-used-originally = { "      " }(ignorado — { $value0 }; execute novamente com os mesmos --server-url / --auth-token usados originalmente)
 cli-upgrade-note-ai-memory-server-url-looks-remote-this-upgrade-refreshed-only-the-local = nota: AI_MEMORY_SERVER_URL={ $value0 } parece remoto — esta atualização modificou somente o binário e os hooks locais; implante o servidor remoto separadamente
 cli-workstream-search-no-matching-managed-workstream-events = Nenhum evento de workstream gerenciado correspondente.
+cli-workstream-search-ignored-cursor = O servidor retornou eventos com sequência igual ou superior à indicada por --before-sequence. Atualize o servidor para paginar os eventos anteriores.
 cli-workstream-search-event = ## Evento { $value0 } | { $value1 } | { $value2 }
 cli-workstream-search-source-record = Registro de origem: { $value0 }
 cli-workstream-search-provenance = Proveniência: { $value0 }
 cli-workstreams-warning-the-ai-memory-server-ignored-workstream-pagination-showing-its-first = aviso: o servidor ai-memory ignorou a paginação dos workstreams; exibindo os primeiros { $value0 }. Atualize o servidor para listar todos.
 cli-write-page-path-was-passed-empty-specify-the-wiki-page-path-to-write = --path foi informado vazio; especifique o caminho da página da wiki a gravar
 cli-write-page-wrote-page-id-under = ✓ { $value0 } gravada (page_id={ $value1 }) em { $value2 }/{ $value3 }
-cli-install-hooks-scope-project-is-only-supported-for-agent-claude-code-ai-memory-writes-no-pr = `--scope project` só tem suporte com `--agent claude-code`; ai-memory não grava arquivos locais de hooks do projeto para { $value0 }
+cli-write-page-allow-text-kept = mantido sem ocultar por --allow-text: { $value0 } ×{ $value1 }
+cli-write-page-allow-text-not-applied = aviso: o servidor não aplicou --allow-text (é anterior à opção), então o texto desta página foi ocultado como de costume
+cli-install-hooks-scope-project-is-only-supported-for-agent-claude-code-ai-memory-writes-no-pr = `--scope project` só tem suporte com `--agent claude-code` e `--agent cline`; ai-memory não grava arquivos locais de hooks do projeto para { $value0 }
 cli-install-hooks-ai-memory-warning-could-not-persist-the-hook-auth-token-under-e-the-token-co = [ai-memory] aviso: não foi possível persistir o token de autenticação dos hooks em { $value0 } ({ $value1 }). O token vem de [auth].bearer_token_file e nunca é embutido na configuração de um agente; estes hooks não serão autenticados até que o diretório de dados permita gravação e `install-hooks --apply` seja executado novamente.
 cli-install-hooks-ai-memory-warning-could-not-persist-the-hook-auth-token-under-e-embedding-it = [ai-memory] aviso: não foi possível persistir o token de autenticação dos hooks em { $value0 } ({ $value1 }); embutindo na configuração de hooks renderizada para manter a captura funcionando. O token fica legível nesse arquivo / nos argumentos do processo. Para evitar isso (recomendado), instale com um diretório de dados do host que permita gravação — por exemplo, `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` para o wrapper Docker — ou um binário nativo `ai-memory`.
 cli-install-hooks-ai-memory-hooks-installing-for-user-user = [ai-memory] instalando hooks para o usuário: { $value0 }
 cli-install-hooks-ai-memory-capture-policy-capability-v1-enforced-by-this-selected-integration = [ai-memory] capacidade de política de captura v1 imposta pela integração selecionada; execute --apply novamente para atualizar instalações existentes.
 cli-install-hooks-ai-memory-selected-shell-powershell-compatibility-path-does-not-enforce-capt = [ai-memory] o caminho de compatibilidade shell/PowerShell selecionado não impõe a política de captura v1; use uma seleção de plataforma nativa ou integração gerada.
-cli-install-hooks-capture-assistant-requires-agent-claude-code-codex-or-opencode2-on-a-native = --capture-assistant exige --agent claude-code, codex ou opencode2 em uma plataforma de hooks nativa (PosixNative/WindowsNative). A seleção atual usa scripts alternativos ou outro agente, onde a opção não pode ter efeito. Remova --capture-assistant ou mude para uma instalação nativa compatível.
+cli-install-hooks-capture-assistant-requires-agent-claude-code-codex-or-opencode2-on-a-native = --capture-assistant exige --agent claude-code, codex, opencode2, antigravity-cli, junie, omp ou pi em uma plataforma de hooks nativa (PosixNative/WindowsNative). A seleção atual usa scripts alternativos ou outro agente, onde a opção não pode ter efeito. Remova --capture-assistant ou mude para uma instalação nativa compatível.
 cli-install-hooks-no-capture-prompts-and-capture-prompts-require-agent-claude-code-other-agent = --no-capture-prompts e --capture-prompts exigem --agent claude-code. Outros agentes podem usar o hook de prompt para entregar contexto de transferência; removê-lo pode interromper a continuidade entre agentes.
+cli-install-hooks-claude-interrupt-skipped = [ai-memory] nota: o Claude Code { $value0 } não conhece o evento de hook Interrupt (adicionado na 2.1.335), então ele ficou de fora. Rode este comando de novo depois de atualizar o Claude Code para adicioná-lo.
 cli-install-hooks-capture-mode-capture-mode = modo de captura: { $value0 }
 cli-install-hooks-repositories-without-a-ai-memory-toml-marker-emit-no-lifecycle-events = { "  " }repositórios sem marcador .ai-memory.toml não emitem eventos de ciclo de vida
 cli-install-hooks-warning-this-install-uses-script-hooks-which-post-directly-and-cannot-enforc = { "  " }AVISO: esta instalação usa hooks em scripts, que enviam POST diretamente e não podem impor o modo. A lista de permissões está armazenada, mas NÃO está em vigor aqui.
@@ -267,6 +317,7 @@ cli-api-key-rotating-api-credential = renovando credencial de API
 cli-api-key-revoking-api-credential = revogando credencial de API
 cli-api-key-revoked-api-key = ✓ chave de API '{ $value0 }' revogada
 cli-api-key-verb-api-key-store-this-token-now-it-will-not-be-shown-again = ✓ chave de API '{ $value1 }' ({ $value2 }): { $value0 }{ "\u000A" }{ "\u000A" }Salve este token agora — ele NÃO será exibido novamente.
+cli-api-key-token-not-delivered = O servidor emitiu um token para a chave de API '{ $value0 }', mas o stdout fechou antes de ele ser escrito. Execute `ai-memory api-key rotate { $value0 }` para obter um novo.
 cli-auth-issuer-is-required-for-auth-login-oidc-device = --issuer é obrigatório para `auth login oidc-device`
 cli-auth-client-id-is-required-for-auth-login-oidc-device = --client-id é obrigatório para `auth login oidc-device`
 cli-auth-enable-auth-already-required-by-ai-memory-auth-token-or-auth-bearer-token-nothing-c = autenticação: já exigida por AI_MEMORY_AUTH_TOKEN ou [auth].bearer_token; nada alterado.
@@ -292,6 +343,9 @@ cli-auto-improve-report-findings = Constatações: { $value0 }
 cli-auto-improve-report-more = { "  " }... mais { $value0 }
 cli-backfill-locating-the-local-harness-session-stores = localizando os armazenamentos locais de sessões dos clientes
 cli-backfill-ai-memory-session-skipped-skipped-oversized-transcript-record-s-the-rest-was = ai-memory: { $value0 }, sessão { $value1 }: { $value2 } registro(s) de transcrição acima do tamanho limite ignorado(s); o restante foi importado
+cli-backfill-session-stopped-at-the-page-limit = ai-memory: { $value0 }, sessão { $value1 }: { $value2 } evento(s) importado(s); a importação parou no limite de backfill de { $value3 } páginas e os eventos posteriores não foram importados
+cli-backfill-session-stopped-at-the-event-limit = ai-memory: { $value0 }, sessão { $value1 }: { $value2 } evento(s) importado(s); a importação parou no limite de backfill de { $value3 } eventos e os eventos posteriores não foram importados
+cli-backfill-session-stopped-at-the-byte-limit = ai-memory: { $value0 }, sessão { $value1 }: { $value2 } evento(s) importado(s); a importação parou no limite de backfill de { $value3 } bytes e os eventos posteriores não foram importados
 cli-backfill-ai-memory-capture-mode-is-allowlist-and-this-checkout-has-no-ai-memory-toml = ai-memory: o modo de captura é allowlist e este checkout não tem um marcador .ai-memory.toml que habilite a captura (ou o marcador está ilegível) — nada para importar em { $value0 }/{ $value1 }.
 cli-backfill-ai-memory-already-has-captured-sessions-nothing-to-backfill-use-force-to-imp = ai-memory: { $value0 }/{ $value1 } já contém sessões capturadas — nada para importar (use --force para importar mesmo assim).
 cli-backfill-ai-memory-would-import-local-session-s-into-dry-run = ai-memory: importaria { $value0 } sessão(ões) local(is) para { $value1 }/{ $value2 } (simulação).
@@ -349,6 +403,7 @@ cli-doctor-has-no-schema-version-so-every-muse-command-fails-at-startup-add-sche
 cli-doctor-plugin-plugin-id-for-agent = { "  " }plugin: { $value0 } { $value1 } para { $value2 } ({ $value3 }){ "\u000A" }
 cli-doctor-the-agent-plugin-is-version-but-this-binary-is-run-ai-memory-upgrade-it-upda = ⚠ O plugin { $value0 } está na versão { $value1 }, mas este binário é { $value2 }. Execute `ai-memory upgrade` (também atualiza o plugin do Claude Code) ou atualize o plugin em { $value3 }.{ "\u000A" }
 cli-doctor-agent-also-has-ai-memory-settings-file-hooks-in-consequence-keep-one-remove = ⚠ { $value0 } também tem hooks ai-memory no arquivo de configurações { $value1 }. { $value2 }. Mantenha apenas uma instalação: remova as entradas ai-memory desse arquivo ou execute `{ $value3 }`.{ "\u000A" }
+cli-doctor-hook-events-have-no-bounded-timeout-in-value1-run-value2-to-add-one = ⚠ Eventos de hook do Claude Code sem timeout: { $value0 } em { $value1 }. Um host sobrecarregado pode segurar uma chamada de ferramenta pelo padrão do harness. Rode `{ $value2 }` para adicionar.{ "\u000A" }
 cli-doctor-the-ai-memory-routing-skills-are-installed-in-as-well-as-in-the-plugin-so-ag = ⚠ As skills de roteamento do ai-memory estão instaladas em { $value0 } e no plugin, então { $value1 } carrega ambas as cópias. Mantenha apenas uma: `ai-memory uninstall --only skills --apply` remove as instaladas.{ "\u000A" }
 cli-doctor-an-ai-memory-mcp-server-is-registered-in-as-well-as-by-the-plugin-so-agent-l = ⚠ Um servidor MCP ai-memory está registrado em { $value0 } e pelo plugin, então { $value1 } lista as ferramentas de memória duas vezes. Mantenha apenas um.{ "\u000A" }
 cli-doctor-setting-is-set-in-your-claude-code-settings-the-plugin-s-hooks-do-not-run-an = ⚠ { $value0 } está definido nas configurações do Claude Code: os hooks do plugin não são executados e as sessões não são capturadas.{ "\u000A" }
@@ -387,6 +442,7 @@ cli-install-mcp-ai-memory-warning-already-holds-a-different-key-for-this-install
 cli-install-mcp-ai-memory-warning-could-not-store-the-key-under-e-keeping-it-in-the-mcp-entr = [ai-memory] aviso: não foi possível armazenar a chave em { $value0 } ({ $value1 }); mantendo-a na entrada MCP
 cli-install-mcp-prime-agent-reads-the-token-from-prime-agent-token-env-export-it-where-you-l = { "  " }O Prime Agent lê o token de ${ $value0 }; exporte a variável onde você inicia prime-agent.
 cli-install-mcp-codex-reads-the-token-from-prime-agent-token-env-export-it-where-you-launch = { "  " }O Codex lê o token de ${ $value0 }; exporte a variável onde você inicia codex.
+cli-install-mcp-entry-kept-disabled = { "  " }aviso do ai-memory: { $path } mantém o servidor MCP '{ $name }' desligado, então o { $client } não carrega o ai-memory até você religá-lo ali.
 cli-install-mcp-refusing-to-replace-user-owned-opencode-mcp-entry-in-the-selected-major-vers = recusando substituir a entrada MCP OpenCode '{ $value0 }', pertencente ao usuário, no local da versão principal selecionada
 cli-install-mcp-refusing-to-replace-a-user-owned-opencode-mcp-entry-in-the-selected-major-ve = recusando substituir a entrada MCP OpenCode '{ $value0 }', pertencente ao usuário, no local da versão principal selecionada ao migrar a entrada alternativa gerada
 cli-install-mcp-ai-memory-warning-preserving-ambiguous-opencode-mcp-entry-in-the-alternate-m = [ai-memory] aviso: preservando a entrada MCP OpenCode ambígua '{ $value0 }' no local da versão principal alternativa
@@ -410,10 +466,13 @@ cli-llm-test-prompt-is-required-unless-server-is-passed = --prompt é obrigatór
 cli-llm-test-calling-provider-for-structured-output = chamando provedor para saída estruturada
 cli-llm-test-calling-provider = chamando provedor
 cli-message-popped-message-for-workspace-project = Mensagem { $value0 } coletada para { $value1 }/{ $value2 }.
+cli-message-pop-stdout-closed = A mensagem { $value0 } foi coletada da caixa de entrada de { $value1 }/{ $value2 }, mas o stdout fechou antes de ela ser escrita, e também não foi possível escrevê-la no stderr.
+cli-message-pop-stdout-closed-copied-to-stderr = A mensagem { $value0 } foi coletada da caixa de entrada de { $value1 }/{ $value2 }, mas o stdout fechou antes de ela ser escrita. A saída acima, no stderr, é a única cópia.
 cli-message-from-agent = { "  " }de: { $value0 }/{ $value1 } (agente: { $value2 })
 cli-message-sent-by = { "  " }enviada por: { $value0 }
 cli-message-subject = { "  " }assunto: { $value0 }
 cli-message-nature = { "  " }natureza: { $value0 }
+cli-message-intent = { "  " }intenção: { $value0 }
 cli-message-created = { "  " }criação: { $value0 }
 cli-message-evidence = evidência: { $value0 }
 cli-mod-getting-cwd-for-project-auto-detect = obtendo CWD para detecção automática do projeto
@@ -447,6 +506,7 @@ cli-profile-scope-one-private-profile-per-user-pass-user-name-to-inspect-one = {
 cli-profile-scope-no-profile-entries-yet = { "  " }escopo: nenhuma entrada de perfil ainda
 cli-profile-digest-at-session-start-baseline-for-new-projects-bytes = { "  " }resumo no início da sessão: { $value0 } (base para novos projetos: { $value1 } bytes)
 cli-profile-min-projects-apply-max-lines-llm = { "  " }min_projects = { $value0 }, apply_max_lines = { $value1 }, llm = { $value2 }
+cli-profile-min-sessions-do-not-record = { "  " }min_sessions = { $value0 }, do_not_record = { $value1 }
 cli-profile-every-project-contributes = { "  " }todos os projetos contribuem
 cli-profile-projects-that-opted-out-profile-contribute-false = { "  " }projetos que não contribuem ([profile] contribute = false):
 cli-profile-listing-the-profile = listando o perfil
@@ -467,6 +527,7 @@ cli-profile-project-more-needed-people = { "  " }{ $value0 } ({ $value1 } { $val
     }, faltam mais { $value3 }{ $value4 })
 cli-profile-edited-by-hand-left-alone = Editada manualmente, mantida sem alterações: { $value0 }
 cli-profile-forgotten-stays-out-until-you-say-it-again = Esquecida, permanece fora até ser declarada novamente: { $value0 }
+cli-profile-blocked-by-do-not-record = Bloqueada permanentemente por do_not_record: { $value0 }
 cli-profile-fix-a-wrong-entry-ai-memory-profile-forget-path-reword-it-by-editing-the-pag = Corrija uma entrada errada: `ai-memory profile forget <path>`; reformule editando a página (assim ela permanece sob seu controle).
 cli-profile-rebuilding-the-profile = reconstruindo o perfil
 cli-profile-rebuilt-the-profile-read-project-new-candidate-entr-written-unchanged = Perfil { $value0 } reconstruído: { $value1 } { $value2 ->
@@ -497,6 +558,7 @@ cli-project-registry-canonicalizing-project-binding-checkout = normalizando o ch
 cli-project-registry-locking-client-project-registry = bloqueando o registro de projetos do cliente
 cli-project-registry-serializing-client-project-registry = serializando o registro de projetos do cliente
 cli-read-page-path = caminho: { $value0 }{ "\u000A" }
+cli-read-page-source = origem: { $value0 }{ "\u000A" }
 cli-recent-page-s = { $value0 } página(s):{ "\u000A" }
 cli-recovery-acquiring-the-recovery-spool-lock = adquirindo o bloqueio do spool de recuperação
 cli-recovery-restoring-previously-quarantined-hook-events = restaurando eventos de hooks anteriormente em quarentena
@@ -571,6 +633,8 @@ cli-setup-create-the-data-dir-and-write-with-a-new-root-bearer-token-in-auth-tok
 cli-setup-keep-the-existing-install-at = { "  " }- manter a instalação existente em { $value0 } ({ $value1 })
 cli-setup-install-and-start-a-at = { "  " }- instalar e iniciar um { $value0 } em { $value1 }{ $value2 }
 cli-setup-service-reason-2 = { "  " }- serviço: { $value0 }
+cli-setup-model-download = Na próxima vez que iniciar, o servidor baixa o modelo local de embedding { $value0 } (cerca de { $value1 } MB) de { $value2 } para { $value3 }. A requisição não envia nenhum dado seu; a Hugging Face vê seu endereço IP e o horário. Para desativar, defina `embedding_provider = "none"` em { $value4 } antes de o servidor iniciar.
+cli-setup-model-download-no-config = Esse arquivo ainda não existe: execute `ai-memory init` para criá-lo, edite-o e depois execute `ai-memory setup`.
 cli-setup-wire-no-agent-none-name-one-with-agent-name = { "  " }- não configurar nenhum agente: nenhum { $value0 }; indique um com --agent <name>
 cli-setup-wire-these-agents = { "  " }- configurar estes agentes:
 cli-setup-number-name-leave-it-to-its-enabled-ai-memory-plugin-which-carries-the-hooks = { "      " }{ $value0 }. { $value1 }: manter com seu plugin ai-memory habilitado ({ $value2 }), que fornece os hooks, a entrada MCP e as skills
@@ -657,6 +721,7 @@ cli-user-verb-user = ✓ usuário '{ $value1 }': { $value0 }
 cli-user-name-name = { "  " }nome:  { $value0 }
 cli-user-email-email = { "  " }email: { $value0 }
 cli-user-role-store-this-temporary-password-now-it-will-not-be-shown-again-the-user-m = { "  " }função: { $value0 }{ "\u000A" }{ "\u000A" }Salve esta senha temporária agora — ela NÃO será exibida novamente. O usuário precisa alterá-la no próximo acesso.
+cli-user-password-not-delivered = O servidor definiu uma senha temporária para o usuário '{ $value0 }', mas o stdout fechou antes de ela ser escrita. Execute `ai-memory user reset-password { $value0 }` para obter uma nova.
 cli-workstreams-inspecting-managed-workstream-checkout = examinando checkout do workstream gerenciado
 cli-workstreams-workstream-pagination-offset-overflow = estouro do deslocamento de paginação de workstreams
 cli-workstreams-managed-workstreams-for-workspace-project = Workstreams gerenciados para { $value0 }/{ $value1 }:{ "\u000A" }
@@ -684,6 +749,7 @@ cli-presentation-agent-coverage = Cobertura dos agentes
 cli-presentation-agent-row = { "  " }{ $value0 } { $value1 } { $value2 } locais ({ $value3 } recentes) → { $value4 } capturadas
 cli-presentation-no-captured-session-check-the-external-producer-and-repository-policy = { "      " }Nenhuma sessão capturada: verifique o produtor externo e a política do repositório.
 cli-presentation-ran-here-but-nothing-was-captured-install-its-hook-ai-memory-install-hooks-a = { "      " }└ executado aqui, mas nada foi capturado — instale seu hook:{ "\u000A" }        ai-memory install-hooks --agent { $value0 } --apply
+cli-presentation-claude-code-uncaptured-may-be-an-sdk-or-acp-host-without-user-setting-sources = { "      " }  se iniciado por um host SDK/ACP (--setting-sources sem `user`, ou CLAUDE_AGENT_SDK_*), hooks e plugins de nível de usuário não são carregados; instale na pasta de execução:{ "\u000A" }        ai-memory install-hooks --agent claude-code --apply --config-file <pasta-de-execução>/.claude/settings.local.json
 cli-presentation-count-session-s-contain-events-from-multiple-capture-sources-backfill-can-al = { "      " }{ $value0 } sessão(ões) contêm eventos de várias fontes de captura.{ "\u000A" }      A importação do histórico também pode misturar metadados de origem; isso não comprova captura duplicada.
 cli-presentation-native-memory-file = { "      " }memória nativa: { $value0 } ({ $value1 } { $value2 ->
         [one] arquivo
@@ -827,3 +893,12 @@ cli-run-project-split-explain = 🔀 Esta sessão está em { $workspace }/{ $old
 cli-run-project-split-prompt = Renomear e continuar? [S/n]{ " " }
 cli-run-project-split-repaired = Renomeado { $workspace }/{ $old } → { $workspace }/{ $new }; iniciando a sessão de novo.
 cli-repair-split-done = Unidos: { $workspace }/{ $project } agora é dono de { $identity }; o projeto vazio fica guardado como { $workspace }/{ $archived }.
+cli-reclaim-ledger-versions-breakdown = { $value0 } versão(ões) substituída(s); { $value1 } linha(s) atual(is).
+cli-reclaim-ledger-versions-would-delete-total = Excluiria { $value0 } linha(s) do registro em { $value1 } caminho(s), contendo { $value2 } de conteúdo de páginas.
+cli-reclaim-ledger-versions-deleted-total = { $value0 } linha(s) do registro excluída(s) em { $value1 } caminho(s), contendo { $value2 } de conteúdo de páginas.
+
+cli-http-launch-endpoint-hint = O endereço configurado { $value0 } não retornou a resposta de saúde esperada do ai-memory. Outro serviço pode estar usando esse endereço, ou a URL do servidor ou o roteamento do proxy pode estar incorreto. Verifique qual processo usa a porta e confira a URL configurada (incluindo o caminho base). Use uma porta livre para o ai-memory e atualize seus clientes, ou mova o serviço conflitante; depois execute `ai-memory setup` para uma instalação local. O erro HTTP abaixo é a falha original da inicialização.
+cli-http-launch-route-hint = O endereço { $value0 } retornou o JSON de saúde esperado, mas recusou a solicitação de workstream gerenciado. Verifique se o servidor oferece suporte a workstreams gerenciados e se o proxy encaminha essa rota e método HTTP. O erro HTTP abaixo é a falha original da inicialização.
+cli-http-server-response-empty = { $method } { $path }: o servidor retornou { $status }
+cli-http-unexpected-json = era esperada uma resposta JSON compatível com este comando; o servidor retornou uma resposta incompatível
+cli-http-launch-response-hint = O endereço { $value0 } retornou o JSON de saúde esperado, mas a CLI não conseguiu ler a resposta do workstream gerenciado. A operação pode ter sido concluída. Inspecione a resposta do servidor ou proxy antes de tentar novamente. Os detalhes da resposta original aparecem abaixo.

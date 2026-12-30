@@ -17,6 +17,7 @@ use crate::cli::{
 };
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json, patch_json, post_json};
+use crate::terminal::{out, outln};
 
 #[derive(Debug, Deserialize, Serialize)]
 struct UserRow {
@@ -131,14 +132,17 @@ async fn list(ep: &ServerEndpoint, args: UserListArgs) -> Result<()> {
         .await
         .context(i18n.text("cli-user-listing-users"))?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp.users)?);
+        outln!("{}", serde_json::to_string_pretty(&resp.users)?)?;
         return Ok(());
     }
     if resp.users.is_empty() {
-        println!("{}", i18n.text("cli-user-no-registered-users"));
+        outln!("{}", i18n.text("cli-user-no-registered-users"))?;
         return Ok(());
     }
-    write_users(&resp.users, &mut io::stdout().lock())
+    let mut table = Vec::new();
+    write_users(&resp.users, &mut table)?;
+    out!("{}", String::from_utf8_lossy(&table))?;
+    Ok(())
 }
 
 /// Lay out the users table using terminal display-cell widths. Usernames and
@@ -311,14 +315,11 @@ fn print_temp_password(
     json: bool,
     verb: &str,
 ) -> Result<()> {
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "user": &resp.user,
-                "temporary_password": &resp.temporary_password
-            }))?
-        );
+    let output = if json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "user": &resp.user,
+            "temporary_password": &resp.temporary_password
+        }))?
     } else {
         let mut stderr = io::stderr().lock();
         let _ = writeln!(
@@ -349,7 +350,17 @@ fn print_temp_password(
         let _ = writeln!(
             stderr,
             "{}", i18n.format("cli-user-role-store-this-temporary-password-now-it-will-not-be-shown-again-the-user-m", &[("value0", terminal_text(&resp.user.role))]));
-        println!("{}", terminal_text(&resp.temporary_password));
+        terminal_text(&resp.temporary_password)
+    };
+    // The password is shown once; a closed stdout must not pass for success (#3292).
+    if !crate::terminal::deliver_stdout(&format!("{output}\n"))? {
+        bail!(
+            "{}",
+            i18n.one(
+                "cli-user-password-not-delivered",
+                terminal_text(display_username(&resp.user.username))
+            )
+        );
     }
     Ok(())
 }
@@ -365,12 +376,7 @@ fn confirm(prompt: &str) -> Result<()> {
     if n == 0 {
         bail!("aborted (no input)");
     }
-    let trimmed = buf.trim();
-    if !trimmed.eq_ignore_ascii_case("y")
-        && !trimmed.eq_ignore_ascii_case("yes")
-        && !trimmed.eq_ignore_ascii_case("s")
-        && !trimmed.eq_ignore_ascii_case("sim")
-    {
+    if !crate::localization::is_affirmative(&buf) {
         bail!("aborted");
     }
     Ok(())

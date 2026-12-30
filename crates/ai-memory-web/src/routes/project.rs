@@ -26,8 +26,8 @@ const MAILBOX_LIMIT: usize = 5;
 /// Recent sessions listed on the project page.
 const SESSION_LIMIT: usize = 20;
 
-/// Sidebar bucket for pages directly under the wiki root.
-const ROOT_FOLDER: &str = "(root)";
+/// Sidebar label for pages directly under the wiki root.
+const ROOT_FOLDER_LABEL: &str = "(root)";
 
 /// Pages listed per sidebar folder before "View all".
 const FOLDER_PREVIEW: usize = 5;
@@ -55,14 +55,15 @@ pub(crate) async fn handler(
     Path((workspace, project)): Path<(String, String)>,
     Query(query): Query<crate::operations::UsageQuery>,
 ) -> Response {
-    let viewer_id = viewer.as_ref().map(|axum::Extension(viewer)| viewer.user());
-    let authorized = match super::authorize_read(&state, viewer, &workspace, &project).await {
+    let caller = super::caller_from_auth(auth, viewer);
+    let authorized = match super::authorize_read(&state, caller, &workspace, &project).await {
         Ok(authorized) => authorized,
         Err(refusal) => return super::page::localized_refusal_response(&i18n, &refusal),
     };
+    let project = super::stored_project_name(&state, &workspace, project, authorized).await;
     let owner = super::api::session_owner_filter_for(actor, auth);
     render(
-        &i18n, &state, workspace, project, viewer_id, authorized, owner, query,
+        &i18n, &state, workspace, project, caller, authorized, owner, query,
     )
     .await
     .into_response()
@@ -74,7 +75,7 @@ async fn render(
     state: &WebState,
     workspace: String,
     project: String,
-    viewer: Option<ai_memory_core::UserId>,
+    viewer: ai_memory_store::ScopeCaller,
     authorized: Option<ResolvedScope>,
     owner: ai_memory_core::OwnerFilter,
     query: crate::operations::UsageQuery,
@@ -107,11 +108,9 @@ async fn render(
     // accessible only through scoped API detail routes.
     let summary = state
         .reader
-        .list_projects_with_stats(viewer)
+        .project_stats_by_name(&workspace, &project, viewer)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .into_iter()
-        .find(|item| item.workspace_name == workspace && item.project_name == project);
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     // Resolved once, reused for every scope-keyed lookup below (agent
     // breakdown, token total, session list). A project with no resolvable
     // scope yet (no sessions recorded) just shows none of those rather than
@@ -198,22 +197,10 @@ async fn render(
     // bundle indexes) than curated knowledge; listing them as peers
     // buried the concepts/decisions/rules a human actually opens this
     // UI for.
-    let mut knowledge_map: BTreeMap<String, Vec<(Option<Timestamp>, PageRow)>> = BTreeMap::new();
-    let mut system_map: BTreeMap<String, Vec<(Option<Timestamp>, PageRow)>> = BTreeMap::new();
+    let mut knowledge_map = BTreeMap::<_, Vec<_>>::new();
+    let mut system_map = BTreeMap::<_, Vec<_>>::new();
     for p in &pages {
-        let folder = p
-            .path
-            .split('/')
-            .next()
-            .and_then(|seg| {
-                // Only treat it as a folder prefix if there's a slash in the path.
-                if p.path.contains('/') {
-                    Some(seg.to_owned())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| ROOT_FOLDER.to_owned());
+        let folder = p.path.split_once('/').map(|(name, _)| name);
         let map = if is_system_page(&p.path) {
             &mut system_map
         } else {
@@ -278,14 +265,17 @@ async fn render(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         None => ai_memory_store::TokenUsageReport::default(),
     };
-    let token_usage = crate::operations::usage_panel(
-        i18n,
-        report,
-        &workspace,
-        &project,
-        &query,
-        &format!("{}?tab=tokens", project_href(&workspace, &project)),
-    );
+    // Paging responses also refreshes the Sessions table from this URL.
+    let mut usage_base = format!("{}?tab=tokens", project_href(&workspace, &project));
+    let (open_only, sort_events) = session_view;
+    if open_only {
+        usage_base.push_str("&state=open");
+    }
+    if sort_events {
+        usage_base.push_str("&sort=events");
+    }
+    let token_usage =
+        crate::operations::usage_panel(i18n, report, &workspace, &project, &query, &usage_base);
     let agents = match &scope {
         Some(scope) => state
             .reader
@@ -328,7 +318,7 @@ async fn render(
 /// Turn grouped pages into sidebar folders: newest first, capped at
 /// `FOLDER_PREVIEW`, each linked to its namespace listing.
 fn to_folders(
-    map: BTreeMap<String, Vec<(Option<Timestamp>, PageRow)>>,
+    map: BTreeMap<Option<&str>, Vec<(Option<Timestamp>, PageRow)>>,
     workspace: &str,
     project: &str,
 ) -> Vec<Folder> {
@@ -336,9 +326,8 @@ fn to_folders(
         .map(|(name, mut rows)| {
             rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
             let total = rows.len();
-            // `(root)` has no namespace URL to hold the rest, so it lists all.
-            let href =
-                (name != ROOT_FOLDER).then(|| page_href(workspace, project, &format!("{name}/")));
+            // Top-level pages have no namespace URL to hold the rest.
+            let href = name.map(|name| page_href(workspace, project, &format!("{name}/")));
             let keep = if href.is_some() {
                 FOLDER_PREVIEW
             } else {
@@ -348,7 +337,7 @@ fn to_folders(
                 href,
                 total,
                 pages: rows.into_iter().take(keep).map(|(_, row)| row).collect(),
-                name,
+                name: name.unwrap_or(ROOT_FOLDER_LABEL).to_owned(),
             }
         })
         .collect()
@@ -366,7 +355,7 @@ async fn mailbox(
     state: &WebState,
     workspace: &str,
     project: &str,
-    viewer: Option<ai_memory_core::UserId>,
+    viewer: ai_memory_store::ScopeCaller,
     authorized: Option<ResolvedScope>,
 ) -> Result<(Vec<MailboxRow>, u64), StatusCode> {
     let Some(scope) = mailbox_scope(state, workspace, project, authorized).await? else {
@@ -393,15 +382,19 @@ async fn mailbox(
                     format!("{workspace}/{project}"),
                     Some(project_href(&workspace, &project)),
                 ),
-                None => ("a project you cannot read".to_owned(), None),
+                None => (i18n.text("web-unreadable-sender"), None),
             };
             MailboxRow {
                 subject: entry
                     .message
                     .subject
                     .filter(|subject| !subject.trim().is_empty())
-                    .unwrap_or_else(|| "(no subject)".to_owned()),
+                    .unwrap_or_else(|| i18n.text("web-untitled-message")),
                 nature: entry.message.nature.as_str(),
+                intent: entry
+                    .message
+                    .intent
+                    .map(ai_memory_core::MessageIntent::as_str),
                 sender,
                 sender_href,
                 snippet: snippet(&entry.message.body),
@@ -463,10 +456,10 @@ async fn sessions(
 
 /// The project whose pages this page lists, or `None` when there is none.
 ///
-/// Matches the exact name, as `list_unexpired_pages` does, so an alias that
-/// resolves to another project cannot put that project's mail beside these
-/// pages. A URL that names no project renders an empty mailbox, as it renders
-/// no pages.
+/// Matches the exact stored name the page list reads by
+/// ([`super::stored_project_name`]), so the mail shown is always the listed
+/// pages' project's. A URL that names no project renders an empty mailbox, as
+/// it renders no pages.
 async fn mailbox_scope(
     state: &WebState,
     workspace: &str,

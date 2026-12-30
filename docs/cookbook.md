@@ -83,20 +83,34 @@ into a hook or a test.
 
 Your agent can pass `source_files` to `memory_write_page`: the repository
 files the page describes, each with the commit it was checked against
-(`[{"path": "bin/deploy.sh", "commit": "3f2a9c1"}]`, up to 16). The server
-stores the list in the page's frontmatter and never opens the files, so it
-works the same against a remote or containerized server. To check a page, read
-it, then run this from the checkout for each entry:
+(`[{"path": "bin/deploy.sh", "commit": "3f2a9c1"}]`, up to 16). Before opening
+a PR or after a refactor, run these commands from your local Git checkout.
+The server must expose the [source-file API](programmatic-memory.md#read-source-file-links)
+through `serve --enable-api` or `serve --enable-web`. The server can run
+remotely because the CLI checks the Git history locally.
+
+```bash
+ai-memory check-diff --base origin/main...HEAD
+ai-memory lint
+```
+
+`check-diff` lists pages linked to files changed on your branch since it
+diverged from `origin/main`. Matches in `_rules/`, `decisions/`, and
+`gotchas/` sort first. `lint` reports `code_stale` when a linked file is
+missing or has changed since its recorded commit.
+
+For a manual check from the checkout, substitute the page's recorded commit
+and source-file path.
 
 ```bash
 git --literal-pathspecs diff --quiet 3f2a9c1 -- bin/deploy.sh
 ```
 
-A non-zero exit, or a path that no longer exists, means the file changed:
-record `memory_feedback` with `signal: "stale"` and a reason such as
-`source-changed: bin/deploy.sh since 3f2a9c1`. The page drops in rank and shows
-up as a `feedback_flagged` finding in `memory_lint`. Rewriting the page with
-the new commit clears the flag.
+When a linked file changed, update the page (and its commit) or record
+`memory_feedback` with `signal: "stale"` and a reason such as
+`source-changed: bin/deploy.sh since 3f2a9c1`. Flagged pages drop in rank and
+appear under `feedback_flagged` (or `code_stale`) in `memory_lint`; rewriting
+the page with the new commit clears both.
 
 ## Recipe: stop re-explaining your habits in every new project
 
@@ -110,11 +124,15 @@ say nothing. A brand-new repository gets the whole baseline, plus a pointer to
 `ai-memory profile apply` for writing it into that repository's rules file.
 
 - You don't have to ask: habits you state in your prompts ("always…", "prefer
-  X over Y", "from now on…") are learned on their own once you say them as a
-  general rule or in two projects. `ai-memory profile review` shows what was
-  learned, from which words, and what is still one project short.
+  X over Y", "from now on…") are learned on their own once you state them as a
+  general rule or repeat them across `[profile] min_projects` (default `2`)
+  projects and `[profile] min_sessions` (default `2`) distinct sessions or
+  curated sources. `ai-memory profile review` shows what was learned, from
+  which words, and what is still waiting on another session or project.
 - See what it holds: `ai-memory profile list`; drop one: `ai-memory profile
-  forget tools/pnpm.md` (it stays dropped until you say it again).
+  forget tools/pnpm.md` (it stays dropped until you say it again). Block a
+  topic permanently across harvests with `[profile] do_not_record = [...]` in
+  `config.toml` or per-scope `profile/_do_not_record.md`.
 - Keep a client project out of it: `[profile] contribute = false` in that
   repository's `.ai-memory.toml`; keep the digest out of one: `consume = false`.
 - Scope an entry to a stack with `applies_to: ["rust"]` on `memory_write_page`
@@ -147,10 +165,12 @@ bring an existing body of documents in as project memory:
   (`memory_write_page`) or the CLI (`ai-memory write-page`), one page per
   document, under a stable prefix like `norms/…`. Then any project can read a
   specific one before implementing (recipe above).
-- **A whole OKF/Obsidian vault or an export from another tool**: use the
-  companion importer (see [`companion-crates.md`](companion-crates.md)). It
-  ingests OMC and external-conversation exports into the store. `ai-memory
-  export-okf` is the inverse (export your wiki as an OKF bundle), useful to see
+- **A whole OKF/Obsidian vault, local documents, or an export from another tool**:
+  use the companion importer (see [`companion-crates.md`](companion-crates.md)).
+  It ingests OMC wikis, external-conversation JSON, `agentmemory` vaults and
+  exports, `claude-mem` SQLite databases, and individual local documents (`document`:
+  PDF, DOCX, PPTX, XLSX, Markdown, VTT/SRT) into the store. `ai-memory
+  export-okf` is the inverse (export your wiki as an OKF v0.3 bundle), useful to see
   the exact on-disk shape your documents should take.
 - The wiki lives at `<data_dir>/wiki/<workspace>/<project>/…` and is plain
   markdown in git, so you can also drop files in and let the file watcher +
@@ -294,7 +314,9 @@ ai-memory-wikisync uninstall-hook --dest docs/wiki   # removes only its block
 In CI, `sync --check` writes nothing and exits `0` in sync, `3` when the
 repository and the server differ, and `4` on conflicts or refusals. A CI
 checkout has no sync state, so it compares the repository with the server
-directly. A GitHub Actions job that flags drift on wiki pull requests:
+directly. If contributors or runners use `core.autocrlf`, configure Git to
+[preserve the wiki's line endings](../companions/ai-memory-wikisync/README.md#preserve-page-line-endings-in-git)
+before committing the first export. A GitHub Actions job that flags drift on wiki pull requests:
 
 ```yaml
 name: team-wiki
@@ -352,7 +374,10 @@ compacted or merged stays in git and the supersession chain, recoverable with
   one). `memory_briefing` then reports the warning count of each project's
   `_lint/report.md`, and a session start in a project with warnings gets one
   line pointing at the report. Duplicate-title findings are ordered by
-  normalized title, with page paths ordered within each group.
+  normalized title, with page paths ordered within each group. Zero-LLM
+  `memory_lint` / `ai-memory lint` runs also flag `ungrounded` compiled pages
+  whose cited `page_sources` observations were all pruned or purged and
+  `code_stale` pages whose `source_files` drifted in git.
 - **Review similar knowledge:** run `memory_lint` (through your agent or the
   CLI); with embeddings configured it emits `similarity_candidate` findings
   for same-topic page pairs, advisory only. Similarity reads shared vocabulary
@@ -431,10 +456,11 @@ attribution, not a role, and it is empty on anonymous and single-operator
 servers, so treat an empty value as not root. The server itself does not check
 who answers. `/web` shows the mailbox and leaves every message pending.
 
-The list is oldest-first, 50 rows by default and 200 at most, so keep the
-inbox you poll from drained. A companion can wake on the `message_send`
-observer webhook, then list; the webhook carries scope and actor, and the
-orchestrator still polls.
+The list is oldest first, 50 rows per page by default and 200 at most.
+If a full page has no match, pass its last `id` as `after_id` to
+`memory_message_list` and keep looking on the next page. A companion can
+wake on the `message_send` observer webhook, then list. The webhook carries
+scope and actor, and the orchestrator still polls.
 
 Full layout and limits:
 [`agent-messaging.md`](agent-messaging.md#operator-decisions-by-subject-and-body).
@@ -547,6 +573,10 @@ ai-memory run --yolo claude
   flags on purpose: they would collide with the harness's own flags (Claude
   Code has a `--worktree`). The credential mounts need ai-jail 2.5.0; toggles
   your installed ai-jail lacks are hidden, and naming one is an error.
+  `--jail=protect-git-metadata` (ai-jail 3.8.0) stops the agent writing
+  `.git/hooks`, `.git/config` and `.gitmodules` while it can still commit.
+  It only goes on: `no-protect-git-metadata` is refused, so ai-memory never
+  turns off a protection your own ai-jail config enables.
 - **Connecting back to ai-memory.** The jailed process automatically receives
   the resolved server URL and URL base path, including a remote server from
   `config.toml`. A root bearer read from `config.toml` or
@@ -593,6 +623,98 @@ ai-memory run --yolo claude
   hands a sandboxed agent your token, so only do it for work you'd trust it
   with; it is deliberately never forwarded automatically.
 
+### Issuing a least-privilege token for `--jail` on a solo server
+
+On a single-operator install whose server uses `[auth].bearer_token_file`,
+`ai-memory run --jail` stops until `AI_MEMORY_AUTH_TOKEN` is set in the
+environment. Issuing a native `aim_` API key (requires `[auth].token_pepper`,
+generated by `ai-memory init`; see [`users.md`](users.md)) satisfies that
+check without exposing the root bearer to the sandbox:
+
+```bash
+ai-memory user add-human --username <you> --role root
+ai-memory api-key add --username <you> --label ai-jail
+```
+
+Save the printed `aim_` token in an owner-only file (for example
+`chmod 600 ~/.config/ai-memory/jail.token`).
+
+Creating a database user activates human authentication and multi-user mode,
+which has three consequences on a solo server:
+
+- **Keep a recoverable root.** `user add-human` defaults to `--role user`,
+  and once any user has a password, `ai-memory serve` refuses to restart
+  unless a recoverable root exists or `[auth].recovery_token`
+  (`AI_MEMORY_AUTH__RECOVERY_TOKEN`) is set. Creating `<you>` with
+  `--role root` satisfies that startup check directly, and the server refuses
+  to disable the last enabled root with a password. If you do not want web
+  login on `<you>`, create it with `--role user`, run
+  `ai-memory user disable <you>` (the `aim_` key stays valid), and set
+  `AI_MEMORY_AUTH__RECOVERY_TOKEN` so `ai-memory serve` starts.
+- **Align ownership and keep the cross-project profile.** Adding a database
+  user switches the server to multi-user mode, where `[profile]` defaults to
+  off and `share = "auto"` moves to a per-user private profile
+  (`_profile.<user_id>`) that root-bearer sessions cannot read (and
+  `ai-memory profile` requires `--user <you>`). Setting `share = "global"`
+  alongside `enabled = true` keeps one profile in `default/_global/profile/`
+  readable by both root and `aim_` launches (writable by root or a `_global`
+  write grant; see [`cross-project-profile.md`](cross-project-profile.md)).
+  Setting `[auth].root_username` to `<you>` keeps unjailed root writes and
+  handoffs under `user:<you>`, so handoffs cross between root and jailed
+  sessions. Restart `ai-memory serve` after editing `config.toml`:
+
+  ```toml
+  [profile]
+  enabled = true
+  share = "global"
+
+  [auth]
+  root_username = "<you>"
+  ```
+
+- **Do not export the `aim_` key globally in your shell.** Native `aim_` keys
+  always authenticate as `AuthLevel::User` (even for a `root` user) and
+  receive `403 Forbidden` on root-only `/admin/*` endpoints. Exporting
+  `AI_MEMORY_AUTH_TOKEN` makes every CLI command authenticate with it instead
+  of `bearer_token_file`, which breaks root-only subcommands (`api-key`,
+  `profile`, `user`, `move-session`). Credentials that outlive the command
+  (`run` auto-wiring and the `upgrade` hook refresh) still come from
+  `bearer_token_file`, unless `AI_MEMORY_SERVER_URL` is exported too: then
+  the env URL and env token are kept together. Inject the key only for
+  `--jail` or `--yolo` `run`
+  launches (unless `--no-jail` is set) with a small bash function:
+
+  ```bash
+  ai-memory() {
+      local want_jail=0 no_jail=0 arg
+      if [ "${1:-}" = "run" ] && [ -z "${AI_MEMORY_AUTH_TOKEN:-}" ] && [ -r "$HOME/.config/ai-memory/jail.token" ]; then
+          for arg in "${@:2}"; do
+              case "$arg" in
+                  --) break ;;
+                  --no-jail) no_jail=1 ;;
+                  --jail|--jail=*|--yolo) want_jail=1 ;;
+              esac
+          done
+      fi
+      if [ "$want_jail" -eq 1 ] && [ "$no_jail" -eq 0 ]; then
+          AI_MEMORY_AUTH_TOKEN="$(<"$HOME/.config/ai-memory/jail.token")" command ai-memory "$@"
+      else
+          command ai-memory "$@"
+      fi
+  }
+  ```
+
+  Launches with `--jail` or `--yolo` (without `--no-jail`) receive only the
+  `aim_` key, while admin commands and plain runs keep using
+  `bearer_token_file`. The re-exec inside `ai-jail`'s private home runs with
+  `AI_MEMORY_RUN_AUTOWIRE=false`, so it never rewrites host harness configs
+  mounted via `--agent-state`, and auto-wiring preserves existing `mcp-bridge`
+  entries instead of downgrading them to static HTTP entries with an inline
+  token. When a kept bridge points at another server than the configured
+  `server_url`, the launch prints its URL and the file to edit. Wire each harness once outside `--jail` (or with
+  `ai-memory install-mcp --client <harness> --apply`) so unjailed runs use
+  `bearer_token_file` and jailed runs use `AI_MEMORY_AUTH_TOKEN`.
+
 See [`design-yolo-safety-ai-jail.md`](design-yolo-safety-ai-jail.md) for the
 full contract.
 
@@ -615,6 +737,30 @@ Pick one scope per machine: Claude Code merges project and user hooks. The
 installer warns when the file is not git-ignored, and `ai-memory uninstall
 --only hooks --apply` from inside the checkout removes the entries again.
 Claude Code only; other harnesses keep their user-level hook files.
+
+## Recipe: skip hook capture on automated runs
+
+When a script or orchestrator runs `claude`, `codex`, or another wired harness
+in batch jobs or temporary worktrees, set `AI_MEMORY_CAPTURE_OWNER` in the
+launcher's child environment to any non-whitespace label:
+
+```bash
+AI_MEMORY_CAPTURE_OWNER=automation claude -p "Summarize the failing test"
+AI_MEMORY_CAPTURE_OWNER=automation codex exec "Verify the schema diff"
+```
+
+All four hook front doors (native `ai-memory hook`, POSIX shell scripts,
+PowerShell scripts, and generated OpenCode, OpenCode 2, OMP, Pi, and OpenClaw
+plugins) check this variable at runtime. Because no custom shell prefix is added
+to `~/.claude/settings.json` or `~/.codex/hooks.json`, the setting survives
+`ai-memory install-hooks --apply`, `ai-memory setup`, and upgrades.
+
+Automated child processes record no sessions, observations, spool files, or
+consolidation jobs. MCP recall stays active, and startup handoff requests pass
+`claim=0` so open handoffs left for your next interactive session are never
+consumed. Export the variable only for the automated child process so normal
+interactive terminals keep capturing. Full contract:
+[`external-lifecycle.md`](external-lifecycle.md#skip-hook-capture-on-automated-runs).
 
 ## Recipe: send different repositories to different servers
 
@@ -678,16 +824,20 @@ ai-memory workstreams                # list this checkout's managed workstreams
 ai-memory status                     # counts, paths, health
 ai-memory recover                    # replay outage spool/transcripts safely
 ai-memory list-projects              # every workspace/project the server knows about
+ai-memory list-projects --workspace team  # one workspace. A blank name is an error
 ai-memory project init               # pin this checkout's scope in a .ai-memory.toml
 ai-memory doctor                     # is every harness that ran here captured?
 ai-memory backfill                   # import prior local history into an empty store
 ai-memory search "wal mode"          # FTS5 lookup in this project
 ai-memory recent                     # newest wiki pages in this project
 ai-memory write-page …               # save a durable page
+ai-memory check-diff                 # match changed git files against linked source_files pages
+ai-memory lint                       # zero-LLM stale/duplicate/ungrounded/code_stale (+ optional LLM) lint
 ai-memory handoffs                   # list open handoffs for the project
 ai-memory message list               # cross-project inbox
 ai-memory server list                # server profiles a marker can route to
-ai-memory export-okf …               # export the wiki as an OKF bundle
+ai-memory export-okf …               # export the wiki as an OKF v0.3 bundle
+ai-memory healthcheck                # lightweight /healthz liveness probe
 ai-memory serve                      # run the server
 ```
 

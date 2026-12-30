@@ -11,10 +11,13 @@
 //! refused by the server instead of overwritten.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use reqwest::header::HeaderValue;
 use serde_json::{Value, json};
+use tokio::sync::OnceCell;
 use url::Url;
 
 use crate::page_file::PageMeta;
@@ -22,10 +25,14 @@ use crate::page_file::PageMeta;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on a tool error echoed to the terminal.
 const ERROR_PREVIEW: usize = 300;
+/// Bound on an MCP response body buffered from the server (4 MiB).
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// JSON-RPC `invalid_request`, the code a failed precondition carries.
 const INVALID_REQUEST: i64 = -32600;
 /// The server release that added conditional writes and deletes.
 const MIN_SERVER: &str = "3.0";
+const MCP_SESSION_ID: &str = "mcp-session-id";
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
 /// What a conditional write requires of the server's current page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +90,8 @@ pub struct McpClient {
     http: reqwest::Client,
     url: Url,
     token: Option<String>,
+    session_id: OnceCell<Option<HeaderValue>>,
+    next_request_id: AtomicU64,
 }
 
 impl McpClient {
@@ -91,6 +100,7 @@ impl McpClient {
         let mut url =
             Url::parse(server).map_err(|e| anyhow!("invalid --server {server:?}: {e}"))?;
         url.set_path("/mcp");
+        let token = token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         // Never follow a redirect: a 307/308 would replay the bearer POST,
         // page body included, to the `Location` origin (#1932).
         let http = reqwest::Client::builder()
@@ -98,24 +108,37 @@ impl McpClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| anyhow!("cannot build HTTP client: {e}"))?;
-        Ok(Self { http, url, token })
+        Ok(Self {
+            http,
+            url,
+            token,
+            session_id: OnceCell::new(),
+            next_request_id: AtomicU64::new(2),
+        })
     }
 
-    /// Refuse a server that predates conditional writes. It would accept
-    /// `expected_page_id` as an unknown argument and ignore it, turning every
-    /// guarded write into an unconditional one.
-    pub async fn ensure_conditional_writes(&self) -> Result<()> {
+    /// Check the tools and precondition arguments needed by the sync plan
+    /// before sending any mutations.
+    pub async fn ensure_conditional_tools(&self, required: &[(&str, &str)]) -> Result<()> {
         let result = self.request("tools/list", json!({})).await?;
-        let supported = result
+        let tools = result
             .get("tools")
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("memory_write_page"))
-            .and_then(|tool| tool.pointer("/inputSchema/properties/expected_page_id"))
-            .is_some();
-        if !supported {
-            bail!(server_too_old());
+            .ok_or_else(|| anyhow!("MCP tools/list response is missing the tool list"))?;
+        for &(name, argument) in required {
+            let Some(tool) = tools
+                .iter()
+                .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+            else {
+                bail!("{name} is unavailable on this server; check the MCP tool profile");
+            };
+            if tool
+                .pointer("/inputSchema/properties")
+                .and_then(|properties| properties.get(argument))
+                .is_none()
+            {
+                bail!("{}; {name} does not advertise {argument}", server_too_old());
+            }
         }
         Ok(())
     }
@@ -192,12 +215,69 @@ impl McpClient {
 
     /// One JSON-RPC request; its `result`, or the error it answered with.
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        let request = json!({
+        let session_id = self
+            .session_id
+            .get_or_try_init(|| self.initialize())
+            .await?;
+        let response = self
+            .post(
+                method,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": self.next_request_id.fetch_add(1, Ordering::Relaxed),
+                    "method": method,
+                    "params": params,
+                }),
+                session_id.as_ref(),
+            )
+            .await?;
+        rpc_result(method, response).await
+    }
+
+    async fn initialize(&self) -> Result<Option<HeaderValue>> {
+        let response = self.post("initialize", json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "method": method,
-            "params": params,
-        });
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "ai-memory-wikisync", "version": env!("CARGO_PKG_VERSION")}
+            }
+        }), None).await?;
+        let session_id = response.headers().get(MCP_SESSION_ID).cloned();
+        let result = rpc_result("initialize", response).await?;
+        if result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            bail!("MCP initialize answered without a protocol version");
+        }
+        if let Some(session_id) = &session_id {
+            let bytes = session_id.as_bytes();
+            if bytes.is_empty() || !bytes.iter().all(|b| (0x21..=0x7e).contains(b)) {
+                bail!("MCP initialize returned an invalid session id");
+            }
+            self.post(
+                "notifications/initialized",
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized"
+                }),
+                Some(session_id),
+            )
+            .await?;
+        }
+        Ok(session_id)
+    }
+
+    async fn post(
+        &self,
+        method: &str,
+        request: Value,
+        session_id: Option<&HeaderValue>,
+    ) -> Result<reqwest::Response> {
         let mut builder = self
             .http
             .post(self.url.clone())
@@ -212,6 +292,9 @@ impl McpClient {
         if let Some(token) = &self.token {
             builder = builder.bearer_auth(token);
         }
+        if let Some(session_id) = session_id {
+            builder = builder.header(MCP_SESSION_ID, session_id);
+        }
         let response = builder
             .send()
             .await
@@ -223,26 +306,50 @@ impl McpClient {
                  point --server at the ai-memory server itself, not a proxy or login portal"
             );
         }
-        let text = response
-            .text()
-            .await
-            .map_err(|e| anyhow!("reading the MCP {method} response failed: {e}"))?;
         if !status.is_success() {
+            let text = read_capped_body(response, method).await?;
             bail!("MCP {method} returned HTTP {status}: {}", preview(&text));
         }
-        let mut message = json_rpc_message(&text)
-            .ok_or_else(|| anyhow!("MCP {method} answered with no JSON-RPC message"))?;
-        if let Some(error) = message.get("error") {
-            if let Some(failed) = precondition_failure(error) {
-                return Err(anyhow::Error::new(failed));
-            }
-            bail!("MCP {method} failed: {}", preview(&error.to_string()));
-        }
-        message
-            .get_mut("result")
-            .map(Value::take)
-            .ok_or_else(|| anyhow!("MCP {method} answered with no result"))
+        Ok(response)
     }
+}
+
+async fn read_capped_body(mut response: reqwest::Response, method: &str) -> Result<String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+    {
+        bail!("MCP {method} response exceeds {MAX_RESPONSE_BYTES} bytes");
+    }
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|e| anyhow!("reading the MCP {method} response failed: {e}"))?;
+        let Some(chunk) = chunk else { break };
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            bail!("MCP {method} response exceeds {MAX_RESPONSE_BYTES} bytes");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|e| anyhow!("MCP {method} response was not UTF-8: {e}"))
+}
+
+async fn rpc_result(method: &str, response: reqwest::Response) -> Result<Value> {
+    let text = read_capped_body(response, method).await?;
+    let mut message = json_rpc_message(&text)
+        .ok_or_else(|| anyhow!("MCP {method} answered with no JSON-RPC message"))?;
+    if let Some(error) = message.get("error") {
+        if let Some(failed) = precondition_failure(error) {
+            return Err(anyhow::Error::new(failed));
+        }
+        bail!("MCP {method} failed: {}", preview(&error.to_string()));
+    }
+    message
+        .get_mut("result")
+        .map(Value::take)
+        .ok_or_else(|| anyhow!("MCP {method} answered with no result"))
 }
 
 /// The explicit scope every call carries.
@@ -333,5 +440,134 @@ mod tests {
         let shown = preview(&hostile);
         assert!(!shown.contains('\u{1b}'));
         assert_eq!(shown.chars().count(), ERROR_PREVIEW);
+    }
+
+    #[test]
+    fn empty_or_whitespace_token_is_dropped_and_non_empty_token_is_trimmed() {
+        for blank in [None, Some(String::new()), Some("  \t\n ".into())] {
+            let client = McpClient::new("http://127.0.0.1:49374", blank).unwrap();
+            assert!(client.token.is_none());
+        }
+        let client = McpClient::new("http://127.0.0.1:49374", Some("  tok  ".into())).unwrap();
+        assert_eq!(client.token.as_deref(), Some("tok"));
+    }
+
+    #[tokio::test]
+    async fn mcp_client_refuses_oversized_response_bodies() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        const HUGE: usize = 5 * 1024 * 1024;
+        let init_ok = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "serverInfo": {"name": "mock", "version": "3.7.4"}
+            }
+        })
+        .to_string();
+
+        // (1) Content-Length over cap on initialize.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut scratch = [0_u8; 4096];
+            let _ = stream.read(&mut scratch).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {HUGE}\r\nconnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        let client = McpClient::new(&format!("http://{addr}"), None).unwrap();
+        let err = client.ensure_conditional_tools(&[]).await.unwrap_err();
+        assert!(
+            err.to_string().contains("MCP initialize response exceeds"),
+            "{err}"
+        );
+        server.await.unwrap();
+
+        // (2) Post-initialize chunked stream over cap on tools/list.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let init_body = init_ok.clone();
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut scratch = [0_u8; 4096];
+            let _ = s1.read(&mut scratch).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{init_body}",
+                init_body.len()
+            );
+            let _ = s1.write_all(resp.as_bytes()).await;
+            let _ = s1.shutdown().await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut scratch).await;
+            if s2
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .is_ok()
+            {
+                let chunk = [b'x'; 64 * 1024];
+                let prefix = format!("{:x}\r\n", chunk.len());
+                let mut sent = 0;
+                while sent < HUGE {
+                    if s2.write_all(prefix.as_bytes()).await.is_err()
+                        || s2.write_all(&chunk).await.is_err()
+                        || s2.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                    sent += chunk.len();
+                }
+            }
+            let _ = s2.shutdown().await;
+        });
+        let client = McpClient::new(&format!("http://{addr}"), None).unwrap();
+        let err = client.ensure_conditional_tools(&[]).await.unwrap_err();
+        assert!(
+            err.to_string().contains("MCP tools/list response exceeds"),
+            "{err}"
+        );
+        server.await.unwrap();
+
+        // (3) Control: under-cap tools/list succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut scratch = [0_u8; 4096];
+            let _ = s1.read(&mut scratch).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{init_ok}",
+                init_ok.len()
+            );
+            let _ = s1.write_all(resp.as_bytes()).await;
+            let _ = s1.shutdown().await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut scratch).await;
+            let tools = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"tools": []}
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{tools}",
+                tools.len()
+            );
+            let _ = s2.write_all(resp.as_bytes()).await;
+            let _ = s2.shutdown().await;
+        });
+        let client = McpClient::new(&format!("http://{addr}"), None).unwrap();
+        client.ensure_conditional_tools(&[]).await.unwrap();
+        server.await.unwrap();
     }
 }

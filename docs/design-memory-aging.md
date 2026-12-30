@@ -225,7 +225,10 @@ Everything in A works with no provider and does not require ranking changes.
   A2's extractive rules; the *LLM* rewrite of a cluster is B2, opt-in. Every
   replacement is conditional on its selected source version. If any source
   changed before the write, the whole dedup batch stays unapplied in the report;
-  those selected pages are not evicted or compacted by the same sweep.
+  those selected pages are not evicted or compacted by the same sweep. A page
+  with an `expires_at` never joins a cluster, here or in B2: the survivor keeps
+  only its own frontmatter, so a merge would make temporary facts permanent or
+  put permanent ones on another page's TTL.
 - *Schema delta:* none beyond A2's marker; merge provenance goes in `page_evidence`
   (`source_kind`) and supersession.
 - *Invariants:* #2 (cluster on the already-materialized cold set, one batch write);
@@ -527,11 +530,14 @@ in a boot migration.
 
 ### 3. Recovery & proof
 
-`serve` startup already writes a **pre-migration safety archive** of the whole
-data directory before applying migrations (#633; `ai-memory-wiki/src/backup.rs`,
+`serve` startup writes a **pre-migration safety archive** of the whole
+data directory before applying migrations **on the 1.x→2.0 OKF path only**
+(#633; `ai-memory-wiki/src/backup.rs`,
 `create_pre_migration_backup` at `:125`, receipt
 `pre-migration-backup.json`, `:21`), and the wiki error path points a stuck user
-at restoring it (`ai-memory-wiki/src/error.rs:51`). Beyond that, every
+at restoring it (`ai-memory-wiki/src/error.rs:51`); any other schema migration
+at boot runs without a package, and the boot warning names the schema
+versions whenever that is about to happen. Beyond that, every
 state-touching step keeps its source **diffable in git and reachable via
 supersession** until the existing 180-day tombstone grace + hard-delete
 (`DecayParams::hard_delete_after_days`, `decay.rs:43`).

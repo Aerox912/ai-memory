@@ -43,6 +43,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
         .with_store_reader(store.reader.clone());
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -53,6 +54,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -80,6 +82,7 @@ async fn make_state_with_chain(tmp: &TempDir, chain: AdmissionChain) -> (AdminSt
         .with_store_reader(store.reader.clone());
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -90,6 +93,7 @@ async fn make_state_with_chain(tmp: &TempDir, chain: AdmissionChain) -> (AdminSt
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -273,6 +277,11 @@ async fn move_project_true_move_into_fresh_dest() {
     assert_eq!(
         dst_proj_check, src_proj,
         "true move keeps the same project_id"
+    );
+    assert_eq!(
+        body["moved_scope"],
+        json!({"workspace": "dst", "workspace_id": dst_ws_check,
+               "project": "proj", "project_id": src_proj})
     );
     assert!(
         store
@@ -477,6 +486,7 @@ async fn a_copy_purge_merge_requires_its_own_acknowledgement() {
             cwd: Some("/src/proj".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -593,6 +603,7 @@ async fn move_project_merges_into_existing_dest() {
     // project_ids into one).
     assert_eq!(body["moved_via"], "copy-purge", "{body}");
     assert_eq!(body["source_purged"], true, "{body}");
+    assert!(body.get("moved_scope").is_none());
 
     // Destination holds BOTH the pre-existing and the moved page.
     let mut dst_paths: Vec<String> = store
@@ -661,6 +672,117 @@ async fn move_project_refuses_a_private_profile() {
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+#[tokio::test]
+async fn move_project_refuses_global_scope() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let global = ai_memory_core::GLOBAL_SCOPE_PROJECT;
+    let ws_profile = ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT;
+
+    // Refuse by name before `_global` exists (422, not 404).
+    for project in [global, " _global "] {
+        let resp = post(
+            state.clone(),
+            "/admin/move-project",
+            json!({
+                "from_workspace": "default",
+                "project": project,
+                "to_workspace": "elsewhere",
+                "confirm": true,
+                "allow_lossy_merge": true,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    let default_ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let other_ws = store.writer.get_or_create_workspace("other").await.unwrap();
+    let default_global = store
+        .writer
+        .get_or_create_project(default_ws, global, None)
+        .await
+        .unwrap();
+    let other_global = store
+        .writer
+        .get_or_create_project(other_ws, global, None)
+        .await
+        .unwrap();
+
+    for body in [
+        json!({
+            "from_workspace": "default",
+            "project": "_global",
+            "to_workspace": "elsewhere",
+            "confirm": true,
+            "allow_lossy_merge": true,
+        }),
+        json!({
+            "from_workspace": "default",
+            "project_id": default_global.to_string(),
+            "to_workspace": "elsewhere",
+            "confirm": true,
+            "allow_lossy_merge": true,
+        }),
+        json!({
+            "from_workspace": "other",
+            "project": "_global",
+            "to_workspace": "default",
+            "confirm": true,
+            "allow_lossy_merge": true,
+        }),
+        json!({
+            "from_workspace": "other",
+            "project_id": other_global.to_string(),
+            "to_workspace": "default",
+            "confirm": true,
+            "allow_lossy_merge": true,
+        }),
+    ] {
+        let resp = post(state.clone(), "/admin/move-project", body).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert!(
+        store
+            .reader
+            .find_project(default_ws, "_global".to_string())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .reader
+            .find_project(other_ws, "_global".to_string())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Control: a workspace `_profile` remains movable with its workspace.
+    store
+        .writer
+        .get_or_create_project(other_ws, ws_profile, None)
+        .await
+        .unwrap();
+    let ok = post(
+        state,
+        "/admin/move-project",
+        json!({
+            "from_workspace": "other",
+            "project": "_profile",
+            "to_workspace": "elsewhere",
+            "confirm": true,
+        }),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
 /// The move carries the source page's existing embedding over instead of
 /// recomputing it. Proven by overwriting the source embedding with a
 /// recognisable marker vector: if the move re-embedded, the destination would
@@ -676,6 +798,7 @@ async fn move_project_carries_source_embedding() {
         .with_embedder(embedder.clone());
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -686,6 +809,7 @@ async fn move_project_carries_source_embedding() {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: Some(embedder),
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -832,6 +956,7 @@ async fn move_project_true_move_preserves_sessions_and_observations() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -981,6 +1106,7 @@ async fn true_move_notifies_admission_with_destination_names() {
         .with_admission_chain(chain)
         .with_store_reader(store.reader.clone());
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -991,6 +1117,7 @@ async fn true_move_notifies_admission_with_destination_names() {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -1043,6 +1170,7 @@ async fn make_state_with_embedder(tmp: &TempDir) -> (AdminState, Store) {
         .with_embedder(embedder.clone());
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -1053,6 +1181,7 @@ async fn make_state_with_embedder(tmp: &TempDir) -> (AdminState, Store) {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: Some(embedder),
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -1277,6 +1406,7 @@ async fn copy_purge_force_never_deletes_a_live_managed_workstream() {
 /// routers — e.g. a move then a re-run — against the same SQLite file).
 fn build_state(store: &Store, tmp: &TempDir) -> AdminState {
     AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -1287,6 +1417,7 @@ fn build_state(store: &Store, tmp: &TempDir) -> AdminState {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -1783,6 +1914,7 @@ async fn true_move_aborts_when_admission_rejects() {
         .with_admission_chain(chain)
         .with_store_reader(store.reader.clone());
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -1793,6 +1925,7 @@ async fn true_move_aborts_when_admission_rejects() {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -1888,6 +2021,7 @@ async fn copy_purge_purge_admission_runs_before_db_destruction() {
         .with_admission_chain(chain)
         .with_store_reader(store.reader.clone());
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -1898,6 +2032,7 @@ async fn copy_purge_purge_admission_runs_before_db_destruction() {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -2012,6 +2147,7 @@ async fn move_copy_skips_contributors_webhook_but_runs_others() {
         .with_admission_chain(chain)
         .with_store_reader(store.reader.clone());
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -2022,6 +2158,7 @@ async fn move_copy_skips_contributors_webhook_but_runs_others() {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -2315,6 +2452,7 @@ async fn delete_workspace_dry_run_reports_the_same_counts_the_confirmed_delete_w
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -2342,7 +2480,7 @@ async fn delete_workspace_dry_run_reports_the_same_counts_the_confirmed_delete_w
         .unwrap();
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_session_id: Some(sid),
@@ -2354,7 +2492,7 @@ async fn delete_workspace_dry_run_reports_the_same_counts_the_confirmed_delete_w
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
     store
@@ -2680,6 +2818,7 @@ async fn delete_workspace_dry_run_and_confirmed_delete_both_report_collateral_da
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -2710,7 +2849,7 @@ async fn delete_workspace_dry_run_and_confirmed_delete_both_report_collateral_da
     // Collateral handoff: lives in `other`, authored by the `doomed` session.
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: other_ws,
             project_id: other_proj,
             from_session_id: Some(sid),
@@ -2722,7 +2861,7 @@ async fn delete_workspace_dry_run_and_confirmed_delete_both_report_collateral_da
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -2812,6 +2951,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -2839,7 +2979,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
         .unwrap();
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws_a,
             project_id: proj_a,
             from_session_id: Some(sid_a),
@@ -2851,7 +2991,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -2903,6 +3043,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -2930,7 +3071,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
         .unwrap();
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws_b,
             project_id: proj_b1,
             from_session_id: Some(sid_b),
@@ -2942,7 +3083,7 @@ async fn delete_workspace_dry_run_never_counts_a_different_workspaces_rows() {
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -3074,6 +3215,45 @@ async fn rename_workspace_ok_collision_and_unknown() {
         .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
+}
+
+/// Hook capture, the global preferences scope and the profiles find `default`
+/// by name, so the route refuses to rename it and leaves it in place (#2811).
+#[tokio::test]
+async fn rename_workspace_refuses_the_default_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    seed_page(&store, &state.wiki, "default", "proj", "notes/a.md", "b").await;
+    let resp = post(
+        state,
+        "/admin/rename-workspace",
+        json!({"from":"default","to":"team"}),
+    )
+    .await;
+
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = body_json(resp).await;
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("default workspace cannot be renamed"),
+        "{error}"
+    );
+    assert!(
+        store
+            .reader
+            .find_workspace("default".into())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .reader
+            .find_workspace("team".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -3594,6 +3774,7 @@ async fn merge_project_dry_run_then_preserves_history_and_sessions() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -3741,6 +3922,7 @@ async fn merge_project_refuses_open_sessions_and_foreign_ids() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -3779,6 +3961,108 @@ async fn merge_project_refuses_open_sessions_and_foreign_ids() {
     )
     .await;
     assert_eq!(foreign_response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn merge_project_refuses_reserved_scopes() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let source = store
+        .writer
+        .get_or_create_project(ws, "source", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .get_or_create_project(ws, "target", None)
+        .await
+        .unwrap();
+    let private_profile = "_profile.00000000000000000000000000000001";
+
+    // Refuse by name before any reserved scope exists (422, not 404).
+    for reserved in [
+        ai_memory_core::GLOBAL_SCOPE_PROJECT,
+        " _global ",
+        ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+        private_profile,
+    ] {
+        for confirm in [false, true] {
+            for body in [
+                json!({
+                    "workspace": "default",
+                    "from": reserved,
+                    "into": "target",
+                    "confirm": confirm,
+                }),
+                json!({
+                    "workspace": "default",
+                    "from": "source",
+                    "into": reserved,
+                    "confirm": confirm,
+                }),
+            ] {
+                let resp = post(state.clone(), "/admin/merge-project", body).await;
+                assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            }
+        }
+    }
+
+    // Refuse by project id once the reserved scopes exist.
+    for name in [
+        ai_memory_core::GLOBAL_SCOPE_PROJECT,
+        ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+        private_profile,
+    ] {
+        let reserved = store
+            .writer
+            .get_or_create_project(ws, name, None)
+            .await
+            .unwrap();
+        for body in [
+            json!({
+                "workspace": "default",
+                "from_project_id": reserved.to_string(),
+                "into_project_id": source.to_string(),
+                "confirm": true,
+            }),
+            json!({
+                "workspace": "default",
+                "from_project_id": source.to_string(),
+                "into_project_id": reserved.to_string(),
+                "confirm": true,
+            }),
+        ] {
+            let resp = post(state.clone(), "/admin/merge-project", body).await;
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert!(
+            store
+                .reader
+                .find_project(ws, name.to_string())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    // Control: ordinary projects in the same workspace still merge.
+    let ok = post(
+        state,
+        "/admin/merge-project",
+        json!({
+            "workspace": "default",
+            "from": "source",
+            "into": "target",
+            "confirm": true,
+        }),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -3848,4 +4132,79 @@ async fn concurrent_project_merges_have_one_winner_without_losing_the_page() {
             .total,
         1
     );
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+}
+
+/// A page stored at a path the sanitizer now refuses for new pages (#3279)
+/// still merges into another workspace: the path is already stored, and a
+/// refusal would only leave the source project impossible to merge. A new
+/// page at such a path stays refused.
+#[tokio::test]
+async fn copy_purge_merge_carries_a_stored_credential_path() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    seed_page(&store, &state.wiki, "src", "proj", "notes/a.md", "body a").await;
+    seed_page(&store, &state.wiki, "dst", "proj", "notes/b.md", "body b").await;
+    let leaky = format!("notes/{}.md", format_args!("ghp_{}", "c4n4ry".repeat(6)));
+
+    let src_ws = store.writer.get_or_create_workspace("src").await.unwrap();
+    let src_proj = store
+        .writer
+        .get_or_create_project(src_ws, "proj", None)
+        .await
+        .unwrap();
+
+    // Attempt: a new page at the path is refused.
+    let refused = state
+        .wiki
+        .write_page(WritePageRequest {
+            workspace_id: src_ws,
+            project_id: src_proj,
+            path: PagePath::new(leaky.clone()).unwrap(),
+            frontmatter: json!({}),
+            body: "body".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await;
+    assert!(refused.is_err(), "a new credential path must be refused");
+
+    // A page stored at that path before the rule existed.
+    let stored = state
+        .wiki
+        .abs_path(src_ws, src_proj, &PagePath::new(leaky.clone()).unwrap());
+    std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    std::fs::write(&stored, "old").unwrap();
+    seed_page(&store, &state.wiki, "src", "proj", &leaky, "stored body").await;
+
+    let resp = post(
+        state,
+        "/admin/move-project",
+        json!({ "from_workspace": "src", "project": "proj", "to_workspace": "dst", "confirm": true, "allow_lossy_merge": true }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["moved_via"], "copy-purge", "{body}");
+    let mut dst_paths: Vec<String> = store
+        .reader
+        .list_pages("dst", "proj")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.path)
+        .collect();
+    dst_paths.sort();
+    assert_eq!(dst_paths, vec!["notes/a.md", "notes/b.md", leaky.as_str()]);
 }

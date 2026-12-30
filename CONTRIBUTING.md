@@ -14,6 +14,19 @@ self-contained: SQLite is bundled via `rusqlite`'s `bundled` feature, and
 `libgit2` is vendored via `git2`'s `vendored-libgit2` feature. No system
 libraries need installing beyond a standard C toolchain.
 
+## Codex project instructions
+
+The repository's `.codex/config.toml` sets `project_doc_max_bytes = 65536`
+so Codex loads the full `AGENTS.md` even if it outgrows the default 32 KiB
+budget. Keep `AGENTS.md` under that default anyway, because Codex loads
+project configuration only for trusted projects; see
+[Codex configuration](https://developers.openai.com/codex/config-basic/).
+This setting applies to this checkout and keeps `AGENTS.md` as the canonical
+instruction file. The `agents_md_chains_fit_the_codex_project_doc_budget` test
+fails when the instructions Codex loads in any directory outgrow that budget,
+and `agents_md_fits_the_codex_default_budget` fails when `AGENTS.md` alone
+passes the 32 KiB default.
+
 ## Commit attribution
 
 GitHub associates commits with accounts through the author email stored in
@@ -61,6 +74,12 @@ If `cargo-deny` or `cargo-audit` are not installed:
 cargo install cargo-deny cargo-audit
 ```
 
+If CLI integration tests fail with `could not locate hooks directory` and
+your `CARGO_TARGET_DIR` is outside the checkout, run `cargo tf --target-dir target`
+from the repository root. The CLI looks for the checkout's `hooks/` bundle
+relative to the built executable. This override puts the binary back under
+`target/debug/` for that command only. The same flag works with `cargo test`.
+
 ### The everyday loop
 
 ```bash
@@ -81,9 +100,10 @@ Install the hook once per clone with `scripts/install-git-hooks.sh` (from Git
 Bash on Windows). It can run from the main checkout or a linked worktree;
 both use the shared repository hook directory. Reinstallation replaces
 ai-memory's managed block in place, preserving surrounding user commands and
-their order. If `core.hooksPath` is set, the installer stops before writing;
-integrate the block through your existing hook manager instead. Incomplete or
-duplicate managed markers also stop installation and leave the hook unchanged.
+their order in Bash and POSIX shell hooks. If `core.hooksPath` is set, the
+installer stops before writing. Integrate the block through your existing
+hook manager instead. Incomplete or duplicate managed markers also stop
+installation and leave the hook unchanged.
 Bypass it on a work-in-progress branch with `git push --no-verify`.
 
 The managed test block clears Git's repository environment and disables global
@@ -104,7 +124,9 @@ crate's own test harness (declare a new file with `mod name;` in
 `tests/suite/mod.rs`); only the CLI keeps a separate test binary, because its
 tests run the built executable. Helpers shared across crates go in
 `crates/ai-memory-test-support`. Platform-specific speedups
-(macOS Keychain, Windows linker and Defender) are in AGENTS.md.
+(macOS Keychain, Windows linker and Defender) are in
+[`docs/development.md`](docs/development.md#platform-notes).
+
 ## CHANGELOG is a merge gate
 
 Every **user-facing** change must add a `CHANGELOG.md` entry under
@@ -129,7 +151,9 @@ both places, and CI rejects an edit to any of them.
 
 The full rules are in [`AGENTS.md`](AGENTS.md), the single
 canonical agent/contributor rules file (`CLAUDE.md` is just a pointer to
-it). Short version:
+it). Build, platform and CI detail is in
+[`docs/development.md`](docs/development.md); release and maintainer steps are
+in [`docs/releasing.md`](docs/releasing.md). Short version:
 
 1. Keep changes small and scoped to the task; avoid adjacent feature work.
 2. No dead code or half-built features. Document future work in `docs/`
@@ -206,9 +230,9 @@ than the following major release.
 - **Pick the base branch from that impact.** A fix targets `main`. A new
   capability (flag, subcommand, MCP tool, config key, agent harness,
   provider, companion) targets the standing feature branch, currently
-  `release/3.6`. A fix to code that exists only on the feature branch
+  `release/3.9`. A fix to code that exists only on the feature branch
   targets that branch too.
 - **Check what already landed first.** Before opening a PR, look for the
-  issue's closing commit and search `git log origin/main origin/release/3.6`
+  issue's closing commit and search `git log origin/main origin/release/3.9`
   for the feature or fix. A closed issue usually means the work shipped;
   a PR that redoes it gets closed, however good it is.

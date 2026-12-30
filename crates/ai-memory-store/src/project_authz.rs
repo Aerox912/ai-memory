@@ -171,6 +171,17 @@ impl ScopeCaller {
             Self::Unrestricted | Self::ProxyUser => None,
         }
     }
+
+    /// The principal project grants are decided for; `None` for
+    /// [`Self::Unrestricted`], which no grant narrows.
+    #[must_use]
+    pub fn project_principal(self) -> Option<ProjectPrincipal> {
+        match self {
+            Self::Unrestricted => None,
+            Self::User(viewer) => Some(ProjectPrincipal::user(viewer)),
+            Self::ProxyUser => Some(ProjectPrincipal::proxy_user()),
+        }
+    }
 }
 
 impl From<Option<UserId>> for ScopeCaller {
@@ -313,6 +324,9 @@ impl ProjectAuthz {
             } else {
                 Err(AuthzError::Forbidden(GLOBAL_SCOPE_WRITE_FORBIDDEN))
             };
+        }
+        if self.private_profile && !self.subject_to_project_grants && !self.is_root {
+            return Err(AuthzError::Forbidden(RESTRICTED_PROJECT_FORBIDDEN));
         }
         match self.access_mode {
             AccessMode::Open => Ok(()),

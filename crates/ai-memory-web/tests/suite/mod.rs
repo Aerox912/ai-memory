@@ -11,12 +11,15 @@ mod pending;
 mod recall_trace;
 mod retrievals;
 mod routes;
+mod source_files;
 mod workstreams;
 
 #[cfg(feature = "management-ui")]
 mod management;
 
 mod contextual;
+
+mod dashboard_api;
 
 mod design_tokens;
 

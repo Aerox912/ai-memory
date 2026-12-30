@@ -3,10 +3,12 @@ use crate::{
     state::WebState,
     templates::{HitTrace, encode_segment, page_href, session_href},
 };
-use ai_memory_core::{OwnerFilter, Tier, UserId};
-use ai_memory_store::{PageFilter, PageMeta, PageProvenance};
+use ai_memory_core::{OwnerFilter, Tier};
+use ai_memory_store::{PageFilter, PageMeta, PageProvenance, ScopeCaller};
 use axum::http::StatusCode;
 use std::sync::Arc;
+
+pub(crate) const MAX_RECALL_CONTEXT_FIELD_BYTES: usize = 2_000;
 
 #[derive(Default, serde::Deserialize)]
 pub(crate) struct KnowledgeQuery {
@@ -70,7 +72,7 @@ pub(crate) async fn view(
     meta: &PageMeta,
     workspace: &str,
     project: &str,
-    viewer: Option<UserId>,
+    viewer: ScopeCaller,
     owner: OwnerFilter,
     q: &KnowledgeQuery,
 ) -> Result<KnowledgeView, StatusCode> {
@@ -83,8 +85,10 @@ pub(crate) async fn view(
         &q.recall_global,
     ]
     .iter()
-    .any(|v| v.as_ref().is_some_and(|s| s.len() > 2000))
-    {
+    .any(|v| {
+        v.as_ref()
+            .is_some_and(|s| s.len() > MAX_RECALL_CONTEXT_FIELD_BYTES)
+    }) {
         return Err(bad);
     }
     let offset = q

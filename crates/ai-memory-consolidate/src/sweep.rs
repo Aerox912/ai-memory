@@ -229,6 +229,9 @@ pub struct SweepReport {
     pub expired: Vec<ExpiredPage>,
     /// Number of page-version rows permanently deleted on this pass.
     pub hard_deleted: usize,
+    /// Pending inbox messages of this project whose `expires_at` has passed
+    /// (#2857): deleted on a real run, counted on `dry_run`.
+    pub expired_messages: usize,
     /// Observations the prune predicate matched. Reported in both modes; `0`
     /// when observation retention is disabled, which is the default.
     pub observations_prunable: usize,
@@ -240,6 +243,12 @@ pub struct SweepReport {
     pub observation_prune_sessions: usize,
     /// Transactions the prune spent. Makes the batching bound observable.
     pub observation_prune_batches: usize,
+    /// Tool references matching the token retention predicate at sweep start.
+    pub token_call_tools_prunable: usize,
+    /// Tool references deleted in this sweep (zero on dry-run).
+    pub token_call_tools_pruned: usize,
+    /// Number of bounded token-call-tool prune transactions.
+    pub token_call_tool_prune_batches: usize,
     /// Old hook event ledgers (`log-YYYY-MM.md`) the ledger pass matched.
     /// Reported in both modes; `0` when ledger retention is disabled (the
     /// default) or the caller has no wiki handle.
@@ -333,6 +342,9 @@ pub enum SweepError {
     /// The opt-in observation retention age was negative.
     #[error("decay observation_retention_days must be greater than or equal to zero")]
     InvalidObservationRetention,
+    /// The token call tool retention age was negative.
+    #[error("decay token_call_tool_retention_days must be greater than or equal to zero")]
+    InvalidTokenCallToolRetention,
     /// The opt-in ledger retention age was negative.
     #[error("decay ledger_retention_months must be greater than or equal to zero")]
     InvalidLedgerRetention,
@@ -580,6 +592,46 @@ pub async fn run_sweep_with_ledgers(
         compact_cold_episodic,
         dedup,
         ledgers,
+        0,
+        Timestamp::now(),
+        dry_run,
+    )
+    .await
+}
+
+/// Run a sweep with the opt-in token call tool retention age.
+///
+/// # Errors
+/// Returns an error for invalid retention or a store failure.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sweep_with_token_tool_retention(
+    reader: &ReaderPool,
+    writer: &WriterHandle,
+    wiki: Option<&Wiki>,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    params: &DecayParams,
+    breadth_weight: f64,
+    retention: ObservationRetention,
+    compact_cold_episodic: bool,
+    dedup: ColdClusterDedup,
+    ledgers: LedgerRetention,
+    token_call_tool_retention_days: i64,
+    dry_run: bool,
+) -> Result<SweepReport, SweepError> {
+    run_sweep_at(
+        reader,
+        writer,
+        wiki,
+        workspace_id,
+        project_id,
+        params,
+        breadth_weight,
+        retention,
+        compact_cold_episodic,
+        dedup,
+        ledgers,
+        token_call_tool_retention_days,
         Timestamp::now(),
         dry_run,
     )
@@ -613,6 +665,7 @@ pub(crate) async fn run_sweep_at(
     compact_cold_episodic: bool,
     dedup: ColdClusterDedup,
     ledgers: LedgerRetention,
+    token_call_tool_retention_days: i64,
     now: Timestamp,
     dry_run: bool,
 ) -> Result<SweepReport, SweepError> {
@@ -621,6 +674,9 @@ pub(crate) async fn run_sweep_at(
     }
     if retention.days < 0 {
         return Err(SweepError::InvalidObservationRetention);
+    }
+    if token_call_tool_retention_days < 0 {
+        return Err(SweepError::InvalidTokenCallToolRetention);
     }
     if ledgers.months < 0 {
         return Err(SweepError::InvalidLedgerRetention);
@@ -808,7 +864,10 @@ pub(crate) async fn run_sweep_at(
                             Ok(path) => path,
                             Err(_) => continue,
                         };
-                        let markdown = match wiki.read_page(workspace_id, project_id, &path) {
+                        let markdown = match wiki
+                            .read_page_async(workspace_id, project_id, &path)
+                            .await
+                        {
                             Ok(md) => md,
                             Err(error) => {
                                 tracing::warn!(
@@ -962,6 +1021,46 @@ pub(crate) async fn run_sweep_at(
         }
     }
 
+    let mut token_call_tools_prunable = 0;
+    let mut token_call_tools_pruned = 0;
+    let mut token_call_tool_prune_batches = 0;
+    if token_call_tool_retention_days > 0 && retention.batch > 0 {
+        let cutoff =
+            now_us.saturating_sub(token_call_tool_retention_days.saturating_mul(US_PER_DAY_I64));
+        token_call_tools_prunable = reader
+            .prunable_token_call_tool_count(workspace_id, project_id, cutoff)
+            .await?;
+        if !dry_run {
+            loop {
+                let n = writer
+                    .prune_token_call_tools(workspace_id, project_id, cutoff, retention.batch)
+                    .await?;
+                token_call_tools_pruned += n;
+                token_call_tool_prune_batches += 1;
+                if n < retention.batch {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Expired inbox mail (#2857). Messages have no Markdown file, so like the
+    // observation prune this runs without a wiki handle. Recipient-scoped:
+    // each project's sweep clears its own inbox.
+    let expired_messages = writer
+        .purge_expired_messages(
+            workspace_id,
+            project_id,
+            now_us,
+            if dry_run {
+                ai_memory_store::PurgeMode::Preview
+            } else {
+                ai_memory_store::PurgeMode::Commit
+            },
+        )
+        .await?;
+    let expired_messages = usize::try_from(expired_messages).unwrap_or(usize::MAX);
+
     // Event ledger pass, last: files, not pages, so nothing above depends on it
     // and it depends on nothing above. Both modes list; only a real run deletes.
     let ledger_outcome = match wiki {
@@ -988,10 +1087,14 @@ pub(crate) async fn run_sweep_at(
         merged,
         expired,
         hard_deleted,
+        expired_messages,
         observations_prunable,
         observations_pruned,
         observation_prune_sessions,
         observation_prune_batches,
+        token_call_tools_prunable,
+        token_call_tools_pruned,
+        token_call_tool_prune_batches,
         ledgers_prunable: ledger_outcome.matched,
         ledger_bytes_prunable: ledger_outcome.matched_bytes,
         ledgers_pruned: ledger_outcome.deleted,
@@ -1084,7 +1187,7 @@ async fn sweep_event_ledgers(
             return outcome;
         }
     };
-    let now_utc = now.to_zoned(jiff::tz::TimeZone::UTC);
+    let now_utc = now.to_zoned_datetime(jiff::tz::TimeZone::UTC);
     let now_idx = month_index(i64::from(now_utc.year()), i64::from(now_utc.month()));
     for ledger in found {
         let Some(idx) = ledger_month_index(&ledger.file_name) else {
@@ -1149,6 +1252,7 @@ pub(crate) struct ColdEntry {
     pub(crate) age_days: f64,
     pub(crate) access_count: u32,
     pub(crate) compacted_at_us: Option<i64>,
+    pub(crate) expires_at_us: Option<i64>,
 }
 
 /// Score one decay candidate and return a [`ColdEntry`] when it is a decayable
@@ -1188,6 +1292,7 @@ pub(crate) fn cold_entry_for(
             age_days,
             access_count: c.access_count,
             compacted_at_us: c.compacted_at_us,
+            expires_at_us: c.expires_at_us,
         })
     } else {
         None
@@ -1283,10 +1388,12 @@ async fn plan_cold_cluster_dedup(
         return Ok(DedupPlan::empty());
     };
     // Only pages that are cold, not already a compacted/merged residue (their
-    // marker set), are eligible — a terminal residue is never re-merged.
+    // marker set), are eligible — a terminal residue is never re-merged. A page
+    // with an `expires_at` is left out too: the survivor keeps only its own
+    // frontmatter, so merging would move facts across a TTL boundary.
     let mut eligible: HashMap<PageId, &ColdEntry> = HashMap::new();
     for entry in cold {
-        if entry.compacted_at_us.is_none() {
+        if entry.compacted_at_us.is_none() && entry.expires_at_us.is_none() {
             eligible.insert(entry.id, entry);
         }
     }
@@ -1356,7 +1463,10 @@ async fn plan_cold_cluster_dedup(
 
         // Read the survivor's frontmatter and concatenate every member's body so
         // the extractive miner keeps the UNION of the cluster's keep-tokens.
-        let survivor_md = match wiki.read_page(workspace_id, project_id, &survivor.path) {
+        let survivor_md = match wiki
+            .read_page_async(workspace_id, project_id, &survivor.path)
+            .await
+        {
             Ok(md) => md,
             Err(error) => {
                 tracing::warn!(path = %survivor.path.as_str(), %error, "forget sweep: could not read survivor for dedup; skipping cluster");
@@ -1372,7 +1482,10 @@ async fn plan_cold_cluster_dedup(
             if pos == survivor_pos {
                 continue;
             }
-            let md = match wiki.read_page(workspace_id, project_id, &member.path) {
+            let md = match wiki
+                .read_page_async(workspace_id, project_id, &member.path)
+                .await
+            {
                 Ok(md) => md,
                 Err(error) => {
                     tracing::warn!(path = %member.path.as_str(), %error, "forget sweep: could not read cluster member for dedup; skipping cluster");

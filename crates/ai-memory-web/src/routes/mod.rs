@@ -32,6 +32,7 @@ pub(crate) fn private_page(body: String) -> Response {
 
 mod agents;
 mod api;
+mod api_dashboard;
 mod documentation;
 mod graph;
 mod health;
@@ -49,52 +50,93 @@ mod session;
 pub(crate) mod statics;
 mod workstreams;
 
-/// Whether the viewer may read `workspace/project` (#708).
+/// Derive the scope authorization caller from HTTP auth extensions.
+pub(crate) fn caller_from_auth(
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
+    viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+) -> ai_memory_store::ScopeCaller {
+    ai_memory_store::ScopeCaller::from_auth(
+        level.map(|axum::Extension(level)| level),
+        viewer.map(|axum::Extension(viewer)| viewer),
+    )
+}
+
+/// Whether `caller` may read `workspace/project` (#708).
 ///
 /// For the routes that read a repository by name without resolving a scope
 /// first — the page views and the project listing. Those went straight from a
 /// URL to the page body, so the guard never saw them.
 ///
-/// No viewer — an install with no database users, or root — returns
-/// `Ok(None)` without a lookup, so these routes behave exactly as they did
-/// before. Otherwise returns the scope the check resolved.
+/// An unrestricted caller — an install with no database users, or root —
+/// returns `Ok(None)` without a lookup, so these routes behave exactly as they
+/// did before. Otherwise returns the scope the check resolved.
 pub(crate) async fn authorize_read(
     state: &WebState,
-    viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    caller: ai_memory_store::ScopeCaller,
     workspace: &str,
     project: &str,
 ) -> Result<Option<ai_memory_store::ResolvedScope>, ai_memory_store::ScopeResolutionError> {
-    let Some(axum::Extension(viewer)) = viewer else {
+    if caller == ai_memory_store::ScopeCaller::Unrestricted {
         return Ok(None);
-    };
-    ai_memory_store::lookup_existing_scope_guarded(
+    }
+    ai_memory_store::lookup_existing_scope_guarded_for_caller(
         &state.reader,
         workspace,
         project,
-        Some(viewer.user()),
+        caller,
         ai_memory_store::ProjectAccess::Read,
     )
     .await
     .map(Some)
 }
 
+/// The stored name of the project a URL names, which may name it by an alias
+/// (`canonical_name`, `legacy_name`) the resolver follows. The routes that
+/// read pages by name use it, so an alias shows the same pages, mail and links
+/// as the route keyed by the resolved ids (#2955). A name that resolves to no
+/// project is returned unchanged and renders as empty, as before.
+pub(crate) async fn stored_project_name(
+    state: &WebState,
+    workspace: &str,
+    project: String,
+    authorized: Option<ai_memory_store::ResolvedScope>,
+) -> String {
+    let scope = match authorized {
+        Some(scope) => scope,
+        None => {
+            match ai_memory_store::lookup_existing_scope(&state.reader, workspace, &project).await {
+                Ok(scope) => scope,
+                Err(_) => return project,
+            }
+        }
+    };
+    match state
+        .reader
+        .project_name_by_id(scope.workspace_id, scope.project_id)
+        .await
+    {
+        Ok(Some(name)) => name,
+        _ => project,
+    }
+}
+
 /// Resolve `workspace/project` for a route that needs its ids, refusing a
-/// viewer without read access (#708).
+/// caller without read access (#708).
 ///
-/// Unlike [`authorize_read`] it always resolves, viewer or not, because the
-/// history and session views read by id. No-create and fail-closed, like
+/// Unlike [`authorize_read`] it always resolves, unrestricted or not, because
+/// the history and session views read by id. No-create and fail-closed, like
 /// every read path.
 pub(crate) async fn resolve_read_scope(
     state: &WebState,
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ai_memory_store::ScopeCaller,
     workspace: &str,
     project: &str,
 ) -> Result<ai_memory_store::ResolvedScope, ai_memory_store::ScopeResolutionError> {
-    ai_memory_store::lookup_existing_scope_guarded(
+    ai_memory_store::lookup_existing_scope_guarded_for_caller(
         &state.reader,
         workspace,
         project,
-        viewer,
+        caller,
         ai_memory_store::ProjectAccess::Read,
     )
     .await
@@ -163,7 +205,11 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
                 "/w/{workspace}/{project}/graph",
                 get(graph::project_handler),
             )
-            .route("/w/{workspace}/{project}/p/{*path}", get(page::handler))
+            .route(
+                "/w/{workspace}/{project}/p/{*path}",
+                get(page::handler)
+                    .with_state((state.clone(), Arc::new(tokio::sync::Semaphore::new(2)))),
+            )
             .route("/w/{workspace}/{project}/h/{*path}", get(history::handler))
             .route(
                 "/w/{workspace}/{project}/s/{session_id}",

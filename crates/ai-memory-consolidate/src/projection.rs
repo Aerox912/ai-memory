@@ -28,7 +28,7 @@ remain in SQLite by observation id.\n";
 /// Budget and rendering controls for observation projection.
 #[derive(Debug, Clone)]
 pub struct ObservationProjectionConfig {
-    /// Target maximum rendered characters. If ordinary pruning cannot fit the
+    /// Maximum rendered characters. If ordinary pruning cannot fit the
     /// text, the final projection is clipped with a visible fallback marker.
     pub max_total_chars: usize,
     /// Maximum number of observations selected before character-budget pruning.
@@ -39,6 +39,17 @@ pub struct ObservationProjectionConfig {
     pub context_label: Option<String>,
     /// Include bounded literal tokens from omitted and truncated observations.
     pub verbatim_residue: bool,
+    /// Collapse known empty hook envelopes before sampling so substantive
+    /// observations keep sampling slots (#2532). Off by default.
+    pub compact_empty_envelopes: bool,
+    /// Optional upper bound per observation body when reallocating budget
+    /// recovered by compaction before falling back to `per_body_excerpt_chars`
+    /// (#2532).
+    pub expanded_body_excerpt_chars: Option<usize>,
+    /// Characters freed upstream (e.g. by compacting a machine-generated
+    /// session-page index) that qualify the projection for body-cap
+    /// reallocation (#2532).
+    pub recovered_budget_chars: usize,
 }
 
 impl ObservationProjectionConfig {
@@ -55,6 +66,9 @@ impl ObservationProjectionConfig {
             per_body_excerpt_chars,
             context_label: None,
             verbatim_residue: false,
+            compact_empty_envelopes: false,
+            expanded_body_excerpt_chars: None,
+            recovered_budget_chars: 0,
         }
     }
 
@@ -71,6 +85,158 @@ impl ObservationProjectionConfig {
         self.verbatim_residue = enabled;
         self
     }
+
+    /// Opt into collapsing known empty hook envelopes before sampling (#2532).
+    #[must_use]
+    pub fn with_compact_empty_envelopes(mut self, enabled: bool) -> Self {
+        self.compact_empty_envelopes = enabled;
+        self
+    }
+
+    /// Set the bounded per-body cap used when reallocating recovered budget
+    /// before falling back to `per_body_excerpt_chars` (#2532).
+    #[must_use]
+    pub fn with_expanded_body_excerpt_chars(mut self, max_chars: usize) -> Self {
+        self.expanded_body_excerpt_chars = Some(max_chars);
+        self
+    }
+
+    /// Record characters freed upstream (for example by compacting a
+    /// machine-generated session-page index) so body-cap reallocation can
+    /// spend the recovered budget (#2532).
+    #[must_use]
+    pub fn with_recovered_budget_chars(mut self, chars: usize) -> Self {
+        self.recovered_budget_chars = chars;
+        self
+    }
+}
+
+/// Categories of known empty hook envelopes collapsed before sampling (#2532).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EmptyEnvelopeCategory {
+    PostToolUseNoOutput,
+    PreToolUse,
+    EmptyStop,
+    EmptySessionStart,
+}
+
+impl EmptyEnvelopeCategory {
+    fn label(self) -> &'static str {
+        match self {
+            Self::PostToolUseNoOutput => "post-tool-use no-output",
+            Self::PreToolUse => "pre-tool-use",
+            Self::EmptyStop => "empty stop",
+            Self::EmptySessionStart => "empty session-start",
+        }
+    }
+}
+
+/// Counts of collapsed empty hook envelopes seen during a projection pass.
+#[derive(Debug, Default, Clone)]
+struct CompactionSummary {
+    counts: BTreeMap<EmptyEnvelopeCategory, usize>,
+}
+
+impl CompactionSummary {
+    fn record(&mut self, category: EmptyEnvelopeCategory) {
+        *self.counts.entry(category).or_insert(0) += 1;
+    }
+
+    fn total(&self) -> usize {
+        self.counts.values().sum()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.counts.is_empty()
+    }
+
+    fn breakdown(&self) -> String {
+        self.counts
+            .iter()
+            .map(|(cat, count)| format!("{count} {}", cat.label()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Classify an observation as a collapsible empty hook envelope, or `None` if
+/// it carries substantive evidence or a meaningful lifecycle/error signal.
+///
+/// Meaningful empty-body observations (`outcome: error`/`failed`, `SessionEnd`,
+/// `PreCompact`, `PostCompaction`, `UserPrompt`, `Notification`, `Other`) are
+/// never collapsed.
+fn classify_empty_envelope(obs: &Observation) -> Option<EmptyEnvelopeCategory> {
+    match obs.kind {
+        ObservationKind::SessionStart => obs
+            .body
+            .trim()
+            .is_empty()
+            .then_some(EmptyEnvelopeCategory::EmptySessionStart),
+        ObservationKind::Stop => obs
+            .body
+            .trim()
+            .is_empty()
+            .then_some(EmptyEnvelopeCategory::EmptyStop),
+        ObservationKind::PreToolUse => is_empty_or_metadata_only_tool_body(&obs.body, false)
+            .then_some(EmptyEnvelopeCategory::PreToolUse),
+        ObservationKind::PostToolUse => is_empty_or_metadata_only_tool_body(&obs.body, true)
+            .then_some(EmptyEnvelopeCategory::PostToolUseNoOutput),
+        ObservationKind::UserPrompt
+        | ObservationKind::SessionEnd
+        | ObservationKind::PreCompact
+        | ObservationKind::PostCompaction
+        | ObservationKind::Notification
+        | ObservationKind::Other => None,
+    }
+}
+
+fn is_empty_or_metadata_only_tool_body(body: &str, check_outcome: bool) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("(no output captured)") {
+        return true;
+    }
+    let first_line = trimmed.split(['\n', '\r']).next().unwrap_or_default();
+    if !(first_line.starts_with("tool_family:") || first_line.starts_with("tool:")) {
+        return false;
+    }
+    let (header, output_opt) = if let Some((h, o)) = trimmed.split_once("\n---\n") {
+        (h, Some(o))
+    } else if let Some((h, o)) = trimmed.split_once("\r\n---\r\n") {
+        (h, Some(o))
+    } else if let Some(h) = trimmed
+        .strip_suffix("\n---")
+        .or_else(|| trimmed.strip_suffix("\r\n---"))
+    {
+        (h, Some(""))
+    } else {
+        (trimmed, None)
+    };
+    if check_outcome && header_indicates_failure(header) {
+        return false;
+    }
+    match output_opt {
+        None => true,
+        Some(output) => {
+            let out_trimmed = output.trim();
+            out_trimmed.is_empty() || out_trimmed.eq_ignore_ascii_case("(no output captured)")
+        }
+    }
+}
+
+fn header_indicates_failure(header: &str) -> bool {
+    header.lines().any(|line| {
+        let trimmed = line.trim();
+        let Some((key, value)) = trimmed.split_once(':') else {
+            return false;
+        };
+        if !key.trim().eq_ignore_ascii_case("outcome") {
+            return false;
+        }
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "error" | "failed" | "failure" | "denied" | "timeout"
+        )
+    })
 }
 
 /// Rendered observation projection plus accounting useful to callers.
@@ -117,17 +283,16 @@ enum ProjectionEarlyReturn {
     /// No rows at all. The in-memory path renders `(none)`; the snapshot
     /// path reports `None` (the caller's fail-closed empty session).
     Empty,
-    /// A zero budget: the old no-budget marker, whatever the row count.
+    /// A zero budget: as much of the no-budget marker as fits.
     NoBudget(ProjectedObservations),
 }
 
 impl ProjectionEarlyReturn {
-    /// The in-memory rendering of the early return (`None` for the snapshot
-    /// path's empty session, which reports `None` instead).
-    fn rendered(self) -> Option<ProjectedObservations> {
+    /// The in-memory rendering of the early return.
+    fn rendered(self, max_chars: usize) -> ProjectedObservations {
         match self {
-            Self::Empty => Some(ProjectedObservations {
-                text: "(none)".into(),
+            Self::Empty => ProjectedObservations {
+                text: "(none)".chars().take(max_chars).collect(),
                 total_count: 0,
                 selected_count: 0,
                 omitted_count: 0,
@@ -135,8 +300,8 @@ impl ProjectionEarlyReturn {
                 selected_indices: Vec::new(),
                 source_ids: Vec::new(),
                 warnings: Vec::new(),
-            }),
-            Self::NoBudget(projected) => Some(projected),
+            },
+            Self::NoBudget(projected) => projected,
         }
     }
 }
@@ -157,7 +322,7 @@ fn projection_early_return(
             total
         );
         return Some(ProjectionEarlyReturn::NoBudget(ProjectedObservations {
-            text,
+            text: text.chars().take(cfg.max_total_chars).collect(),
             total_count: total,
             selected_count: 0,
             omitted_count: total,
@@ -180,27 +345,57 @@ pub fn project_observations(
     observations: &[Observation],
     cfg: &ObservationProjectionConfig,
 ) -> ProjectedObservations {
-    if let Some(early) =
-        projection_early_return(observations.len(), cfg).and_then(ProjectionEarlyReturn::rendered)
-    {
-        return early;
+    if let Some(early) = projection_early_return(observations.len(), cfg) {
+        return early.rendered(cfg.max_total_chars);
     }
 
-    // Scores depend only on an observation and its position in the full list,
-    // never on which other observations were selected, so they are computed
-    // once here.
-    let scores: Vec<i32> = observations
-        .iter()
-        .enumerate()
-        .map(|(idx, obs)| observation_score(obs, idx, observations.len()))
+    let total = observations.len();
+    // Below the sampling threshold, if every observation already fits unclipped
+    // within the character budget, there is no sampling or clipping pressure to
+    // relieve (preserving small sessions such as paired PreToolUse/PostToolUse
+    // calls). Above the sampling threshold, or whenever any body would be
+    // clipped or the budget exceeded, collapse known empty hook envelopes first.
+    let compact_now = cfg.compact_empty_envelopes
+        && (total > cfg.max_selected_observations
+            || observations
+                .iter()
+                .any(|obs| obs.body.chars().count() > cfg.per_body_excerpt_chars)
+            || observations
+                .iter()
+                .enumerate()
+                .map(|(idx, obs)| {
+                    render_observation_block(total, idx, obs, cfg.per_body_excerpt_chars)
+                        .text
+                        .chars()
+                        .count()
+                })
+                .sum::<usize>()
+                > cfg.max_total_chars);
+    let mut compaction = CompactionSummary::default();
+    let mut selection = ObservationSelection::new(total, cfg.max_selected_observations);
+    for (idx, obs) in observations.iter().enumerate() {
+        if compact_now && let Some(cat) = classify_empty_envelope(obs) {
+            compaction.record(cat);
+            continue;
+        }
+        selection.insert(
+            SelectionRow {
+                idx,
+                score: observation_score(obs, idx, total),
+                rowid: 0,
+            },
+            is_substantive_stop(obs),
+        );
+    }
+    let selected = selection
+        .finish()
+        .into_iter()
+        .map(|r| (r.idx, r.score))
         .collect();
-    let selected =
-        select_observation_indices(observations.len(), cfg.max_selected_observations, &scores);
-    let selected_pairs: Vec<(usize, i32)> =
-        selected.iter().map(|&idx| (idx, scores[idx])).collect();
     project_from_rows(
-        observations.len(),
-        selected_pairs,
+        total,
+        selected,
+        &compaction,
         &|idx| observations.get(idx),
         cfg,
         ResidueSource::InMemory(observations),
@@ -214,10 +409,8 @@ pub fn project_observations(
 ///
 /// This is the single assembly path — character-budget pruning, residue,
 /// rendering and the omission marker all happen here, so the in-memory and
-/// streaming projections can never drift apart. The selection itself has
-/// already been made by the caller with the shared rules ([`select_observation_indices`]
-/// in memory, the bounded top-k of [`project_session_observations`]
-/// streaming), which keeps its cost out of this function.
+/// streaming projections can never drift apart. Both callers use
+/// [`ObservationSelection`] before fetching the selected rows.
 ///
 /// The selection arrives as `(index, base score)` pairs: pruning re-minimizes
 /// over the surviving pairs, so each score must travel with its index — a
@@ -226,6 +419,7 @@ pub fn project_observations(
 fn project_from_rows<'a>(
     total: usize,
     selected: Vec<(usize, i32)>,
+    compaction: &CompactionSummary,
     row_at: &dyn Fn(usize) -> Option<&'a Observation>,
     cfg: &ObservationProjectionConfig,
     residue_source: ResidueSource<'_>,
@@ -236,31 +430,69 @@ fn project_from_rows<'a>(
     // never read, and on a streamed session it would mean re-reading the
     // bodies we just chose not to keep. A row that vanished between the
     // scan and the fetch renders nothing, so it counts zero characters.
-    let mut block_chars: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut sizes = BTreeMap::new();
+    let mut final_stop = None;
+    let mut block_chars = 0usize;
+    let mut clipped_bodies = 0usize;
     for &(idx, _) in &selected {
         if let Some(obs) = row_at(idx) {
-            block_chars.insert(
-                idx,
-                render_observation_block(total, idx, obs, cfg.per_body_excerpt_chars)
-                    .text
-                    .chars()
-                    .count(),
-            );
+            if is_substantive_stop(obs) {
+                final_stop = Some(idx);
+            }
+            let block = render_observation_block(total, idx, obs, cfg.per_body_excerpt_chars);
+            let chars = block.text.chars().count();
+            block_chars += chars;
+            clipped_bodies += usize::from(block.truncated);
+            sizes.insert(idx, (chars, block.truncated));
         }
     }
-    let mut total_chars: usize = selected
-        .iter()
-        .map(|(idx, _)| block_chars.get(idx).copied().unwrap_or(0))
-        .sum();
+    let endpoints = [selected.first().map(|r| r.0), selected.last().map(|r| r.0)];
+    let footer = |count, clipped| {
+        if compaction.is_empty() {
+            omission_marker(total, count, cfg)
+        } else {
+            compaction_footer_marker(total, count, compaction, clipped, cfg)
+        }
+    };
 
-    while total_chars > cfg.max_total_chars && selected.len() > 1 {
-        let Some(remove_idx) = lowest_prunable_pair(total, &selected) else {
-            break;
-        };
-        selected.retain(|&(idx, _)| idx != remove_idx);
-        total_chars =
-            total_chars.saturating_sub(block_chars.get(&remove_idx).copied().unwrap_or(0));
-    }
+    // Dropping a block can introduce a footer or change its counters. Charge
+    // the exact marker each time, before spending any room on optional text.
+    let mut prune = |rows: &mut Vec<(usize, i32)>, extra: usize| {
+        let start = rows.len();
+        loop {
+            let used =
+                block_chars.saturating_add(footer(rows.len(), clipped_bodies).chars().count());
+            let room = cfg.max_total_chars.saturating_sub(used);
+            if used.saturating_add(extra) <= cfg.max_total_chars
+                || (extra > 0 && start - rows.len() >= MAX_RESIDUE_PRUNED_BLOCKS)
+            {
+                return room;
+            }
+            let weakest = rows
+                .iter()
+                .filter(|(idx, _)| Some(*idx) != final_stop && !endpoints.contains(&Some(*idx)))
+                .min_by_key(|&&(idx, score)| (score, idx));
+            // Only the answer itself may displace an endpoint. Drop the
+            // larger endpoint first so the other can still fit beside it.
+            let remove = weakest.or_else(|| {
+                if extra > 0 || final_stop.is_none() {
+                    return None;
+                }
+                rows.iter()
+                    .filter(|(idx, _)| Some(*idx) != final_stop)
+                    .max_by_key(|(idx, _)| sizes.get(idx).map(|s| s.0))
+            });
+            let Some(&(idx, _)) = remove else {
+                return room;
+            };
+            rows.retain(|r| r.0 != idx);
+            if let Some(&(chars, clipped)) = sizes.get(&idx) {
+                block_chars -= chars;
+                clipped_bodies -= usize::from(clipped);
+            }
+        }
+    };
+    let mut surplus = prune(&mut selected, 0);
     let mut selected_indices: Vec<usize> = selected.iter().map(|(idx, _)| *idx).collect();
     let mut residue = cfg.verbatim_residue.then(|| match &residue_source {
         ResidueSource::InMemory(observations) => render_verbatim_residue(
@@ -284,48 +516,24 @@ fn project_from_rows<'a>(
         ),
     });
     let mut residue_pruned_blocks = 0usize;
-    if residue
-        .as_ref()
-        .is_some_and(|rendered| !rendered.is_empty())
-    {
-        while residue_pruned_blocks < MAX_RESIDUE_PRUNED_BLOCKS {
-            let rendered_chars: usize = selected
-                .iter()
-                .map(|(idx, _)| block_chars.get(idx).copied().unwrap_or(0))
-                .sum();
-            let marker_chars = omission_marker(total, selected.len(), cfg).chars().count();
-            let residue_chars = residue.as_ref().map_or(0, ResidueRender::char_count);
-            if rendered_chars
-                .saturating_add(marker_chars)
-                .saturating_add(residue_chars)
-                <= cfg.max_total_chars
-            {
-                break;
-            }
-            let Some(remove_idx) = lowest_prunable_pair(total, &selected) else {
-                break;
-            };
-            selected.retain(|&(idx, _)| idx != remove_idx);
-            residue_pruned_blocks += 1;
-        }
-
+    if let Some(rendered) = residue.as_mut().filter(|r| !r.is_empty()) {
+        let before = selected.len();
+        let room = prune(&mut selected, rendered.char_count());
+        residue_pruned_blocks = before - selected.len();
         selected_indices = selected.iter().map(|(idx, _)| *idx).collect();
-
-        let rendered_chars: usize = selected
-            .iter()
-            .map(|(idx, _)| block_chars.get(idx).copied().unwrap_or(0))
-            .sum();
-        let marker_chars = omission_marker(total, selected.len(), cfg).chars().count();
-        let room = cfg
-            .max_total_chars
-            .saturating_sub(rendered_chars.saturating_add(marker_chars));
-        if let Some(rendered) = residue.as_mut() {
-            rendered.fit_whole_groups(room);
-        }
+        rendered.fit_whole_groups(room);
+        surplus = room.saturating_sub(rendered.char_count());
     }
 
-    let rendered =
-        render_projection_rows(total, &selected_indices, row_at, cfg.per_body_excerpt_chars);
+    let per_row_caps =
+        compute_reallocated_body_caps(surplus, &selected_indices, row_at, compaction, cfg);
+    let rendered = render_projection_rows_with_caps(
+        total,
+        &selected_indices,
+        row_at,
+        &per_row_caps,
+        cfg.per_body_excerpt_chars,
+    );
     let omitted_count = total.saturating_sub(selected.len());
     let mut text = rendered.text;
     let mut warnings = Vec::new();
@@ -334,13 +542,30 @@ fn project_from_rows<'a>(
     let mut source_starts: Vec<(ObservationId, usize)> = Vec::new();
     let mut cursor = 0usize;
     for &(observation_id, chars) in &rendered.blocks {
-        source_starts.push((observation_id, cursor));
+        // A block starts with a separator newline. It alone is not evidence.
+        source_starts.push((observation_id, cursor.saturating_add(1)));
         cursor = cursor.saturating_add(chars);
     }
-    if omitted_count > 0 {
-        let marker = omission_marker(total, selected.len(), cfg);
-        cursor = cursor.saturating_add(marker.chars().count());
-        text.push_str(&marker);
+    let marker = footer(selected.len(), rendered.truncated_bodies);
+    cursor = cursor.saturating_add(marker.chars().count());
+    text.push_str(&marker);
+    if !compaction.is_empty() {
+        warnings.push(format!(
+            "{} compacted {} empty hook envelopes before sampling",
+            context_label(cfg),
+            compaction.total()
+        ));
+        let substantive_total = total.saturating_sub(compaction.total());
+        if selected.len() < substantive_total {
+            warnings.push(format!(
+                "{} observation input sampled {} of {} substantive observations ({} total)",
+                context_label(cfg),
+                selected.len(),
+                substantive_total,
+                total
+            ));
+        }
+    } else if omitted_count > 0 {
         warnings.push(format!(
             "{} observation input sampled {} of {} observations",
             context_label(cfg),
@@ -349,17 +574,36 @@ fn project_from_rows<'a>(
         ));
     }
     if rendered.truncated_bodies > 0 {
-        warnings.push(format!(
-            "{} truncated {} observation bod{} to {} chars",
-            context_label(cfg),
-            rendered.truncated_bodies,
-            if rendered.truncated_bodies == 1 {
-                "y"
-            } else {
-                "ies"
-            },
-            cfg.per_body_excerpt_chars
-        ));
+        if per_row_caps.is_empty() {
+            warnings.push(format!(
+                "{} truncated {} observation bod{} to {} chars",
+                context_label(cfg),
+                rendered.truncated_bodies,
+                if rendered.truncated_bodies == 1 {
+                    "y"
+                } else {
+                    "ies"
+                },
+                cfg.per_body_excerpt_chars
+            ));
+        } else {
+            let max_cap = per_row_caps
+                .values()
+                .copied()
+                .max()
+                .unwrap_or(cfg.per_body_excerpt_chars);
+            warnings.push(format!(
+                "{} truncated {} observation bod{} (budget-adjusted cap up to {} chars)",
+                context_label(cfg),
+                rendered.truncated_bodies,
+                if rendered.truncated_bodies == 1 {
+                    "y"
+                } else {
+                    "ies"
+                },
+                max_cap
+            ));
+        }
     }
     if let Some(residue) = residue.filter(|rendered| !rendered.is_empty()) {
         tracing::info!(
@@ -386,7 +630,6 @@ fn project_from_rows<'a>(
             text.chars().count(),
             cfg.max_total_chars
         ));
-        const CLIP_MARKER: &str = "[projection text truncated to budget; full originals remain in SQLite by observation id]";
         kept_chars = budget_keep_chars(cfg.max_total_chars, CLIP_MARKER);
         text = fit_text_to_budget(&text, cfg.max_total_chars, CLIP_MARKER);
     }
@@ -408,6 +651,68 @@ fn project_from_rows<'a>(
         source_ids,
         warnings,
     }
+}
+
+/// Reallocate unused projection character budget to let substantive bodies fit
+/// unclipped (up to `expanded_body_excerpt_chars`) before falling back to
+/// `per_body_excerpt_chars`. Only activates when compaction is enabled and
+/// actually recovered budget (`!compaction.is_empty()` or
+/// `cfg.recovered_budget_chars > 0`).
+fn compute_reallocated_body_caps<'a>(
+    surplus: usize,
+    selected_indices: &[usize],
+    row_at: &dyn Fn(usize) -> Option<&'a Observation>,
+    compaction: &CompactionSummary,
+    cfg: &ObservationProjectionConfig,
+) -> BTreeMap<usize, usize> {
+    let mut caps = BTreeMap::new();
+    if !cfg.compact_empty_envelopes || (compaction.is_empty() && cfg.recovered_budget_chars == 0) {
+        return caps;
+    }
+    let Some(expanded_cap) = cfg.expanded_body_excerpt_chars else {
+        return caps;
+    };
+    if expanded_cap <= cfg.per_body_excerpt_chars {
+        return caps;
+    }
+    if surplus == 0 {
+        return caps;
+    }
+
+    let mut wants: Vec<(usize, usize)> = Vec::new();
+    for &idx in selected_indices {
+        let Some(obs) = row_at(idx) else {
+            continue;
+        };
+        let body_chars = obs.body.chars().count();
+        if body_chars > cfg.per_body_excerpt_chars {
+            let wanted = body_chars
+                .min(expanded_cap)
+                .saturating_sub(cfg.per_body_excerpt_chars);
+            if wanted > 0 {
+                wants.push((idx, wanted));
+            }
+        }
+    }
+    if wants.is_empty() {
+        return caps;
+    }
+
+    // Water-filling by ascending wanted-extra: shorter substantive bodies get
+    // unclipped first, and remaining surplus is shared evenly among longer ones.
+    wants.sort_unstable_by_key(|&(idx, wanted)| (wanted, idx));
+    let mut remaining_surplus = surplus;
+    let mut remaining = wants.len();
+    for (idx, wanted) in wants {
+        let share = remaining_surplus / remaining;
+        let grant = wanted.min(share);
+        if grant > 0 {
+            caps.insert(idx, cfg.per_body_excerpt_chars.saturating_add(grant));
+            remaining_surplus = remaining_surplus.saturating_sub(grant);
+        }
+        remaining -= 1;
+    }
+    caps
 }
 
 /// Where the residue passes get their candidates and bodies.
@@ -522,66 +827,97 @@ pub(crate) struct BoundedProjectionStats {
     pub rows_read: usize,
     /// The most full observation rows resident at one time.
     pub resident_high_water: usize,
-    /// High-water length of the streaming top-k heap; 0 on the in-memory
-    /// path, which selects over the slice instead.
+    /// High-water length of the streaming top-k heap (0 for a small session).
     pub heap_high_water: usize,
     /// High-water length of the residue candidate lists; 0 while residue is
     /// off, where no candidate tuple is collected.
     pub residue_candidates_high_water: usize,
 }
 
-/// The streaming top-k of the selection: at most `limit - 2` entries — the
-/// base's selection is the two anchors plus the best `limit - 2` of the
-/// rest — keyed exactly like [`select_observation_indices`]: the shared
-/// selection key, ties by index. Each entry keeps the base score (pruning
-/// needs it) and the `rowid` (the fetch needs it). The map's ascending
-/// `(key, idx)` order is a min-heap here: the weakest entry is the first,
-/// and a strictly stronger incoming row evicts it, so the state never
-/// grows with the session.
-struct BoundedTopK {
-    entries: BTreeMap<(i32, usize), (i32, i64)>,
-    capacity: usize,
-    high_water: usize,
+/// A candidate holds no body. The snapshot uses the rowid to fetch just the
+/// winners after the scan, and the in-memory path uses the index directly.
+#[derive(Clone, Copy)]
+struct SelectionRow {
+    idx: usize,
+    score: i32,
+    rowid: i64,
 }
 
-impl BoundedTopK {
-    fn new(capacity: usize) -> Self {
+/// Keep the two endpoints and the latest nonblank Stop outside the score
+/// competition. The Stop can coincide with either endpoint, so the middle
+/// still needs up to `limit - 2` candidates.
+struct ObservationSelection {
+    limit: usize,
+    first: Option<SelectionRow>,
+    last: Option<SelectionRow>,
+    final_stop: Option<SelectionRow>,
+    even: BTreeSet<usize>,
+    middle: BTreeMap<(i32, usize), SelectionRow>,
+}
+
+impl ObservationSelection {
+    fn new(total: usize, limit: usize) -> Self {
         Self {
-            entries: BTreeMap::new(),
-            capacity,
-            high_water: 0,
+            limit,
+            first: None,
+            last: None,
+            final_stop: None,
+            even: even_sample_indices(total),
+            middle: BTreeMap::new(),
         }
     }
 
-    /// Admit one row. `key` is the row's [`selection_key`]; the row's own
-    /// index is part of the map key so the base's tie-break (higher index
-    /// wins) falls out of the `(key, idx)` order.
-    fn insert(&mut self, key: i32, idx: usize, score: i32, rowid: i64) {
-        if self.capacity == 0 {
-            return;
+    fn insert(&mut self, row: SelectionRow, is_stop: bool) {
+        if is_stop {
+            self.final_stop = Some(row);
         }
-        if self.entries.len() < self.capacity {
-            self.entries.insert((key, idx), (score, rowid));
-            self.high_water = self.high_water.max(self.entries.len());
-            return;
-        }
-        let Some(&weakest) = self.entries.keys().next() else {
+        // Only a subsequent row proves the previous one is not an endpoint.
+        let first = self.first.get_or_insert(row);
+        let Some(prev) = self.last.replace(row) else {
             return;
         };
-        if (key, idx) > weakest {
-            self.entries.remove(&weakest);
-            self.entries.insert((key, idx), (score, rowid));
-            self.high_water = self.high_water.max(self.entries.len());
+        let capacity = self.limit.saturating_sub(2);
+        if prev.idx == first.idx || capacity == 0 {
+            return;
         }
+        let key = (selection_key(prev.score, prev.idx, &self.even), prev.idx);
+        if self.middle.len() == capacity {
+            if self
+                .middle
+                .first_key_value()
+                .is_some_and(|(weakest, _)| key <= *weakest)
+            {
+                return;
+            }
+            self.middle.pop_first();
+        }
+        self.middle.insert(key, prev);
     }
 
-    /// The kept rows as `(index, base score, rowid)` triples.
-    fn finish(self) -> Vec<(usize, i32, i64)> {
-        self.entries
-            .into_iter()
-            .map(|((_, idx), (score, rowid))| (idx, score, rowid))
-            .collect()
+    fn finish(self) -> Vec<SelectionRow> {
+        // Keep the old last-only rule for a one-row sample without an answer.
+        let mut rows: Vec<SelectionRow> = Vec::new();
+        let first = self.first.filter(|_| self.limit > 1);
+        for row in [self.final_stop, first, self.last].into_iter().flatten() {
+            if rows.len() < self.limit && !rows.iter().any(|r| r.idx == row.idx) {
+                rows.push(row);
+            }
+        }
+        let remaining = self.limit - rows.len();
+        rows.extend(
+            self.middle
+                .into_values()
+                .rev()
+                .filter(|row| Some(row.idx) != self.final_stop.map(|s| s.idx))
+                .take(remaining),
+        );
+        rows.sort_unstable_by_key(|row| row.idx);
+        rows
     }
+}
+
+fn is_substantive_stop(obs: &Observation) -> bool {
+    obs.kind == ObservationKind::Stop && !obs.body.trim().is_empty()
 }
 
 /// Project one session's observations straight off a bounded snapshot, so a
@@ -592,7 +928,7 @@ impl BoundedTopK {
 /// otherwise the base's early returns are taken straight off the totals and
 /// one streaming scan keeps one row resident, scoring every row with
 /// [`observation_score`] in Rust — no SQL scoring — and holding only the
-/// two anchors' `rowid`s and a bounded top-k heap of the best `limit - 2`
+/// endpoints, the latest substantive Stop and the best `limit - 2`
 /// rows seen so far. Only the selected rows and the residue candidates the
 /// greedy passes actually consume are re-read, by `rowid`.
 ///
@@ -607,7 +943,7 @@ pub(crate) fn project_session_observations(
     let totals = snap.projection_totals()?;
     // The base's early returns, before any row is read beyond the totals:
     // an empty session reports `None` (the caller's fail-closed empty
-    // session) and a zero budget renders the old no-budget marker.
+    // session) and a zero budget reads no bodies.
     if let Some(early) = projection_early_return(totals.total, cfg) {
         return match early {
             ProjectionEarlyReturn::Empty => Ok(None),
@@ -640,20 +976,19 @@ pub(crate) fn project_session_observations(
     }
 
     let total = totals.total;
-    // The even-sample set derives from `total` — known from the totals
-    // aggregate — and is O(sample size), not O(total): the scan applies it
-    // row by row through the shared selection key.
-    let even = even_sample_indices(total);
-    let limit = cfg.max_selected_observations;
-    // The base's `limit == 1` rule keeps the last anchor only, so the heap
-    // is empty then.
-    let mut top_k = BoundedTopK::new(limit.saturating_sub(2));
-    let mut anchor0_rowid: Option<i64> = None;
-    let mut last_rowid: Option<i64> = None;
+    let mut selection = ObservationSelection::new(total, cfg.max_selected_observations);
+    let mut compaction = CompactionSummary::default();
     let mut pass_one: Vec<ResidueCandidate> = Vec::new();
     let mut pass_two: Vec<ResidueCandidate> = Vec::new();
     let mut idx = 0usize;
     snap.each_row_with_rowid(|rowid, obs| {
+        if cfg.compact_empty_envelopes
+            && let Some(cat) = classify_empty_envelope(obs)
+        {
+            compaction.record(cat);
+            idx += 1;
+            return true;
+        }
         let score = observation_score(obs, idx, total);
         if cfg.verbatim_residue {
             match residue_candidate_pass(obs) {
@@ -672,50 +1007,27 @@ pub(crate) fn project_session_observations(
                 None => {}
             }
         }
-        if idx == 0 {
-            anchor0_rowid = Some(rowid);
-        } else {
-            last_rowid = Some(rowid);
-        }
-        // The anchors are selected outright; the heap holds the rest.
-        if !is_hard_anchor(total, idx) {
-            top_k.insert(selection_key(score, idx, &even), idx, score, rowid);
-        }
+        selection.insert(SelectionRow { idx, score, rowid }, is_substantive_stop(obs));
         idx += 1;
         true
     })?;
     debug_assert_eq!(idx, total, "the scan must cover exactly the totals' rows");
 
-    let heap_high_water = top_k.high_water;
+    // The bounded map only replaces entries once full, so its final
+    // length is its high-water mark.
+    let heap_high_water = selection.middle.len();
     let residue_candidates_high_water = if cfg.verbatim_residue {
         pass_one.len().max(pass_two.len())
     } else {
         0
     };
-    let heap = top_k.finish();
-    let mut selected_idx: Vec<usize> = heap.iter().map(|(i, _, _)| *i).collect();
-    if limit >= 2 {
-        selected_idx.push(0);
-    }
-    selected_idx.push(total - 1);
-    selected_idx.sort_unstable();
-    let mut selected: Vec<(usize, i32)> = Vec::with_capacity(selected_idx.len());
-    let mut selected_rows: Vec<Observation> = Vec::with_capacity(selected_idx.len());
-    for &i in &selected_idx {
-        let rowid = if i == 0 {
-            anchor0_rowid.ok_or(StoreError::SessionCollision)?
-        } else if i == total - 1 {
-            last_rowid.ok_or(StoreError::SessionCollision)?
-        } else {
-            heap.iter()
-                .find(|(idx, _, _)| *idx == i)
-                .map(|(_, _, rowid)| *rowid)
-                .ok_or(StoreError::SessionCollision)?
-        };
+    let mut selected = Vec::new();
+    let mut selected_rows = Vec::new();
+    for row in selection.finish() {
         let observation = snap
-            .row_by_rowid(rowid)?
+            .row_by_rowid(row.rowid)?
             .ok_or(StoreError::SessionCollision)?;
-        selected.push((i, observation_score(&observation, i, total)));
+        selected.push((row.idx, row.score));
         selected_rows.push(observation);
     }
     let position: BTreeMap<usize, usize> = selected
@@ -734,6 +1046,7 @@ pub(crate) fn project_session_observations(
     let projected = project_from_rows(
         total,
         selected,
+        &compaction,
         &row_at,
         cfg,
         ResidueSource::Fetched {
@@ -759,6 +1072,23 @@ fn omission_marker(total: usize, selected: usize, cfg: &ObservationProjectionCon
     format!(
         "\n[{omitted} observations omitted from {} projection due to sample/count/character budget; selected {selected} of {total}; full originals remain in SQLite by observation id]\n",
         context_label(cfg)
+    )
+}
+
+fn compaction_footer_marker(
+    total: usize,
+    selected: usize,
+    compaction: &CompactionSummary,
+    truncated_bodies: usize,
+    cfg: &ObservationProjectionConfig,
+) -> String {
+    let collapsed = compaction.total();
+    let substantive_total = total.saturating_sub(collapsed);
+    let substantive_omitted = substantive_total.saturating_sub(selected);
+    format!(
+        "\n[Compacted {collapsed} empty hook envelopes before {} sampling ({}); selected {selected} of {substantive_total} substantive observations ({total} total); {substantive_omitted} substantive omitted, {truncated_bodies} bodies clipped; full originals remain in SQLite by observation id]\n",
+        context_label(cfg),
+        compaction.breakdown(),
     )
 }
 
@@ -1140,11 +1470,12 @@ struct RenderedProjection {
     blocks: Vec<(ObservationId, usize)>,
 }
 
-fn render_projection_rows<'a>(
+fn render_projection_rows_with_caps<'a>(
     total: usize,
     selected: &[usize],
     row_at: &dyn Fn(usize) -> Option<&'a Observation>,
-    per_body_excerpt_chars: usize,
+    per_row_caps: &BTreeMap<usize, usize>,
+    default_per_body_excerpt_chars: usize,
 ) -> RenderedProjection {
     let mut text = String::new();
     let mut truncated_bodies = 0usize;
@@ -1153,7 +1484,11 @@ fn render_projection_rows<'a>(
         let Some(obs) = row_at(*idx) else {
             continue;
         };
-        let block = render_observation_block(total, *idx, obs, per_body_excerpt_chars);
+        let cap = per_row_caps
+            .get(idx)
+            .copied()
+            .unwrap_or(default_per_body_excerpt_chars);
+        let block = render_observation_block(total, *idx, obs, cap);
         if block.truncated {
             truncated_bodies += 1;
         }
@@ -1221,6 +1556,9 @@ fn excerpt_body(body: &str, max_chars: usize) -> (String, bool, usize) {
     (excerpt, true, total.saturating_sub(max_chars))
 }
 
+const CLIP_MARKER: &str =
+    "[projection text truncated to budget; full originals remain in SQLite by observation id]";
+
 fn fit_text_to_budget(text: &str, max_chars: usize, marker: &str) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
@@ -1245,11 +1583,7 @@ fn budget_keep_chars(max_chars: usize, marker: &str) -> usize {
     max_chars.saturating_sub(marker.chars().count().saturating_add(1))
 }
 
-/// The shared selection key both paths rank rows by: the base score plus
-/// the even-sample bonus. The in-memory path sorts `(key, idx)` and the
-/// streaming path feeds the same pair to its bounded heap, so a tie
-/// resolves by index exactly as the base's order `(score + bonus, idx)
-///` does — never re-derived per path.
+/// The even-sample bonus affects selection only. Pruning uses base scores.
 #[must_use]
 fn selection_key(score: i32, idx: usize, even: &BTreeSet<usize>) -> i32 {
     score
@@ -1258,33 +1592,6 @@ fn selection_key(score: i32, idx: usize, even: &BTreeSet<usize>) -> i32 {
         } else {
             0
         }
-}
-
-fn select_observation_indices(total: usize, limit: usize, scores: &[i32]) -> Vec<usize> {
-    if total <= limit {
-        return (0..total).collect();
-    }
-    let mut selected: BTreeSet<usize> = BTreeSet::new();
-    if limit == 1 {
-        selected.insert(total - 1);
-        return selected.into_iter().collect();
-    }
-    selected.insert(0);
-    selected.insert(total - 1);
-    let even = even_sample_indices(total);
-    let mut scored: Vec<(i32, usize)> = (0..total)
-        .filter(|idx| !selected.contains(idx))
-        .map(|idx| (selection_key(scores[idx], idx, &even), idx))
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-
-    for (_, idx) in scored {
-        if selected.len() >= limit {
-            break;
-        }
-        selected.insert(idx);
-    }
-    selected.into_iter().collect()
 }
 
 fn even_sample_indices(total: usize) -> BTreeSet<usize> {
@@ -1304,24 +1611,6 @@ fn even_sample_indices(total: usize) -> BTreeSet<usize> {
     out
 }
 
-/// `scores` is positional to `selected` — `scores[pos]` is the base score
-/// of `selected[pos]` — so neither path keeps a per-row vector of the whole
-/// session. The hard anchors never prune, so their scores are never read.
-/// The weakest non-anchor selection pair — the base's `lowest_prunable_index`
-/// minimum over its full score vector, applied to the selected pairs: the
-/// lowest base score first, then the lowest index on a tie.
-fn lowest_prunable_pair(total: usize, selected: &[(usize, i32)]) -> Option<usize> {
-    selected
-        .iter()
-        .filter(|(idx, _)| !is_hard_anchor(total, *idx))
-        .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
-        .map(|(idx, _)| *idx)
-}
-
-fn is_hard_anchor(total: usize, idx: usize) -> bool {
-    idx == 0 || idx + 1 == total
-}
-
 fn observation_score(obs: &Observation, idx: usize, total: usize) -> i32 {
     let mut score = i32::from(obs.importance);
     score += recency_score(idx, total);
@@ -1333,7 +1622,7 @@ fn observation_score(obs: &Observation, idx: usize, total: usize) -> i32 {
         // A non-empty Stop carries the opt-in assistant excerpt (#196) — a
         // high-signal end-of-turn summary or late correction. Score it just
         // below PreCompact (90), above PostCompaction (85), so it competes for a
-        // sampling slot without TYING any kind (ties resolve by position). An
+        // sampling slot. Only the latest nonblank Stop is reserved. An
         // empty Stop (capture off, or gated out) keeps its low prior.
         ObservationKind::Stop if !obs.body.trim().is_empty() => 88,
         ObservationKind::Stop => 55,
@@ -1552,7 +1841,7 @@ mod tests {
             projected
                 .selected_indices
                 .iter()
-                .any(|idx| !is_hard_anchor(observations.len(), *idx) && even.contains(idx))
+                .any(|idx| *idx != 0 && *idx + 1 != observations.len() && even.contains(idx))
         );
     }
 
@@ -1564,6 +1853,21 @@ mod tests {
     fn selection_constants_match_the_base_values() {
         assert_eq!(EVEN_SAMPLE_SCORE, 20);
         assert_eq!(MAX_RECENCY_SCORE, 80);
+    }
+
+    fn select_observation_indices(total: usize, limit: usize, scores: &[i32]) -> Vec<usize> {
+        let mut selection = ObservationSelection::new(total, limit);
+        for (idx, &score) in scores.iter().enumerate() {
+            selection.insert(
+                SelectionRow {
+                    idx,
+                    score,
+                    rowid: 0,
+                },
+                false,
+            );
+        }
+        selection.finish().into_iter().map(|r| r.idx).collect()
     }
 
     /// At `limit = 16` the 14 heap slots are filled exactly by the 14
@@ -1778,6 +2082,157 @@ mod tests {
         assert!(
             projected.text.contains("CORRECTION_SENTINEL"),
             "the correction must reach the reviewer projection"
+        );
+    }
+
+    fn handoff(rows: usize, kind: ObservationKind) -> Vec<Observation> {
+        let mut observations = vec![obs(
+            0,
+            ObservationKind::UserPrompt,
+            "prompt",
+            "Test a fictional handoff.",
+            8,
+        )];
+        for i in 1..=rows {
+            let (title, body, importance) = if kind == ObservationKind::PostToolUse {
+                (
+                    "tool response",
+                    format!("result {i}: {}", "m".repeat(303)),
+                    4,
+                )
+            } else {
+                (
+                    "prompt",
+                    format!("Important error {i} {}", "m".repeat(1_100)),
+                    10,
+                )
+            };
+            observations.push(obs(i, kind, title, &body, importance));
+        }
+        observations.push(obs(
+            rows + 1,
+            ObservationKind::Stop,
+            "stop",
+            &format!(
+                "Decision: ship the violet binder. {} Pending: sign the cover. Owner: Rowan.",
+                "Q".repeat(280)
+            ),
+            6,
+        ));
+        observations
+    }
+
+    #[test]
+    fn final_stop_survives_the_omission_footer() {
+        let rows = handoff(110, ObservationKind::PostToolUse);
+        let cfg = ObservationProjectionConfig::new(20_000, 256, 3_000)
+            .with_context_label("batch consolidation");
+        let projected = project_observations(&rows, &cfg);
+        assert!(projected.text.contains(&rows[111].body), "missing owner");
+        assert!(projected.text.ends_with(&omission_marker(
+            rows.len(),
+            projected.selected_count,
+            &cfg
+        )));
+        assert!(projected.omitted_count > 0);
+        assert!(projected.text.chars().count() <= cfg.max_total_chars);
+    }
+
+    #[test]
+    fn final_stop_beats_higher_scores_even_with_later_lifecycle_rows() {
+        let mut rows = handoff(320, ObservationKind::UserPrompt);
+        rows.extend([
+            obs(322, ObservationKind::Other, "state", "state change", 1),
+            obs(
+                323,
+                ObservationKind::PreCompact,
+                "compact",
+                "turn metadata",
+                1,
+            ),
+            obs(324, ObservationKind::Other, "end", "metadata end", 1),
+        ]);
+        // Isolate sampling and pruning too: one budget fits every selected
+        // block and one count limit admits every row before pruning.
+        let mut missing = Vec::new();
+        for (budget, limit) in [(20_000, 256), (100_000, 256), (500_000, 32), (20_000, 325)] {
+            let cfg = ObservationProjectionConfig::new(budget, limit, 3_000)
+                .with_context_label("single-page consolidation");
+            let p = project_observations(&rows, &cfg);
+            if !p.text.contains(&rows[321].body) {
+                missing.push((budget, limit));
+            }
+            assert_eq!(p.selected_indices.first(), Some(&0));
+            assert_eq!(p.selected_indices.last(), Some(&324));
+            assert!(p.selected_indices.windows(2).all(|w| w[0] < w[1]));
+            assert!(p.selected_count <= limit);
+            assert!(p.text.chars().count() <= budget);
+            assert_eq!(p.source_ids, ids_in_text(&rows, &p.text));
+        }
+        assert!(missing.is_empty(), "missing answer at {missing:?}");
+    }
+
+    #[test]
+    fn final_stop_survives_the_compaction_footer_at_the_exact_boundary() {
+        let rows = [
+            obs(0, ObservationKind::UserPrompt, "prompt", "request", 5),
+            obs(1, ObservationKind::Stop, "blank", " ", 5),
+            obs(2, ObservationKind::Other, "note", &"x".repeat(400), 1),
+            obs(3, ObservationKind::Stop, "answer", "決定 🟣", 6),
+        ];
+        let mut cfg =
+            ObservationProjectionConfig::new(2_000, 3, 100).with_compact_empty_envelopes(true);
+        let full = project_observations(&rows, &cfg);
+        cfg.max_total_chars = full.text.chars().count();
+        assert_eq!(project_observations(&rows, &cfg).text, full.text);
+        cfg.max_total_chars -= 1;
+        let p = project_observations(&rows, &cfg);
+        assert_eq!(p.selected_indices, [0, 3]);
+        assert!(p.text.contains("決定 🟣"));
+        assert!(p.text.contains("1 substantive omitted, 0 bodies clipped"));
+        assert_eq!(p.source_ids, [rows[0].id, rows[3].id]);
+        assert!(p.text.chars().count() <= cfg.max_total_chars);
+    }
+
+    #[test]
+    fn final_stop_has_priority_when_only_one_block_fits() {
+        let answer = "明日 🟣".repeat(75);
+        let rows = [
+            obs(
+                0,
+                ObservationKind::UserPrompt,
+                "request",
+                &"x".repeat(800),
+                10,
+            ),
+            obs(1, ObservationKind::Stop, "earlier", "superseded", 10),
+            obs(2, ObservationKind::Stop, "final", &answer, 1),
+            obs(3, ObservationKind::Stop, "blank", " \t\n", 10),
+            obs(4, ObservationKind::Other, "end", &"y".repeat(800), 1),
+        ];
+        for limit in [1, 2, 3, 5] {
+            let mut cfg = ObservationProjectionConfig::new(800, limit, 500);
+            let p = project_observations(&rows, &cfg);
+            assert_eq!(p.selected_indices, [2]);
+            assert_eq!(p.source_ids, [rows[2].id]);
+            assert!(p.text.contains(&answer));
+            assert!(p.text.chars().count() <= cfg.max_total_chars);
+
+            cfg.max_total_chars = 300;
+            let clipped = project_observations(&rows, &cfg);
+            assert!(clipped.text.contains("projection text truncated"));
+            assert!(clipped.text.chars().count() <= cfg.max_total_chars);
+            assert_eq!(clipped.source_ids, [rows[2].id]);
+        }
+        let blank_only =
+            project_observations(&rows[3..], &ObservationProjectionConfig::new(2_000, 1, 500));
+        assert_eq!(blank_only.selected_indices, [1]);
+        let separator_only =
+            ObservationProjectionConfig::new(CLIP_MARKER.chars().count() + 2, 1, 500);
+        assert!(
+            project_observations(&rows, &separator_only)
+                .source_ids
+                .is_empty()
         );
     }
 
@@ -2174,7 +2629,14 @@ mod tests {
             &observations,
             &ObservationProjectionConfig::new(0, 10, 3_000),
         );
-        assert!(no_budget.text.contains("no projection budget"));
+        assert!(no_budget.text.is_empty());
+        assert!(!no_budget.warnings.is_empty());
+        let no_slots = project_observations(
+            &observations,
+            &ObservationProjectionConfig::new(200, 0, 3_000),
+        );
+        assert!(no_slots.text.contains("no projection budget"));
+        assert!(no_slots.source_ids.is_empty());
         assert!(no_budget.source_ids.is_empty());
     }
 }

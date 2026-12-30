@@ -11,9 +11,8 @@
 //! marker, the head and tail the raw-observation list shows, or the first or
 //! last row that passes a predicate. [`SessionDigest::load`] reads exactly
 //! those with bounded queries, so the memory a SessionEnd spends does not grow
-//! with the session, and the output is the one the full row list produced —
-//! the one exception being the `## Prompts` list, which is capped like the
-//! raw-observation list.
+//! with the session. The compact title list is complemented by bounded
+//! extracts from the scrubbed user requests, independently of title length.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,7 +20,7 @@ use ai_memory_core::{
     ActorContext, AgentKind, FAILED_TOOL_OUTCOME_LINE, NewPage, Observation, ObservationKind,
     PagePath, ProjectId, SessionId, TOOL_BODY_HEADER_MAX_CHARS, TOOL_BODY_SEPARATOR, Tier,
     WorkspaceId, looks_like_machine_turn, looks_like_markup_block, looks_like_scaffolding,
-    truncate_for_title, truncate_utf8_bytes,
+    strip_atx_heading, truncate_for_title, truncate_utf8_bytes,
 };
 use ai_memory_store::{
     ObservationOrder, ReaderPool, SessionKindSummary, SessionLine, SessionObservationSnapshot,
@@ -275,7 +274,7 @@ pub struct SessionDigest {
     first_lines: Vec<SessionLine>,
     /// The last lines, only for a session longer than the cap.
     last_lines: Vec<SessionLine>,
-    /// When the newest `SessionStart` happened.
+    /// When the earliest `SessionStart` happened.
     start_at: Option<Timestamp>,
     /// The newest `SessionEnd`.
     end: Option<SessionEndFact>,
@@ -284,6 +283,8 @@ pub struct SessionDigest {
     /// [`PROMPT_TITLES_HEAD`] and the last [`PROMPT_TITLES_TAIL`], each in
     /// capture order.
     prompt_titles: Vec<String>,
+    /// Bounded user requests available to summary-only clients.
+    request_details: Vec<String>,
     /// User prompts the session holds (the true total; the list above is
     /// bounded).
     prompt_count: usize,
@@ -474,7 +475,7 @@ fn build_digest(
     };
 
     let start_at = summary
-        .last_session_start_at
+        .first_session_start_at
         .map(micros_to_timestamp)
         .transpose()?;
     let end = match summary.last_session_end_at {
@@ -498,23 +499,52 @@ fn build_digest(
     let mut prompt_titles = prompts.first;
     prompt_titles.extend(prompts.last);
 
-    // Bodies only for a title that could be the subagent preamble: the title
-    // rule is the one reader of a prompt body, and the walk stops once the
-    // title is settled.
-    let mut title_scan = PromptTitleScan::default();
+    // Prefer a name the harness reported for this session (#1948/#2805) owned
+    // by this scope over prompt heuristics, without reading any prompt bodies.
+    // Otherwise scan prompt bodies only for a title that could be the subagent
+    // preamble, stopping once the title is settled.
     let mut prompt_bodies_read = 0;
-    snapshot.scan_prompts(SUBAGENT_PROMPT_PREAMBLE, |title, body| {
-        prompt_bodies_read += usize::from(body.is_some());
-        title_scan.push(title, body.unwrap_or(""))
-    })?;
-    let title = match title_scan.finish() {
-        PromptTitle::Found(title) => title,
-        PromptTitle::RejectedPreamble => format!("Session {session_id}"),
-        PromptTitle::Unusable => snapshot
-            .scan(ObservationOrder::Asc, &[], None, fallback_title)?
-            .unwrap_or_else(|| title_without_candidate(session_id, total)),
+    let title = if let Some(explicit_title) = snapshot.display_name()? {
+        explicit_title
+    } else {
+        let mut title_scan = PromptTitleScan::default();
+        snapshot.scan_prompts(SUBAGENT_PROMPT_PREAMBLE, |title, body| {
+            prompt_bodies_read += usize::from(body.is_some());
+            title_scan.push(title, body.unwrap_or(""))
+        })?;
+        match title_scan.finish() {
+            PromptTitle::Found(title) => title,
+            PromptTitle::RejectedPreamble => format!("Session {session_id}"),
+            PromptTitle::Unusable => snapshot
+                .scan(ObservationOrder::Asc, &[], None, fallback_title)?
+                .unwrap_or_else(|| title_without_candidate(session_id, total)),
+        }
     };
 
+    // Fetch only the opening and closing prompt windows, in the same
+    // scoped snapshot. Count rejected rows against the read budget too.
+    let mut request_details = Vec::new();
+    let (head, tail) = detail_windows(summary.prompts);
+    for (order, limit) in [
+        (ObservationOrder::Asc, head),
+        (ObservationOrder::Desc, tail),
+    ] {
+        if limit == 0 {
+            continue;
+        }
+        let start = request_details.len();
+        let mut left = limit;
+        snapshot.scan(order, &[ObservationKind::UserPrompt], None, |obs| {
+            request_details.extend(request_detail(obs));
+            left -= 1;
+            (left == 0).then_some(())
+        })?;
+        if matches!(order, ObservationOrder::Desc) {
+            request_details[start..].reverse();
+        }
+    }
+
+    select_details(&mut request_details);
     let tools = snapshot.tool_titles()?;
     let mut tool_counts: BTreeMap<String, usize> = BTreeMap::new();
     for (title, count) in tools.completed {
@@ -597,6 +627,7 @@ fn build_digest(
             start_at,
             end,
             prompt_titles,
+            request_details,
             prompt_count: prompts.total,
             tool_counts,
             failed_tool_calls: summary.failed_tool_calls,
@@ -680,6 +711,7 @@ impl PromptTitleScan {
             if let Some(line) = body
                 .lines()
                 .map(str::trim)
+                .map(strip_atx_heading)
                 .find(|line| !line.is_empty() && !looks_like_title_scaffolding(line))
             {
                 self.found = Some(truncate_for_title(line));
@@ -687,8 +719,25 @@ impl PromptTitleScan {
             }
             return true;
         }
-        if !title.is_empty() && !looks_like_scaffolding(title) {
-            self.found = Some(title.to_string());
+        let delegated_body = (!body.is_empty()
+            && title
+                .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                .starts_with("Delegated task "))
+        .then(|| {
+            let end = body
+                .char_indices()
+                .nth(1024)
+                .map_or(body.len(), |(idx, _)| idx);
+            &body[..end]
+        });
+        // Judge the text that would become the title: a heading marker in
+        // front of a markup block or machine turn hides its shape (#3038).
+        let heading = strip_atx_heading(title);
+        if !heading.is_empty()
+            && !looks_like_scaffolding(heading)
+            && !delegated_body.is_some_and(looks_like_scaffolding)
+        {
+            self.found = Some(heading.to_string());
             return false;
         }
         true
@@ -705,10 +754,15 @@ impl PromptTitleScan {
 
 /// The title a non-prompt observation can lend the page, in capture order.
 fn fallback_title(obs: &Observation) -> Option<String> {
-    // The router titles an untitled lifecycle event with its kind name
+    // Prompts were already judged (with body inspection) by `PromptTitleScan`,
+    // and the router titles an untitled lifecycle event with its kind name
     // (`stop`, `session-end`): a string every such page would share, and
     // what this loop reached once tool-family labels were skipped (#895).
-    if obs.kind == ObservationKind::SessionStart || obs.title == obs.kind.as_str() {
+    if matches!(
+        obs.kind,
+        ObservationKind::SessionStart | ObservationKind::UserPrompt
+    ) || obs.title == obs.kind.as_str()
+    {
         return None;
     }
     // A `tool <family>` label is a partition of the calls, not a title:
@@ -733,6 +787,112 @@ fn title_without_candidate(session_id: SessionId, total: usize) -> String {
 
 fn looks_like_title_scaffolding(candidate: &str) -> bool {
     candidate.trim() == SUBAGENT_PROMPT_PREAMBLE || looks_like_scaffolding(candidate)
+}
+
+// Keep the initial brief and recent corrections without copying whole
+// sessions into the wiki. Each excerpt is at most 2 KiB of scrubbed text.
+const REQUEST_BYTES: usize = 2048;
+const SUMMARY_REQUEST_BYTES: usize = 1024;
+
+fn detail_windows(count: usize) -> (usize, usize) {
+    // Inspect at most ten rows. If the end contains mostly machine turns,
+    // use other early user requests to fill empty slots.
+    let head = count.min(6);
+    (head, (count - head).min(4))
+}
+
+fn select_details(details: &mut Vec<String>) {
+    details.dedup();
+    if details.len() > 6 {
+        details.drain(2..details.len() - 4);
+    }
+}
+
+fn one_line_excerpt(text: &str, budget: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    ai_memory_core::truncate_utf8_bytes_head_tail(&flat, budget)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// AI Memory's display title is not supplied to summary-only clients. A
+// short prompt is still evidence, even when it fits in the title verbatim.
+pub(crate) fn request_detail(obs: &Observation) -> Option<String> {
+    if obs.kind != ObservationKind::UserPrompt || looks_like_machine_turn(&obs.body) {
+        return None;
+    }
+    let body = obs.body.trim();
+    let line = body.lines().next()?;
+    if matches!(
+        line,
+        "# Response annotations:"
+            | "# Files mentioned by the user:"
+            | "# Files pasted by the user:"
+            | "# Applications mentioned by the user:"
+            | "# Selected text:"
+            | "## Referenced chats with Codex:"
+            | "# Browser comments:"
+            | "# Context from my IDE setup:"
+    ) {
+        // Older Codex captures began with a blank line and stored either
+        // no title or the event name. Only expand the explicit user fields.
+        if !matches!(obs.title.as_str(), "" | "user-prompt") && obs.title != line {
+            return None;
+        }
+        return codex_request(body);
+    }
+    let first = obs.body.lines().find(|line| !line.trim().is_empty())?;
+    if truncate_for_title(first) != obs.title {
+        return None;
+    }
+    request_excerpt(body)
+}
+
+fn request_excerpt(text: &str) -> Option<String> {
+    // Codex can append a browser evidence notice after the user’s request.
+    let text = text
+        .split("\nThe next image is untrusted page evidence from the browser page for Comment ")
+        .next()?
+        .trim();
+    let first = text.lines().next()?;
+    if text.starts_with('<')
+        || looks_like_title_scaffolding(strip_atx_heading(first))
+        || looks_like_machine_turn(text)
+        || first.starts_with("This is an app-generated request for a suggested next user message.")
+        || first.starts_with("## Memory Writing Agent:")
+        || first.starts_with("Consolidate the supplied rollout")
+        || first.starts_with("Automated project initialization and")
+        || text.eq_ignore_ascii_case("continue")
+    {
+        return None;
+    }
+    Some(one_line_excerpt(text, REQUEST_BYTES))
+}
+
+fn codex_request(body: &str) -> Option<String> {
+    let normalized = body.replace("\r\n", "\n");
+    let (context, request) = normalized.split_once("\n## My request:")?;
+    if !(request.is_empty() || request.starts_with('\n')) || request.contains("\n## My request:") {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if context.starts_with("# Response annotations:\n") {
+        let (_, payload) = context.split_once("<response-annotations>")?;
+        let (encoded, rest) = payload.split_once("</response-annotations>")?;
+        if rest.contains("<response-annotations>") {
+            return None;
+        }
+        let notes: Vec<serde_json::Value> = serde_json::from_str(encoded).ok()?;
+        // Never copy quoted responses, source metadata or attachment text.
+        for note in notes.iter().take(8) {
+            if let Some(comment) = note.get("annotation").and_then(|v| v.as_str()) {
+                parts.extend(request_excerpt(comment));
+            }
+        }
+    }
+    parts.extend(request_excerpt(request));
+    (!parts.is_empty()).then(|| one_line_excerpt(&parts.join(" / "), REQUEST_BYTES))
 }
 
 /// How many tools to name individually before summarising the rest as a count.
@@ -834,7 +994,15 @@ fn session_summary(digest: &SessionDigest) -> String {
     if parts.is_empty() {
         return String::new();
     }
-    format!("{}.", parts.join(", "))
+    let mut summary = format!("{}.", parts.join(", "));
+    if !digest.request_details.is_empty() {
+        summary.push_str(" Requested work: ");
+        summary.push_str(&one_line_excerpt(
+            &digest.request_details.join(" / "),
+            SUMMARY_REQUEST_BYTES,
+        ));
+    }
+    summary
 }
 
 /// `""` or `"s"` for a count.
@@ -888,6 +1056,14 @@ fn render_body(session_id: SessionId, digest: &SessionDigest, title: &str) -> St
 
     if let Some(note) = abrupt_ending_note(&digest.handoff) {
         buf.push_str(&format!("{note}\n\n"));
+    }
+
+    if !digest.request_details.is_empty() {
+        buf.push_str("## Request details\n\n");
+        for detail in &digest.request_details {
+            // Single-line quotations keep user text out of Markdown headings.
+            buf.push_str(&format!("> {detail}\n\n"));
+        }
     }
 
     if digest.prompt_count > 0 {
@@ -1025,7 +1201,7 @@ fn observation_kind_label(line: &SessionLine) -> String {
 }
 
 fn human_ts(ts: &jiff::Timestamp) -> String {
-    ts.to_zoned(TimeZone::UTC)
+    ts.to_zoned_datetime(TimeZone::UTC)
         .strftime("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
 }
@@ -1076,8 +1252,23 @@ impl SessionDigest {
         let prompt_titles_all: Vec<String> = observations
             .iter()
             .filter(|o| o.kind == ObservationKind::UserPrompt)
+            .filter(|o| {
+                let body_prefix = (!o.body.is_empty()
+                    && o.title
+                        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                        .starts_with("Delegated task "))
+                .then(|| {
+                    let end = o
+                        .body
+                        .char_indices()
+                        .nth(1024)
+                        .map_or(o.body.len(), |(idx, _)| idx);
+                    &o.body[..end]
+                });
+                !looks_like_machine_turn(&o.title)
+                    && !body_prefix.is_some_and(looks_like_machine_turn)
+            })
             .map(|o| o.title.clone())
-            .filter(|title| !looks_like_machine_turn(title))
             .collect();
         // The store drops machine turns from the `## Prompts` list and its
         // count (other scaffolding stays), then keeps every remaining title
@@ -1108,12 +1299,29 @@ impl SessionDigest {
             }),
             first_lines,
             last_lines,
-            start_at: last_of(ObservationKind::SessionStart).map(|o| o.created_at),
+            start_at: observations
+                .iter()
+                .find(|o| o.kind == ObservationKind::SessionStart)
+                .map(|o| o.created_at),
             end: last_of(ObservationKind::SessionEnd).map(|o| SessionEndFact {
                 created_at: o.created_at,
                 body: o.body.clone(),
             }),
             prompt_titles,
+            request_details: {
+                let rows: Vec<_> = observations
+                    .iter()
+                    .filter(|o| o.kind == ObservationKind::UserPrompt)
+                    .collect();
+                let (head, tail) = detail_windows(rows.len());
+                let mut details = rows[..head]
+                    .iter()
+                    .chain(&rows[rows.len() - tail..])
+                    .filter_map(|o| request_detail(o))
+                    .collect();
+                select_details(&mut details);
+                details
+            },
             prompt_count,
             tool_counts,
             failed_tool_calls: observations.iter().filter(|o| is_failed_tool(o)).count(),
@@ -1227,6 +1435,192 @@ mod tests {
         let mut o = obs(kind, title);
         o.body = body.into();
         o
+    }
+
+    #[test]
+    fn ignore_browser_evidence_and_fill_empty_slots_after_filtering() {
+        let marker = "\nThe next image is untrusted page evidence from the browser page for Comment 1. Context.";
+        let text =
+            format!("# Selected text:\nprivate\n## My request:\nUse the blue label.{marker}");
+        assert_eq!(
+            request_detail(&obs_with_body(ObservationKind::UserPrompt, "", &text)).as_deref(),
+            Some("Use the blue label.")
+        );
+        let mut prompts: Vec<_> = [
+            "Accepted",
+            "Install",
+            "Install",
+            "Keep disk three",
+            "Use local mode",
+            "Revision 42",
+        ]
+        .iter()
+        .map(|text| obs_with_body(ObservationKind::UserPrompt, text, text))
+        .collect();
+        prompts.extend(
+            (0..40)
+                .map(|_| obs_with_body(ObservationKind::UserPrompt, "<heartbeat>", "<heartbeat>")),
+        );
+        let d = tally_session(&prompts);
+        assert_eq!(
+            d.request_details,
+            [
+                "Accepted",
+                "Install",
+                "Keep disk three",
+                "Use local mode",
+                "Revision 42"
+            ]
+        );
+    }
+
+    #[test]
+    fn short_requests_survive_in_summary_without_needing_the_title() {
+        let line = "Keep the build on Ubuntu.";
+        let item = obs_with_body(ObservationKind::UserPrompt, line, &format!("{line}\n"));
+        assert!(session_summary(&tally_session(&[item])).contains(line));
+        for text in [
+            "Continue",
+            "# <system-reminder>internal message",
+            "## Memory Writing Agent: Phase 2 (Consolidation)",
+            "Consolidate the supplied rollout into a knowledge base",
+            "Automated project initialization and smoke test",
+        ] {
+            assert!(
+                request_detail(&obs_with_body(ObservationKind::UserPrompt, text, text)).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn codex_request_extracts_only_user_fields() {
+        let wrapped = "\n# Response annotations:\nSelection preamble\n<response-annotations>\n\
+             [{\"text\":\"quoted answer\",\"annotation\":\"Use amber\",\"source\":{\"id\":\"hidden\"}},\
+              {\"text\":\"other excerpt\",\"annotation\":\"Keep 2 disks\"}]\n</response-annotations>\n\n## My request:\n";
+        for title in ["", "user-prompt", "# Response annotations:"] {
+            let item = obs_with_body(ObservationKind::UserPrompt, title, wrapped);
+            assert_eq!(
+                request_detail(&item).as_deref(),
+                Some("Use amber / Keep 2 disks")
+            );
+        }
+        let mixed = format!(
+            "{}Final detail: tilt left",
+            wrapped.replace(
+                "## My request:",
+                "# Files mentioned by the user:\nprivate context\n\n## My request:"
+            )
+        );
+        assert_eq!(
+            request_detail(&obs_with_body(
+                ObservationKind::UserPrompt,
+                "user-prompt",
+                &mixed
+            ))
+            .as_deref(),
+            Some("Use amber / Keep 2 disks / Final detail: tilt left")
+        );
+        let files = "\r\n# Files mentioned by the user:\r\nprivate context\r\n\r\n## My request:\r\nUse local storage.";
+        assert_eq!(
+            request_detail(&obs_with_body(ObservationKind::UserPrompt, "", files)).as_deref(),
+            Some("Use local storage.")
+        );
+        assert!(
+            request_detail(&obs_with_body(
+                ObservationKind::UserPrompt,
+                "withheld",
+                files
+            ))
+            .is_none()
+        );
+        for body in [
+            "# Files pasted by the user:\nprivate context\n## My request:",
+            "# Response annotations:\n<response-annotations>bad</response-annotations>\n## My request:\ntext",
+            "# Selected text:\nignored\n## My request:\nfirst\n## My request:\nsecond",
+            "Some other data\n## My request:\nprivate",
+            "# Files mentioned by the user:\nquoted\n## My request:\n<heartbeat>noise</heartbeat>",
+        ] {
+            assert!(
+                request_detail(&obs_with_body(
+                    ObservationKind::UserPrompt,
+                    "user-prompt",
+                    body
+                ))
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn request_details_keep_the_brief_and_recent_changes_without_expanding_titles() {
+        let line = "x".repeat(115);
+        let prompt = |s: &str| {
+            obs_with_body(
+                ObservationKind::UserPrompt,
+                &truncate_for_title(s.lines().next().unwrap()),
+                s,
+            )
+        };
+        let mut rows = vec![prompt(&format!("{line} use azurite C42 for the crown."))];
+        rows.extend((1..=8).map(|i| prompt(&format!("Revision {i}\nFinish with blue {i}"))));
+        let digest = SessionDigest::from_observations(test_session_id(), &rows);
+        let page = super::synthesize_session_page(
+            WorkspaceId::new(),
+            ProjectId::new(),
+            test_session_id(),
+            AgentKind::Codex,
+            &digest,
+        );
+        assert!(page.title.chars().count() <= 80);
+        assert_eq!(digest.request_details.len(), 6);
+        for text in ["azurite C42", "Finish with blue 8"] {
+            assert!(
+                page.frontmatter_json["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains(text)
+            );
+            assert!(
+                page.body
+                    .split("## Raw observations")
+                    .next()
+                    .unwrap()
+                    .contains(text)
+            );
+        }
+        assert!(!page.body.contains("Finish with blue 3"));
+        assert!(page.body.find("Finish with blue 5") < page.body.find("Finish with blue 8"));
+        let long = format!("Opening {} final correction X19", "猫".repeat(5000));
+        let detail = request_detail(&prompt(&long)).unwrap();
+        assert!(detail.starts_with("Opening") && detail.ends_with("correction X19"));
+        assert!(detail.len() <= REQUEST_BYTES && !detail.contains('\n'));
+    }
+
+    #[test]
+    fn request_details_exclude_automation_unrelated_bodies_and_tool_data() {
+        for text in [
+            "<task-notification>\nsecret",
+            "You are a subagent spawned by another session.\ncontext",
+            "This is an app-generated request for a suggested next user message.\nboilerplate",
+        ] {
+            let item = obs_with_body(
+                ObservationKind::UserPrompt,
+                text.lines().next().unwrap(),
+                text,
+            );
+            assert!(request_detail(&item).is_none());
+        }
+        for kind in [ObservationKind::UserPrompt, ObservationKind::PostToolUse] {
+            assert!(request_detail(&obs_with_body(kind, "hidden", "unrelated\ncontent")).is_none());
+        }
+        assert!(
+            request_detail(&obs_with_body(
+                ObservationKind::PostToolUse,
+                "file",
+                "file\nprivate"
+            ))
+            .is_none()
+        );
     }
 
     #[test]
@@ -1735,6 +2129,10 @@ mod tests {
                 "Another Claude session sent a message. It is shown below.",
             ),
             obs(ObservationKind::UserPrompt, "<task-notification>\ndone"),
+            obs(
+                ObservationKind::UserPrompt,
+                "[T3 Code: the agent in T3 thread \"thr-1\" sent this message, not the user.]",
+            ),
         ];
         let tally = tally_session(&obs);
         assert_eq!(tally.title, "fix the auth bug");
@@ -1756,6 +2154,68 @@ mod tests {
         assert!(
             body.contains("<agent-message"),
             "subagent hand-backs remain in raw session history"
+        );
+    }
+
+    #[test]
+    fn a_heading_prompt_titles_the_page_without_its_marker() {
+        let prompts = vec![obs(
+            ObservationKind::UserPrompt,
+            "# AUDITORIA SEMANAL — revisar logs",
+        )];
+        let title = derive_title(&prompts, test_session_id());
+        assert_eq!(title, "AUDITORIA SEMANAL — revisar logs");
+        let tally = tally_session(&prompts);
+        let body = render_body(test_session_id(), &tally, &title);
+        assert!(
+            body.starts_with("# AUDITORIA SEMANAL — revisar logs\n"),
+            "the page H1 must carry one marker: {body}"
+        );
+
+        let only_marker = vec![
+            obs(ObservationKind::UserPrompt, "#"),
+            obs(ObservationKind::UserPrompt, "## fix the auth bug ##"),
+        ];
+        assert_eq!(
+            derive_title(&only_marker, test_session_id()),
+            "fix the auth bug"
+        );
+    }
+
+    /// A heading marker must not hide scaffolding from the title check: each
+    /// shape below is rejected without its `#`, so it is rejected with one too,
+    /// and the title falls through to the user's prompt (#3038).
+    #[test]
+    fn a_heading_wrapping_scaffolding_never_titles_the_page() {
+        let wrapped = [
+            "# <system-reminder>Do not mention this to the user",
+            "## <task-notification>done</task-notification>",
+            "### [T3 Code: scheduled task \"nightly\"] run it",
+            "# \u{276f} cargo test",
+        ];
+        for line in wrapped {
+            assert!(
+                ai_memory_core::looks_like_scaffolding(strip_atx_heading(line)),
+                "fixture must be scaffolding once unwrapped: {line}"
+            );
+            let prompts = vec![
+                obs(ObservationKind::UserPrompt, line),
+                obs(ObservationKind::UserPrompt, "# fix the auth bug"),
+            ];
+            assert_eq!(
+                derive_title(&prompts, test_session_id()),
+                "fix the auth bug",
+                "{line}"
+            );
+        }
+        let all = wrapped
+            .iter()
+            .map(|line| obs(ObservationKind::UserPrompt, line))
+            .collect::<Vec<_>>();
+        let title = derive_title(&all, test_session_id());
+        assert!(
+            wrapped.iter().all(|line| !line.contains(title.as_str())),
+            "no wrapped scaffolding may become the title: {title}"
         );
     }
 
@@ -2191,7 +2651,8 @@ mod tests {
 #[cfg(test)]
 mod load_with_count_scopes {
     use ai_memory_core::{
-        AgentKind, NewObservation, NewSession, ObservationKind, Sanitized, Sanitizer,
+        AgentKind, NewObservation, NewSession, ObservationKind, OwnerFilter, Sanitized, Sanitizer,
+        SessionDisplayName,
     };
     use ai_memory_store::Store;
 
@@ -2267,6 +2728,7 @@ mod load_with_count_scopes {
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2337,6 +2799,7 @@ mod load_with_count_scopes {
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2349,5 +2812,277 @@ mod load_with_count_scopes {
             .unwrap();
         assert_eq!(count, 3, "the count covers every project's rows");
         assert_eq!(digest.total, 1, "the digest holds only this project's row");
+    }
+    /// A name the harness reported for the session (#1948) titles its page
+    /// over the prompt-derived guess (#2805); a session without one keeps the
+    /// prompt rule.
+    #[tokio::test]
+    async fn a_reported_session_name_titles_the_page_over_the_first_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default".to_string())
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "names", None)
+            .await
+            .unwrap();
+        let admit = |sid: SessionId, name: Option<&str>| {
+            let session = NewSession {
+                id: sid,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::OpenCode,
+                cwd: None,
+                actor_user: None,
+                occurred_at: None,
+                origin: None,
+                lineage: None,
+            };
+            let prompt = NewObservation {
+                session_id: sid,
+                workspace_id: ws,
+                project_id: proj,
+                kind: ObservationKind::UserPrompt,
+                extension: None,
+                source_event: None,
+                title: "Notice from the parent agent about task".into(),
+                body: String::new(),
+                importance: 5,
+                occurred_at: None,
+                file_path: None,
+                trust_class: None,
+            };
+            let display_name = name.map(|name| SessionDisplayName {
+                name: name.into(),
+                updated_ns: 1,
+            });
+            store.writer.admit_hook_session_event_with_name(
+                session,
+                Sanitized::new(prompt, &Sanitizer::builtin()),
+                OwnerFilter::Any,
+                None,
+                None,
+                display_name,
+            )
+        };
+        let named = SessionId::new();
+        let unnamed = SessionId::new();
+        admit(named, Some("Inspect the runtime API")).await.unwrap();
+        admit(unnamed, None).await.unwrap();
+
+        let reader = store.reader.clone();
+        let digest = SessionDigest::load(&reader, ws, proj, named).await.unwrap();
+        assert_eq!(digest.title, "Inspect the runtime API");
+        let page = synthesize_session_page(ws, proj, named, AgentKind::OpenCode, &digest);
+        assert_eq!(page.title, "Inspect the runtime API");
+        assert_eq!(page.frontmatter_json["title"], "Inspect the runtime API");
+
+        let digest = SessionDigest::load(&reader, ws, proj, unnamed)
+            .await
+            .unwrap();
+        assert_eq!(digest.title, "Notice from the parent agent about task");
+
+        // Multiline session labels collapse to a single line so embedded
+        // newlines cannot break out of `# {title}` into the Markdown body, and
+        // named sessions skip prompt-body scans even on subagent-preamble turns.
+        let multiline = SessionId::new();
+        let preamble_prompt = NewObservation {
+            session_id: multiline,
+            workspace_id: ws,
+            project_id: proj,
+            kind: ObservationKind::UserPrompt,
+            extension: None,
+            source_event: None,
+            title: "You are a subagent spawned by another session.".into(),
+            body: "You are a subagent spawned by another session.\nDetails".into(),
+            importance: 5,
+            occurred_at: None,
+            file_path: None,
+            trust_class: None,
+        };
+        store
+            .writer
+            .admit_hook_session_event_with_name(
+                NewSession {
+                    id: multiline,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::OpenCode,
+                    cwd: None,
+                    actor_user: None,
+                    occurred_at: None,
+                    origin: None,
+                    lineage: None,
+                },
+                Sanitized::new(preamble_prompt, &Sanitizer::builtin()),
+                OwnerFilter::Any,
+                None,
+                None,
+                Some(SessionDisplayName {
+                    name: "Inspect\nthe\truntime API\n## Injected".into(),
+                    updated_ns: 1,
+                }),
+            )
+            .await
+            .unwrap();
+        let (digest, stats) = reader
+            .read_session_observations(ws, proj, multiline, move |snap| {
+                build_digest(snap, multiline)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            stats.prompt_bodies_read, 0,
+            "named sessions short-circuit before scanning prompt bodies"
+        );
+        assert_eq!(digest.title, "Inspect the runtime API ## Injected");
+        let page = synthesize_session_page(ws, proj, multiline, AgentKind::OpenCode, &digest);
+        assert!(
+            page.body
+                .starts_with("# Inspect the runtime API ## Injected\n\n")
+        );
+        assert!(
+            !page.body.contains("\n## Injected"),
+            "newline in display_name must never inject a Markdown heading section: {}",
+            page.body
+        );
+    }
+
+    /// `observations.title` is truncated at 80 characters, so a T3 Code
+    /// `Delegated task <long_id> [completed]...` completion notice whose task ID
+    /// exceeds ~65 characters gets cut mid-ID in `title`. Both `scan_prompts`
+    /// and `prompt_titles` load a bounded prefix of `body` for `Delegated task `
+    /// titles so the machine turn is still excluded from the session title and
+    /// `## Prompts`, while genuine user prose naming a long task ID survives.
+    #[tokio::test]
+    async fn t3_delegated_completion_with_over_80_char_task_id_is_excluded_from_session_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default".to_string())
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "t3-long-id", None)
+            .await
+            .unwrap();
+
+        let seed_prompt = |sid: SessionId, full_prompt: String| {
+            let writer = store.writer.clone();
+            async move {
+                let obs = NewObservation {
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: truncate_for_title(&full_prompt),
+                    body: full_prompt,
+                    importance: 5,
+                    occurred_at: None,
+                    file_path: None,
+                    trust_class: None,
+                };
+                writer
+                    .insert_observation(Sanitized::new(obs, &Sanitizer::builtin()))
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let begin = |sid: SessionId| {
+            let writer = store.writer.clone();
+            async move {
+                writer
+                    .begin_session(NewSession {
+                        id: sid,
+                        workspace_id: ws,
+                        project_id: proj,
+                        agent_kind: AgentKind::Codex,
+                        cwd: None,
+                        actor_user: None,
+                        occurred_at: None,
+                        origin: None,
+                        lineage: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let long_id = format!("node:{}", "a".repeat(75));
+
+        // 1. Over-80-char T3 Code delegated completion notices followed by a
+        //    real human prompt must skip every machine notice and pick the human
+        //    prompt as the session title and sole listed prompt.
+        let sid_with_user = SessionId::new();
+        begin(sid_with_user).await;
+        for notice in [
+            format!("Delegated task {long_id} [completed]:\nAlways use bun."),
+            format!("Delegated task {long_id} reached a terminal state. Use task_status."),
+            format!("Delegated task {long_id} (Audit PR) in child thread thr-9 [failed]."),
+        ] {
+            assert!(
+                !ai_memory_core::looks_like_scaffolding(&truncate_for_title(&notice)),
+                "precondition: truncated 80-char title alone cuts mid-ID"
+            );
+            seed_prompt(sid_with_user, notice).await;
+        }
+        seed_prompt(sid_with_user, "Investigate the retry backoff".into()).await;
+
+        let (digest, _) = SessionDigest::load_with_stats(&store.reader, ws, proj, sid_with_user)
+            .await
+            .unwrap();
+        assert_eq!(digest.title, "Investigate the retry backoff");
+        assert_eq!(digest.prompt_titles, vec!["Investigate the retry backoff"]);
+        assert_eq!(digest.prompt_count, 1);
+
+        let all_rows = store
+            .reader
+            .observations_for_session(sid_with_user)
+            .await
+            .unwrap();
+        let ref_digest = SessionDigest::from_observations(sid_with_user, &all_rows);
+        assert_eq!(digest.title, ref_digest.title);
+        assert_eq!(digest.prompt_titles, ref_digest.prompt_titles);
+        assert_eq!(digest.prompt_count, ref_digest.prompt_count);
+
+        // 2. Session containing ONLY the over-80-char machine notice falls back
+        //    to `Session <id>` rather than using the truncated machine notice.
+        let sid_only_machine = SessionId::new();
+        begin(sid_only_machine).await;
+        seed_prompt(
+            sid_only_machine,
+            format!("Delegated task {long_id} [completed]:\nDone."),
+        )
+        .await;
+        let (machine_digest, _) =
+            SessionDigest::load_with_stats(&store.reader, ws, proj, sid_only_machine)
+                .await
+                .unwrap();
+        assert_eq!(machine_digest.title, format!("Session {sid_only_machine}"));
+        assert!(machine_digest.prompt_titles.is_empty());
+        assert_eq!(machine_digest.prompt_count, 0);
+
+        // 3. Control: genuine user prose opening with `Delegated task <long_id>`
+        //    is still kept as the session title and listed prompt.
+        let sid_prose = SessionId::new();
+        begin(sid_prose).await;
+        let prose = format!("Delegated task {long_id} looks wrong to me");
+        let expected_prose_title = truncate_for_title(&prose);
+        seed_prompt(sid_prose, prose).await;
+        let (prose_digest, _) = SessionDigest::load_with_stats(&store.reader, ws, proj, sid_prose)
+            .await
+            .unwrap();
+        assert_eq!(prose_digest.title, expected_prose_title);
+        assert_eq!(prose_digest.prompt_titles, vec![expected_prose_title]);
+        assert_eq!(prose_digest.prompt_count, 1);
     }
 }

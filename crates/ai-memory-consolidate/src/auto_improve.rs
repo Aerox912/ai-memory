@@ -91,16 +91,17 @@ pub const DEFAULT_AUTO_IMPROVE_MAX_FINAL_BODY_CHARS: usize = MAX_PROPOSAL_BODY_C
 pub const DEFAULT_AUTO_IMPROVE_MAX_RULE_PAGE_TOKENS: usize = 2_000;
 /// Default approximate token budget for one procedure page.
 pub const DEFAULT_AUTO_IMPROVE_MAX_PROCEDURE_PAGE_TOKENS: usize = 2_000;
-const DEFAULT_REVIEW_MAX_TOKENS: u32 = 16_000;
 const MAX_SESSION_PAGE_CHARS: usize = 32_000;
 const SAMPLE_LIMIT_WITH_SESSION_PAGE: usize = 48;
 const SAMPLE_LIMIT_WITHOUT_SESSION_PAGE: usize = 72;
 // Per-observation body cap in the reviewer projection. Note this is a SECOND,
 // tighter truncation than storage: the opt-in assistant/Stop excerpt (#196) is
-// persisted at up to 2 KB, but the reviewer only ever sees its first 1500 chars
-// here (head-biased). A late correction inside a long Stop body must fall within
-// this window to influence the reviewer.
+// persisted at up to 2 KB, but the reviewer falls back to 1500 chars here when
+// the budget is tight. When compaction recovers prompt budget (#2532),
+// substantive bodies may expand up to MAX_EXPANDED_OBSERVATION_BODY_CHARS
+// before falling back to this cap.
 pub(crate) const MAX_OBSERVATION_BODY_CHARS: usize = 1_500;
+pub(crate) const MAX_EXPANDED_OBSERVATION_BODY_CHARS: usize = 8_000;
 const PROMPT_SCAFFOLD_RESERVE_CHARS: usize = 4_000;
 pub(crate) const MAX_REJECTION_CONTEXT_CHARS: usize = 12_000;
 const MAX_REJECTION_PATH_CHARS: usize = 256;
@@ -118,6 +119,8 @@ pub const DEFAULT_AUTO_IMPROVE_MIN_OBSERVATIONS: usize = 8;
 pub const DEFAULT_AUTO_IMPROVE_MIN_SESSION_DURATION_SECS: u64 = 120;
 /// Default approximate input token budget for one review.
 pub const DEFAULT_AUTO_IMPROVE_MAX_INPUT_TOKENS: usize = 24_000;
+/// Default output token limit for one session review.
+pub const DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS: u32 = 16_000;
 /// Default maximum validated proposals per review.
 pub const DEFAULT_AUTO_IMPROVE_MAX_PROPOSALS: usize = 5;
 /// Default synthetic actor name for autonomous proposal provenance.
@@ -182,6 +185,8 @@ pub struct AutoImproveReviewConfig {
     pub min_confidence: f32,
     /// Approximate total input budget, using bytes/4.
     pub max_input_tokens: usize,
+    /// Maximum output tokens requested from the review model.
+    pub max_output_tokens: u32,
     /// Maximum validated proposals returned from one run.
     pub max_proposals_per_run: usize,
     /// Whether raw fallback content may be considered. Hooks still provide raw observations.
@@ -224,6 +229,8 @@ pub struct AutoImproveReviewConfig {
     pub max_procedure_page_tokens: usize,
     /// Optional executable eval gate settings.
     pub eval: AutoImproveEvalConfig,
+    /// Privacy sanitizer applied to eval gate output (defaults to built-in rules).
+    pub sanitizer: Sanitizer,
 }
 
 impl Default for AutoImproveReviewConfig {
@@ -233,6 +240,7 @@ impl Default for AutoImproveReviewConfig {
             min_session_duration_secs: DEFAULT_AUTO_IMPROVE_MIN_SESSION_DURATION_SECS,
             min_confidence: DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE,
             max_input_tokens: DEFAULT_AUTO_IMPROVE_MAX_INPUT_TOKENS,
+            max_output_tokens: DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS,
             max_proposals_per_run: DEFAULT_AUTO_IMPROVE_MAX_PROPOSALS,
             include_raw_fallback: false,
             include_global_titles: false,
@@ -254,6 +262,7 @@ impl Default for AutoImproveReviewConfig {
             max_rule_page_tokens: DEFAULT_AUTO_IMPROVE_MAX_RULE_PAGE_TOKENS,
             max_procedure_page_tokens: DEFAULT_AUTO_IMPROVE_MAX_PROCEDURE_PAGE_TOKENS,
             eval: AutoImproveEvalConfig::default(),
+            sanitizer: Sanitizer::builtin(),
             output_language: None,
         }
     }
@@ -665,7 +674,10 @@ pub async fn run_auto_improve_review(
         sections.selected_limit,
         MAX_OBSERVATION_BODY_CHARS,
     )
-    .with_context_label("auto-improve");
+    .with_context_label("auto-improve")
+    .with_compact_empty_envelopes(true)
+    .with_expanded_body_excerpt_chars(MAX_EXPANDED_OBSERVATION_BODY_CHARS)
+    .with_recovered_budget_chars(sections.session_page_compacted_chars);
     let closure_cfg = cfg.clone();
     let outcome = reader
         .read_session_observations(workspace_id, project_id, session_id, move |snap| {
@@ -761,8 +773,10 @@ pub async fn run_auto_improve_review(
                 .filter(|page| prompt_input.patchable_paths.contains(&page.path))
                 .cloned()
                 .collect();
+            let project_pages = load_project_page_index(reader, workspace_id, project_id).await?;
             let existing_index =
                 ExistingPageIndex::from_pages(&reviewer_recent_pages, &prompt_patchable_pages)
+                    .with_project_pages(&project_pages)
                     .with_global_pages(&global_pages);
             let estimated_input_tokens = reviewer_estimated_input_tokens(&prompt_input.prompt);
             let input_budget = cfg.max_input_tokens;
@@ -806,7 +820,7 @@ pub async fn run_auto_improve_review(
                     role: Role::User,
                     content: prompt_input.prompt,
                 }],
-                max_tokens: DEFAULT_REVIEW_MAX_TOKENS,
+                max_tokens: cfg.max_output_tokens,
                 temperature: Some(0.1),
             };
             // One review call is one LLM operation: a fresh identity, never
@@ -852,6 +866,16 @@ pub async fn run_auto_improve_review(
                 }
                 proposals = kept;
             }
+            retarget_proposal_title_links(
+                reader,
+                workspace_id,
+                project_id,
+                &cfg,
+                &existing_index,
+                &mut proposals,
+                &mut rejected_candidates,
+            )
+            .await?;
             rejected_candidates.extend(prompt_input.rejected_candidates);
             warnings.extend(prompt_input.warnings);
             let eval_results = apply_eval_gate(
@@ -859,6 +883,7 @@ pub async fn run_auto_improve_review(
                 workspace_id,
                 project_id,
                 &cfg.eval,
+                &cfg.sanitizer,
                 &mut proposals,
                 &mut rejected_candidates,
                 &mut warnings,
@@ -890,6 +915,77 @@ pub async fn run_auto_improve_review(
             })
         }
     }
+}
+
+/// Repoint a proposal's `[[Title]]` wikilinks at the one existing page, or
+/// the one other proposal of this run, that carries the title (#2869). Only
+/// text the reviewer wrote changes: a full page's body, or a patch's edit
+/// contents, which are then materialized again. A proposal is validated again
+/// after a rewrite, since the longer links count toward its budgets.
+async fn retarget_proposal_title_links(
+    reader: &ReaderPool,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    cfg: &AutoImproveReviewConfig,
+    existing_index: &ExistingPageIndex,
+    proposals: &mut Vec<AutoImproveProposal>,
+    rejected: &mut Vec<AutoImproveRejectedCandidate>,
+) -> AutoImproveResult<()> {
+    let siblings: Vec<(String, String)> = proposals
+        .iter()
+        .map(|p| (p.title.clone(), p.path.clone()))
+        .collect();
+    let mut kept = Vec::with_capacity(proposals.len());
+    for mut proposal in std::mem::take(proposals) {
+        let Ok(path) = PagePath::new(&proposal.path) else {
+            kept.push(proposal);
+            continue;
+        };
+        let patch = proposal.edit_mode == "patch";
+        let texts: Vec<&str> = if patch {
+            proposal.edits.iter().map(|e| e.content.as_str()).collect()
+        } else {
+            vec![proposal.body_markdown.as_str()]
+        };
+        let bodies: Vec<(&PagePath, &str)> = texts.into_iter().map(|t| (&path, t)).collect();
+        let redirects = crate::link_guard::title_link_redirects(
+            reader,
+            workspace_id,
+            project_id,
+            &bodies,
+            &siblings,
+        )
+        .await?;
+        if redirects.is_empty() {
+            kept.push(proposal);
+            continue;
+        }
+        if patch {
+            for edit in &mut proposal.edits {
+                edit.content =
+                    ai_memory_wiki::retarget_title_wikilinks(&edit.content, &path, &redirects);
+            }
+        } else {
+            proposal.body_markdown = ai_memory_wiki::retarget_title_wikilinks(
+                &proposal.body_markdown,
+                &path,
+                &redirects,
+            );
+        }
+        match validate_proposal(&mut proposal, cfg, existing_index) {
+            Ok(()) => kept.push(proposal),
+            Err(reason) => rejected.push(AutoImproveRejectedCandidate {
+                reason,
+                evidence: proposal.path.clone(),
+                target_path: Some(proposal.path),
+                kind: Some(proposal.kind),
+                operation: Some(proposal.operation),
+                edit_mode: Some(proposal.edit_mode),
+            }),
+        }
+    }
+    *proposals = kept;
+    Ok(())
 }
 
 /// What the review's single snapshot read produced: the preflight's
@@ -991,19 +1087,21 @@ fn eval_request<'a>(
     }
 }
 
-fn sanitize_eval_reason(reason: &str) -> String {
+fn sanitize_eval_reason(reason: &str, sanitizer: &Sanitizer) -> String {
     cap_text_with_marker(
-        &Sanitizer::builtin().scrub(reason),
+        &sanitizer.scrub(reason),
         MAX_EVAL_REASON_CHARS,
         "eval reason",
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_eval_gate(
     reader: &ReaderPool,
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     eval: &AutoImproveEvalConfig,
+    sanitizer: &Sanitizer,
     proposals: &mut Vec<AutoImproveProposal>,
     rejected: &mut Vec<AutoImproveRejectedCandidate>,
     warnings: &mut Vec<String>,
@@ -1023,14 +1121,20 @@ pub(crate) async fn apply_eval_gate(
             .unwrap_or_default();
         before_bodies.insert(proposal.path.clone(), before_body);
     }
-    Ok(
-        apply_eval_gate_with_before_bodies(eval, proposals, rejected, warnings, &before_bodies)
-            .await,
+    Ok(apply_eval_gate_with_before_bodies(
+        eval,
+        sanitizer,
+        proposals,
+        rejected,
+        warnings,
+        &before_bodies,
     )
+    .await)
 }
 
 async fn apply_eval_gate_with_before_bodies(
     eval: &AutoImproveEvalConfig,
+    sanitizer: &Sanitizer,
     proposals: &mut Vec<AutoImproveProposal>,
     rejected: &mut Vec<AutoImproveRejectedCandidate>,
     warnings: &mut Vec<String>,
@@ -1069,12 +1173,12 @@ async fn apply_eval_gate_with_before_bodies(
         let program = eval.command.split_whitespace().next().unwrap_or("");
         let (checker_name, checker_digest) = if use_builtin {
             (
-                sanitize_eval_reason(&format!("builtin:{builtin}")),
+                sanitize_eval_reason(&format!("builtin:{builtin}"), sanitizer),
                 sha256_hex(format!("builtin:{builtin}:{}", env!("CARGO_PKG_VERSION")).as_bytes()),
             )
         } else {
             (
-                sanitize_eval_reason(program.rsplit(['/', '\\']).next().unwrap_or("")),
+                sanitize_eval_reason(program.rsplit(['/', '\\']).next().unwrap_or(""), sanitizer),
                 sha256_hex(eval.command.as_bytes()),
             )
         };
@@ -1118,7 +1222,10 @@ async fn apply_eval_gate_with_before_bodies(
                 let delta_ok = delta.is_none_or(|value| value >= eval.min_delta);
                 if outcome.passed && delta_ok {
                     result.status = EvalStatus::Success;
-                    result.reason = outcome.reason.as_deref().map(sanitize_eval_reason);
+                    result.reason = outcome
+                        .reason
+                        .as_deref()
+                        .map(|reason| sanitize_eval_reason(reason, sanitizer));
                     proposal.evidence.push(AutoImproveEvidence {
                         page: AUTO_IMPROVE_EVAL_EVIDENCE_PAGE.into(),
                         quote: format_eval_evidence(&outcome, delta),
@@ -1126,15 +1233,13 @@ async fn apply_eval_gate_with_before_bodies(
                     accepted.push(proposal);
                 } else {
                     result.status = EvalStatus::Rejected;
-                    result.reason = Some(sanitize_eval_reason(&format_eval_failure(
-                        &outcome,
-                        delta,
-                        eval.min_delta,
-                    )));
+                    let failure = format_eval_failure(&outcome, delta, eval.min_delta, sanitizer);
+                    result.reason = Some(sanitize_eval_reason(&failure, sanitizer));
                     rejected.push(eval_rejection(
                         "eval_gate_failed",
                         &proposal,
-                        format_eval_failure(&outcome, delta, eval.min_delta),
+                        failure,
+                        sanitizer,
                     ));
                 }
             }
@@ -1142,11 +1247,21 @@ async fn apply_eval_gate_with_before_bodies(
                 result.status = EvalStatus::Timeout;
                 let reason = format!("eval command timed out after {}s", eval.timeout_secs);
                 result.reason = Some(reason.clone());
-                rejected.push(eval_rejection("eval_gate_timeout", &proposal, reason));
+                rejected.push(eval_rejection(
+                    "eval_gate_timeout",
+                    &proposal,
+                    reason,
+                    sanitizer,
+                ));
             }
             Err(EvalRunError::Error(message)) => {
-                result.reason = Some(sanitize_eval_reason(&message));
-                rejected.push(eval_rejection("eval_gate_error", &proposal, message))
+                result.reason = Some(sanitize_eval_reason(&message, sanitizer));
+                rejected.push(eval_rejection(
+                    "eval_gate_error",
+                    &proposal,
+                    message,
+                    sanitizer,
+                ))
             }
         }
         results.push(result);
@@ -1214,6 +1329,14 @@ fn builtin_has_placeholder(body: &str) -> bool {
         .any(|word| word == "TODO" || word == "TBD")
 }
 
+/// The text after a Markdown heading or list marker. CommonMark separates
+/// the marker from its text with a space or a tab, and so do the example
+/// scorers (`[ \t]+`).
+fn after_marker<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+    line.strip_prefix(marker)
+        .filter(|rest| rest.starts_with([' ', '\t']))
+}
+
 /// (`score`, reasons) for one body, the same weights as the shipped example
 /// scorers.
 fn builtin_structure_score(path: &str, body: &str) -> (f64, Vec<String>) {
@@ -1223,28 +1346,24 @@ fn builtin_structure_score(path: &str, body: &str) -> (f64, Vec<String>) {
     let mut score: f64 = 0.0;
     let mut reasons = Vec::new();
     let lines: Vec<&str> = body.split('\n').collect();
-    let has_h1 = lines.iter().any(|line| {
-        line.strip_prefix("# ")
-            .is_some_and(|rest| !rest.trim().is_empty())
-    });
-    let has_h2 = lines.iter().any(|line| {
-        line.strip_prefix("## ")
-            .is_some_and(|rest| !rest.trim().is_empty())
-    });
+    let has_h1 = lines
+        .iter()
+        .any(|line| after_marker(line, "#").is_some_and(|rest| !rest.trim().is_empty()));
+    let has_h2 = lines
+        .iter()
+        .any(|line| after_marker(line, "##").is_some_and(|rest| !rest.trim().is_empty()));
     let has_item = lines.iter().any(|line| {
         let trimmed = line.trim_start();
-        let rest = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| trimmed.strip_prefix("+ "))
+        let rest = after_marker(trimmed, "-")
+            .or_else(|| after_marker(trimmed, "*"))
+            .or_else(|| after_marker(trimmed, "+"))
             .or_else(|| {
                 let digits = trimmed.len()
                     - trimmed
                         .trim_start_matches(|c: char| c.is_ascii_digit())
                         .len();
-                trimmed[digits..]
-                    .strip_prefix(". ")
-                    .or_else(|| trimmed[digits..].strip_prefix(") "))
+                after_marker(&trimmed[digits..], ".")
+                    .or_else(|| after_marker(&trimmed[digits..], ")"))
                     .filter(|_| digits > 0)
             });
         rest.is_some_and(|rest| !rest.trim().is_empty())
@@ -1252,7 +1371,7 @@ fn builtin_structure_score(path: &str, body: &str) -> (f64, Vec<String>) {
     let placeholder = builtin_has_placeholder(&body);
     let prose_beyond_heading = body
         .lines()
-        .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'));
+        .any(|line| !line.trim().is_empty() && !ai_memory_core::excerpt::is_atx_heading(line));
 
     if has_h1 {
         score += 0.25;
@@ -1425,8 +1544,12 @@ fn format_eval_failure(
     outcome: &AutoImproveEvalResponse,
     delta: Option<f64>,
     min_delta: f64,
+    sanitizer: &Sanitizer,
 ) -> String {
-    let reason = sanitize_eval_reason(outcome.reason.as_deref().unwrap_or("eval did not pass"));
+    let reason = sanitize_eval_reason(
+        outcome.reason.as_deref().unwrap_or("eval did not pass"),
+        sanitizer,
+    );
     match (
         outcome.passed,
         outcome.score_before,
@@ -1444,11 +1567,12 @@ fn eval_rejection(
     reason: &str,
     proposal: &AutoImproveProposal,
     evidence: String,
+    sanitizer: &Sanitizer,
 ) -> AutoImproveRejectedCandidate {
     AutoImproveRejectedCandidate {
         reason: reason.into(),
         evidence: cap_text_with_marker(
-            &Sanitizer::builtin().scrub(&evidence),
+            &sanitizer.scrub(&evidence),
             MAX_REJECTION_SUMMARY_CHARS,
             "eval rejection evidence",
         ),
@@ -1519,6 +1643,27 @@ impl ExistingPageIndex {
             global_paths: BTreeSet::new(),
             global_titles: BTreeSet::new(),
         }
+    }
+
+    /// Adds every latest unexpired page in the project to the duplicate
+    /// sets. The reviewer briefing is recency-capped (100 pages), so a page
+    /// older than that window would otherwise be invisible to the
+    /// duplicate-path/title checks and a proposal could duplicate it.
+    /// `sessions/` pages are skipped for the same reason the reviewer's
+    /// briefing drops them: they are never a target, and a session page's
+    /// title must not block a durable page that shares it.
+    pub(crate) fn with_project_pages(mut self, pages: &[ai_memory_store::PageSummary]) -> Self {
+        let durable = pages
+            .iter()
+            .filter(|page| !page.path.starts_with("sessions/"));
+        for page in durable {
+            self.paths.insert(page.path.clone());
+            let title = normalize_title(&page.title);
+            if !title.is_empty() {
+                self.titles.insert(title);
+            }
+        }
+        self
     }
 
     /// Adds the reserved `_global` scope's pages as read-only duplicates: a
@@ -1608,6 +1753,23 @@ pub(crate) async fn load_patchable_pages(
     Ok(out)
 }
 
+/// Every latest unexpired page in the project, as path+title rows for the
+/// duplicate check. The reviewer briefing is recency-capped (100 pages), so
+/// the duplicate index is built from the full project listing instead;
+/// `list_unexpired_pages` resolves the scope by its manifest names.
+pub(crate) async fn load_project_page_index(
+    reader: &ReaderPool,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+) -> AutoImproveResult<Vec<ai_memory_store::PageSummary>> {
+    let Some(scope) = reader.scope_row_by_ids(workspace_id, project_id).await? else {
+        return Ok(Vec::new());
+    };
+    Ok(reader
+        .list_unexpired_pages(&scope.workspace_name, &scope.project_name)
+        .await?)
+}
+
 /// Maximum `_global` pages listed for the reviewer's duplicate check.
 const MAX_GLOBAL_TITLES: usize = 100;
 
@@ -1635,19 +1797,21 @@ pub(crate) async fn load_global_pages(
     if global.workspace_id == workspace_id && global.project_id == project_id {
         return Ok(Vec::new());
     }
-    let briefing = reader
-        .briefing_for_project(
-            global.workspace_id,
-            global.project_id,
-            MAX_GLOBAL_TITLES,
-            ai_memory_core::OwnerFilter::Any,
-            false,
-        )
-        .await?;
-    Ok(briefing
-        .recent_pages
+    // Drop session pages before the cap, or a busy `_global` hides its rules.
+    let mut pages = load_project_page_index(reader, global.workspace_id, global.project_id).await?;
+    pages.retain(|page| !page.path.starts_with("sessions/"));
+    pages.sort_by_cached_key(|page| {
+        std::cmp::Reverse(page.updated_at.parse::<jiff::Timestamp>().ok())
+    });
+    pages.truncate(MAX_GLOBAL_TITLES);
+    Ok(pages
         .into_iter()
-        .filter(|page| !page.path.starts_with("sessions/"))
+        .map(|page| BriefingPage {
+            path: page.path,
+            title: page.title,
+            kind: page.kind,
+            updated_at: page.updated_at,
+        })
         .collect())
 }
 
@@ -1700,6 +1864,7 @@ pub(crate) struct PromptSections {
     global: String,
     patchable: RenderedPatchablePages,
     session_page_section: String,
+    session_page_compacted_chars: usize,
     rejection_text: String,
     pub(crate) observation_budget: usize,
     pub(crate) selected_limit: usize,
@@ -1743,8 +1908,8 @@ pub(crate) fn auto_improve_prompt_sections(
         .map(|_| usable_chars / 3)
         .unwrap_or(0)
         .min(MAX_SESSION_PAGE_CHARS);
-    let session_page_section =
-        render_session_page(session_page, session_page_budget, &mut warnings);
+    let (session_page_section, session_page_compacted_chars) =
+        render_session_page_with_compaction(session_page, session_page_budget, &mut warnings);
     let rejection_budget = rejection_context_char_budget(usable_chars);
     let rejection_text = render_rejection_context(rejection_context, rejection_budget);
     let observation_budget = usable_chars
@@ -1764,6 +1929,7 @@ pub(crate) fn auto_improve_prompt_sections(
         global,
         patchable,
         session_page_section,
+        session_page_compacted_chars,
         rejection_text,
         observation_budget,
         selected_limit,
@@ -1804,7 +1970,10 @@ fn test_prompt_input(
             sections.selected_limit,
             MAX_OBSERVATION_BODY_CHARS,
         )
-        .with_context_label("auto-improve"),
+        .with_context_label("auto-improve")
+        .with_compact_empty_envelopes(true)
+        .with_expanded_body_excerpt_chars(MAX_EXPANDED_OBSERVATION_BODY_CHARS)
+        .with_recovered_budget_chars(sections.session_page_compacted_chars),
     );
     build_prompt_input(
         session_id,
@@ -1955,28 +2124,242 @@ fn truncate_field(input: &str, max_chars: usize) -> String {
     truncate_to_budget(input, max_chars, " [truncated]")
 }
 
+#[cfg(test)]
 fn render_session_page(
     page: Option<&StoredPageBody>,
     max_chars: usize,
     warnings: &mut Vec<String>,
 ) -> String {
+    render_session_page_with_compaction(page, max_chars, warnings).0
+}
+
+fn render_session_page_with_compaction(
+    page: Option<&StoredPageBody>,
+    max_chars: usize,
+    warnings: &mut Vec<String>,
+) -> (String, usize) {
     let Some(page) = page else {
-        return "(none; relying on sampled observations)".into();
+        return ("(none; relying on sampled observations)".into(), 0);
     };
     if max_chars == 0 {
         warnings.push("session page exists but input budget left no room for it".into());
-        return "(omitted by input budget)".into();
+        return ("(omitted by input budget)".into(), 0);
     }
-    let (body, truncated) = truncate_with_marker(&page.body, max_chars, "[session page truncated]");
+    let (compacted_body, saved_chars) = compact_machine_raw_observations(&page.body);
+    let (body, truncated) =
+        truncate_with_marker(&compacted_body, max_chars, "[session page truncated]");
     if truncated {
         warnings.push(format!(
             "session page body truncated to {max_chars} chars before review"
         ));
     }
-    format!(
-        "title: {}\ntier: {}\npinned: {}\nbody:\n{}\n",
-        page.title, page.tier, page.pinned, body
+    (
+        format!(
+            "title: {}\ntier: {}\npinned: {}\nbody:\n{}\n",
+            page.title, page.tier, page.pinned, body
+        ),
+        saved_chars,
     )
+}
+
+/// Compact a *positively identified* machine-generated `## Raw observations`
+/// index block in a session page to a one-line count/range note for the
+/// outgoing review prompt (#2532).
+///
+/// Human-authored Markdown under `## Raw observations` (prose, non-synth
+/// bullets, code blocks, or mixed content) is preserved untouched. Returns
+/// `(rendered_body, chars_saved)`.
+fn compact_machine_raw_observations(body: &str) -> (String, usize) {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut in_fence = false;
+    let mut fence_char = '\0';
+    let mut heading_idx: Option<usize> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some(ch) = fence_marker(trimmed) {
+            if !in_fence {
+                in_fence = true;
+                fence_char = ch;
+            } else if ch == fence_char {
+                in_fence = false;
+            }
+            continue;
+        }
+        if !in_fence && line.trim() == "## Raw observations" {
+            heading_idx = Some(idx);
+            break;
+        }
+    }
+
+    let Some(start_idx) = heading_idx else {
+        return (body.to_string(), 0);
+    };
+
+    // Section spans until the next top-level (`# ` or `## `) heading outside a
+    // code fence, or end of document.
+    let mut end_idx = lines.len();
+    let mut sec_in_fence = false;
+    let mut sec_fence_char = '\0';
+    for (idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
+        let trimmed = line.trim_start();
+        if let Some(ch) = fence_marker(trimmed) {
+            if !sec_in_fence {
+                sec_in_fence = true;
+                sec_fence_char = ch;
+            } else if ch == sec_fence_char {
+                sec_in_fence = false;
+            }
+            continue;
+        }
+        if !sec_in_fence && (trimmed.starts_with("## ") || trimmed.starts_with("# ")) {
+            end_idx = idx;
+            break;
+        }
+    }
+
+    // Separate an optional trailing `_Synthesised by ai-memory..._` footer
+    // inside this section so it is preserved after the compact note.
+    let mut content_end = end_idx;
+    while content_end > start_idx + 1 && lines[content_end - 1].trim().is_empty() {
+        content_end -= 1;
+    }
+    let footer_idx =
+        if content_end > start_idx + 1 && is_synth_footer(lines[content_end - 1].trim()) {
+            content_end -= 1;
+            Some(content_end)
+        } else {
+            None
+        };
+
+    let mut bullet_count = 0usize;
+    let mut middle_omitted = 0usize;
+    let mut first_ts: Option<&str> = None;
+    let mut last_ts: Option<&str> = None;
+
+    for line in &lines[start_idx + 1..content_end] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(ts) = parse_synth_raw_bullet_ts(trimmed) {
+            bullet_count += 1;
+            if first_ts.is_none() {
+                first_ts = Some(ts);
+            }
+            last_ts = Some(ts);
+        } else if let Some(omitted) = parse_synth_middle_omission(trimmed) {
+            middle_omitted = middle_omitted.saturating_add(omitted);
+        } else {
+            // Any non-index line (prose, authored bullet, code block) means
+            // this section is not purely machine-generated: keep it untouched.
+            return (body.to_string(), 0);
+        }
+    }
+
+    if bullet_count == 0 {
+        return (body.to_string(), 0);
+    }
+
+    let total_indexed = bullet_count.saturating_add(middle_omitted);
+    let range_clause = match (first_ts, last_ts) {
+        (Some(first), Some(last)) if first != last => format!(" ({first} .. {last})"),
+        (Some(ts), _) => format!(" ({ts})"),
+        _ => String::new(),
+    };
+    let note = format!(
+        "[Machine-generated observation index compacted for review: {total_indexed} entries{range_clause}; substantive observations are projected separately below.]"
+    );
+
+    let mut out = String::new();
+    for line in &lines[..start_idx] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str("## Raw observations\n\n");
+    out.push_str(&note);
+    out.push('\n');
+    if let Some(f_idx) = footer_idx {
+        out.push('\n');
+        out.push_str(lines[f_idx]);
+        out.push('\n');
+    }
+    if end_idx < lines.len() {
+        out.push('\n');
+        for line in &lines[end_idx..] {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !body.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
+    }
+
+    let before_chars = body.chars().count();
+    let after_chars = out.chars().count();
+    let saved = before_chars.saturating_sub(after_chars);
+    (out, saved)
+}
+
+fn fence_marker(trimmed_start: &str) -> Option<char> {
+    if trimmed_start.starts_with("```") {
+        Some('`')
+    } else if trimmed_start.starts_with("~~~") {
+        Some('~')
+    } else {
+        None
+    }
+}
+
+fn is_synth_footer(trimmed: &str) -> bool {
+    (trimmed.starts_with("_Synthesised by ai-memory")
+        || trimmed.starts_with("_Synthesized by ai-memory"))
+        && trimmed.ends_with('_')
+}
+
+fn parse_synth_raw_bullet_ts(trimmed: &str) -> Option<&str> {
+    // Current synth format: `- `<kind>` @ 2026-11-26T10:00:00Z — <title>`
+    if let Some(rest) = trimmed.strip_prefix("- `") {
+        let (kind, after_kind) = rest.split_once('`')?;
+        if kind.trim().is_empty() {
+            return None;
+        }
+        let after_at = after_kind.strip_prefix(" @ ")?;
+        let ts = after_at.split_whitespace().next()?;
+        return looks_like_iso_timestamp(ts).then_some(ts);
+    }
+    // Timestamp-first synth format: `- 2026-11-26T10:00:00Z [<kind>] <title>`
+    if let Some(rest) = trimmed.strip_prefix("- ") {
+        let (ts, after_ts) = rest.split_once(' ')?;
+        if !looks_like_iso_timestamp(ts) {
+            return None;
+        }
+        let after_ts = after_ts.trim_start();
+        let bracketed = after_ts.strip_prefix('[')?;
+        let (kind, _) = bracketed.split_once(']')?;
+        if !kind.trim().is_empty() {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+fn looks_like_iso_timestamp(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() >= 10
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn parse_synth_middle_omission(trimmed: &str) -> Option<usize> {
+    let rest = trimmed.strip_prefix("_... ")?;
+    if !trimmed.ends_with('_') || !rest.contains("raw observations omitted") {
+        return None;
+    }
+    rest.split_whitespace().next()?.parse::<usize>().ok()
 }
 
 pub(crate) fn render_recent_pages(pages: &[BriefingPage]) -> String {
@@ -2056,6 +2439,11 @@ fn parse_markdown_sections(body: &str) -> Vec<MarkdownSection> {
     let headings = heading_positions(body);
     let mut sections = Vec::new();
     for (idx, (start, level, anchor)) in headings.iter().enumerate() {
+        // An unnamed heading such as a bare `##` ends the section above it but
+        // is never a section of its own: not a target, a duplicate or an H1.
+        if is_unnamed_heading(anchor) {
+            continue;
+        }
         let end = headings[idx + 1..]
             .iter()
             .find(|(_, next_level, _)| next_level <= level)
@@ -2088,13 +2476,25 @@ fn heading_positions(body: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// ATX heading level of `line` per CommonMark: up to three spaces of
+/// indentation, one to six `#`, then a space, a tab or the end of the line.
+/// A bare `##` is a heading too, so it still ends the section above it (#2749).
 fn heading_level(line: &str) -> Option<usize> {
-    let hashes = line.chars().take_while(|c| *c == '#').count();
-    if (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
-        Some(hashes)
-    } else {
-        None
+    let rest = line.trim_start_matches(' ');
+    if line.len() - rest.len() > 3 {
+        return None;
     }
+    let hashes = rest.bytes().take_while(|byte| *byte == b'#').count();
+    let separated = rest
+        .as_bytes()
+        .get(hashes)
+        .is_none_or(|byte| matches!(byte, b' ' | b'\t'));
+    ((1..=6).contains(&hashes) && separated).then_some(hashes)
+}
+
+/// Whether a heading line has no title, such as a bare `##` or `## ##`.
+fn is_unnamed_heading(line: &str) -> bool {
+    line.trim().trim_matches('#').trim().is_empty()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -2545,6 +2945,7 @@ fn materialize_patch(body: &str, edits: &[AutoImprovePatchEdit]) -> Result<Strin
             }
             "add_section" => {
                 let inserted_level = first_heading_level(&edit.content)
+                    .filter(|_| !first_nonblank_line(&edit.content).is_some_and(is_unnamed_heading))
                     .ok_or_else(|| "add_section_missing_heading".to_string())?;
                 if inserted_level == 1 {
                     return Err("add_section_h1_unsupported".into());
@@ -2991,6 +3392,7 @@ mod tests {
             min_session_duration_secs: 60,
             min_confidence: 0.75,
             max_input_tokens: 24_000,
+            max_output_tokens: DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS,
             max_proposals_per_run: 2,
             include_raw_fallback: false,
             include_global_titles: false,
@@ -3012,6 +3414,7 @@ mod tests {
             max_rule_page_tokens: DEFAULT_AUTO_IMPROVE_MAX_RULE_PAGE_TOKENS,
             max_procedure_page_tokens: DEFAULT_AUTO_IMPROVE_MAX_PROCEDURE_PAGE_TOKENS,
             eval: AutoImproveEvalConfig::default(),
+            sanitizer: Sanitizer::builtin(),
             output_language: None,
         }
     }
@@ -3117,6 +3520,7 @@ mod tests {
         let mut warnings = Vec::new();
         let results = apply_eval_gate_with_before_bodies(
             &AutoImproveEvalConfig::default(),
+            &Sanitizer::builtin(),
             &mut proposals,
             &mut rejected,
             &mut warnings,
@@ -3149,6 +3553,7 @@ mod tests {
         let mut warnings = Vec::new();
         let results = apply_eval_gate_with_before_bodies(
             &cfg,
+            &Sanitizer::builtin(),
             &mut proposals,
             &mut rejected,
             &mut warnings,
@@ -3207,6 +3612,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn builtin_structure_counts_issue_references_and_hashtags_as_rule_text() {
+        for (line, expected) in [
+            ("#123 tracks the migration.", true),
+            ("#release requires a review.", true),
+            ("## Next steps", false),
+            ("   ######\tNotes", false),
+            ("###", false),
+        ] {
+            let body = format!("# Review\n\n{line}\n");
+            let result = builtin_eval_outcome("structure", "_rules/review.md", "", &body).unwrap();
+            assert_eq!(result.passed, expected, "{line}: {result:?}");
+        }
+    }
+
     /// CRLF is the same page: a Windows checkout must not pass a rule with no
     /// body, or fail a procedure whose step list is intact.
     #[test]
@@ -3229,6 +3649,31 @@ mod tests {
         );
     }
 
+    /// CommonMark accepts a tab after `#` and after a list marker, and the
+    /// example scorers match `[ \t]+` there. A page that uses tabs must score
+    /// like its space twin, or the builtin rejects what the scripts pass.
+    #[test]
+    fn builtin_structure_reads_a_tab_after_a_heading_or_list_marker() {
+        let cases = [
+            ("procedures/a.md", "# P\n\n## S\n- passo\n", true),
+            ("procedures/b.md", "# P\n\n## S\n1. passo\n", true),
+            ("procedures/c.md", "# P\n\n## S\n2) passo\n", true),
+            ("procedures/d.md", "# P\n\n## S\n* passo\n", true),
+            ("procedures/e.md", "# P\n\n## S\n+ passo\n", true),
+            ("_rules/a.md", "# Regra\n\nTexto.\n", true),
+            ("procedures/f.md", "# P\n\n## S\n- \n", false),
+            ("_rules/b.md", "# \n\nTexto.\n", false),
+            ("procedures/g.md", "Sem titulo\n\n## S\n- passo\n", false),
+            ("procedures/h.md", "# P\n\n## S\n-passo\n", false),
+        ];
+        for (path, body, passes) in cases {
+            let spaced = builtin_structure_score(path, body);
+            let tabbed = builtin_structure_score(path, &body.replace(' ', "\t"));
+            assert_eq!(tabbed, spaced, "{path}");
+            assert_eq!(tabbed.0 >= 0.70, passes, "{path}: {tabbed:?}");
+        }
+    }
+
     /// An unusable scorer name fails the proposal rather than silently
     /// accepting it.
     #[tokio::test]
@@ -3243,6 +3688,7 @@ mod tests {
         let mut warnings = Vec::new();
         apply_eval_gate_with_before_bodies(
             &cfg,
+            &Sanitizer::builtin(),
             &mut proposals,
             &mut rejected,
             &mut warnings,
@@ -3263,6 +3709,7 @@ mod tests {
         let mut warnings = Vec::new();
         apply_eval_gate_with_before_bodies(
             &eval_cfg(script),
+            &Sanitizer::builtin(),
             &mut proposals,
             &mut rejected,
             &mut warnings,
@@ -3306,6 +3753,7 @@ mod tests {
         let mut rejected = Vec::new();
         let results = apply_eval_gate_with_before_bodies(
             &eval_cfg(command.clone()),
+            &Sanitizer::builtin(),
             &mut proposals,
             &mut rejected,
             &mut Vec::new(),
@@ -3351,6 +3799,7 @@ mod tests {
         let mut warnings = Vec::new();
         let results = apply_eval_gate_with_before_bodies(
             &eval_cfg(script),
+            &Sanitizer::builtin(),
             &mut proposals,
             &mut rejected,
             &mut warnings,
@@ -3381,6 +3830,7 @@ mod tests {
         let mut rejected = Vec::new();
         let results = apply_eval_gate_with_before_bodies(
             &eval_cfg(script),
+            &Sanitizer::builtin(),
             &mut proposals,
             &mut rejected,
             &mut Vec::new(),
@@ -3479,6 +3929,7 @@ mod tests {
             let mut warnings = Vec::new();
             let results = apply_eval_gate_with_before_bodies(
                 &cfg,
+                &Sanitizer::builtin(),
                 &mut proposals,
                 &mut rejected,
                 &mut warnings,
@@ -3520,6 +3971,7 @@ mod tests {
         let started = std::time::Instant::now();
         apply_eval_gate_with_before_bodies(
             &cfg,
+            &Sanitizer::builtin(),
             &mut proposals,
             &mut rejected,
             &mut warnings,
@@ -3552,6 +4004,7 @@ mod tests {
         let mut warnings = Vec::new();
         apply_eval_gate_with_before_bodies(
             &eval_cfg(script),
+            &Sanitizer::builtin(),
             &mut proposals,
             &mut rejected,
             &mut warnings,
@@ -3583,7 +4036,7 @@ mod tests {
             passed: false,
             reason: Some("a".repeat(MAX_EVAL_REASON_CHARS + 100)),
         };
-        let evidence = format_eval_failure(&outcome, None, 0.0);
+        let evidence = format_eval_failure(&outcome, None, 0.0, &Sanitizer::builtin());
 
         assert!(evidence.contains("eval reason truncated"));
         assert!(evidence.len() < MAX_EVAL_REASON_CHARS + 200);
@@ -3596,10 +4049,57 @@ mod tests {
             "a".repeat(MAX_EVAL_REASON_CHARS - 12),
             "F".repeat(36)
         );
-        let captured = sanitize_eval_reason(&reason);
+        let captured = sanitize_eval_reason(&reason, &Sanitizer::builtin());
         assert!(!captured.contains("ghp_"));
         assert!(captured.contains("[REDACTED:"));
         assert!(captured.chars().count() < MAX_EVAL_REASON_CHARS + 100);
+    }
+
+    #[test]
+    fn eval_reason_and_rejection_honor_configured_extra_patterns_and_allowlist() {
+        let custom_secret = "ACME_INTERNAL_9F8E7D6C";
+        let allowlisted = "OPENAI_API_KEY=allowlisted-eval-fixture-1234";
+        assert_eq!(
+            Sanitizer::builtin().scrub(custom_secret),
+            custom_secret,
+            "bite check: built-in rules must not match the custom pattern"
+        );
+        let sanitizer = Sanitizer::new(&ai_memory_core::SanitizeConfig {
+            extra_patterns: vec![r"ACME_INTERNAL_[A-Z0-9]{8}".into()],
+            allowlist: vec![allowlisted.into()],
+        })
+        .unwrap();
+
+        let reason = format!(
+            "{} {custom_secret} {allowlisted}",
+            "a".repeat(MAX_EVAL_REASON_CHARS - 16)
+        );
+        let scrubbed_reason = sanitize_eval_reason(&reason, &sanitizer);
+        assert!(
+            !scrubbed_reason.contains(custom_secret),
+            "custom pattern straddling cap must be redacted: {scrubbed_reason}"
+        );
+        assert!(scrubbed_reason.contains("[REDACTED:"));
+
+        let short_reason = format!("check saw {custom_secret} and {allowlisted}");
+        let scrubbed_short = sanitize_eval_reason(&short_reason, &sanitizer);
+        assert!(!scrubbed_short.contains(custom_secret));
+        assert!(scrubbed_short.contains("[REDACTED:"));
+        assert!(
+            scrubbed_short.contains(allowlisted),
+            "allowlisted entry must survive eval reason scrub: {scrubbed_short}"
+        );
+
+        let candidate = proposal("_rules/test.md", "rule", 0.9);
+        let rejection = eval_rejection(
+            "eval_gate_error",
+            &candidate,
+            format!("invalid eval JSON near {custom_secret} ({allowlisted})"),
+            &sanitizer,
+        );
+        assert!(!rejection.evidence.contains(custom_secret));
+        assert!(rejection.evidence.contains("[REDACTED:"));
+        assert!(rejection.evidence.contains(allowlisted));
     }
 
     #[tokio::test]
@@ -3610,6 +4110,7 @@ mod tests {
         let mut warnings = Vec::new();
         let results = apply_eval_gate_with_before_bodies(
             &eval_cfg(script),
+            &Sanitizer::builtin(),
             &mut proposals,
             &mut rejected,
             &mut warnings,
@@ -3671,6 +4172,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -3753,6 +4255,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -3885,6 +4388,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4940,6 +5444,66 @@ mod tests {
             accepted[0].expected_base_body_sha256.as_deref(),
             Some(sha256_hex(body.as_bytes()).as_str())
         );
+    }
+
+    /// A bare `##` (and an indented or tab-separated heading) bounds the
+    /// section above it, so replacing that section keeps the text under the
+    /// unnamed heading (#2749's page-patch rule, applied to auto-improve).
+    #[test]
+    fn unnamed_and_indented_headings_bound_a_patched_section() {
+        let body = "# Release\n\n## Steps\nOne\n\n##\nkeep me\n\n  ##\tLater\nalso kept\n";
+        let sections = parse_markdown_sections(body);
+        let steps = sections.iter().find(|s| s.anchor == "## Steps").unwrap();
+        assert_eq!(&body[steps.start..steps.end], "## Steps\nOne\n\n");
+        let edit =
+            |op: &str, anchor: &str, content: &str, sha: Option<String>| AutoImprovePatchEdit {
+                op: op.into(),
+                anchor: anchor.into(),
+                content: content.into(),
+                section_sha256: sha,
+                context: None,
+            };
+        let replaced = materialize_patch(
+            body,
+            &[edit(
+                "replace_section",
+                "## Steps",
+                "## Steps\nTwo",
+                Some(steps.sha256.clone()),
+            )],
+        )
+        .unwrap();
+        assert!(replaced.contains("## Steps\nTwo"), "{replaced}");
+        assert!(replaced.contains("##\nkeep me"), "{replaced}");
+        assert!(replaced.contains("also kept"), "{replaced}");
+        // The unnamed heading is a boundary, never a target, and an added
+        // section needs a title.
+        assert_eq!(
+            materialize_patch(body, &[edit("append", "##", "x", None)]).unwrap_err(),
+            "patch_anchor_not_found"
+        );
+        assert_eq!(
+            materialize_patch(
+                body,
+                &[edit("add_section", "## Steps", "##\nUntitled", None)]
+            )
+            .unwrap_err(),
+            "add_section_missing_heading"
+        );
+        // Bare headings never count as duplicates or as extra H1s, so a page
+        // holding several of them stays patchable.
+        let repeated = "# Release\n\n## Steps\nOne\n\n##\na\n\n##\nb\n\n#\nc\n";
+        assert!(!has_duplicate_headings(repeated));
+        assert_eq!(h1_count(repeated), 1);
+        let steps = parse_markdown_sections(repeated)
+            .into_iter()
+            .find(|s| s.anchor == "## Steps")
+            .unwrap();
+        assert_eq!(&repeated[steps.start..steps.end], "## Steps\nOne\n\n");
+        assert!(materialize_patch(repeated, &[edit("append", "## Steps", "Two", None)]).is_ok());
+        // Four spaces of indentation is a code block, not a heading.
+        assert_eq!(heading_level("    ## Code"), None);
+        assert_eq!(heading_level("#hashtag"), None);
     }
 
     #[test]

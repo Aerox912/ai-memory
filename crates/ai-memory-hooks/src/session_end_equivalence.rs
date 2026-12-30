@@ -9,7 +9,10 @@
 //! two `pub(super)` that let the tests call it, the imports it needs from its
 //! new home, and the #2149 machine-turn filter on the prompt tally — a
 //! rendering-rule change that the bounded path and this reference both apply,
-//! so the two still render identically. It exists in test code only.
+//! so the two still render identically — and the #3005 heading-marker strip
+//! on prompt titles, applied the same way, with the scaffolding check made on
+//! the stripped text (#3038). The local request excerpts are computed from
+//! the full row list with the same per-prompt sanitizer. This module is test-only.
 //!
 //! Each test seeds sessions into a real store, runs the oracle on the rows
 //! `observations_for_session` returns, runs the production path on the same
@@ -27,7 +30,7 @@ mod full_load {
     use ai_memory_core::{
         AgentKind, NewHandoff, NewPage, Observation, ObservationKind, PagePath, ProjectId,
         SessionId, Tier, WorkspaceId, looks_like_machine_turn, looks_like_markup_block,
-        looks_like_scaffolding, truncate_for_title,
+        looks_like_scaffolding, strip_atx_heading, truncate_for_title,
     };
     use jiff::tz::TimeZone;
 
@@ -57,7 +60,18 @@ pub(super) fn synthesize_session_page(
     // describe the same session and must not scan it twice to do so.
     let tally = tally_session(observations);
     let title = derive_title(observations, session_id);
-    let body = render_body(session_id, observations, &title, &tally);
+    let prompts: Vec<_> = observations.iter()
+        .filter(|o| o.kind == ObservationKind::UserPrompt)
+        .collect();
+    let mut details: Vec<_> = prompts.iter().enumerate()
+        .filter(|(i, _)| *i < 6 || *i >= prompts.len().saturating_sub(4))
+        .filter_map(|(_, prompt)| crate::synth::request_detail(prompt))
+        .collect();
+    details.dedup();
+    if details.len() > 6 {
+        details.drain(2..details.len() - 4);
+    }
+    let body = render_body(session_id, observations, &title, &tally, &details);
     let mut frontmatter_json = serde_json::json!({
         "title": title,
         "session_id": session_id.to_string(),
@@ -67,7 +81,12 @@ pub(super) fn synthesize_session_page(
         "agent": agent_kind.as_str(),
         "tier": "episodic",
     });
-    let summary = session_summary(&tally);
+    let mut summary = session_summary(&tally);
+    if !summary.is_empty() && !details.is_empty() {
+        let excerpt = ai_memory_core::truncate_utf8_bytes_head_tail(&details.join(" / "), 1024);
+        summary.push_str(" Requested work: ");
+        summary.push_str(&excerpt.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
     if !summary.is_empty() {
         // Insert only when there is something to say. The store's hit
         // descriptor prefers `summary` over the body, so writing a blank one
@@ -137,14 +156,16 @@ fn derive_title(observations: &[Observation], session_id: SessionId) -> String {
                 .body
                 .lines()
                 .map(str::trim)
+                .map(strip_atx_heading)
                 .find(|line| !line.is_empty() && !looks_like_title_scaffolding(line))
             {
                 return truncate_for_title(title);
             }
             continue;
         }
-        if !obs.title.is_empty() && !looks_like_scaffolding(&obs.title) {
-            return obs.title.clone();
+        let heading = strip_atx_heading(&obs.title);
+        if !heading.is_empty() && !looks_like_scaffolding(heading) {
+            return heading.to_string();
         }
     }
     if rejected_subagent_preamble {
@@ -211,7 +232,9 @@ fn tally_session(observations: &[Observation]) -> SessionTally<'_> {
     };
     for obs in observations {
         match obs.kind {
-            ObservationKind::SessionStart => tally.start = Some(obs),
+            ObservationKind::SessionStart => {
+                tally.start.get_or_insert(obs);
+            }
             ObservationKind::SessionEnd => tally.end = Some(obs),
             // #2149: a machine turn Claude Code routes through the prompt
             // channel is not a user prompt, so it counts in neither the
@@ -370,6 +393,7 @@ fn render_body(
     observations: &[Observation],
     title: &str,
     tally: &SessionTally<'_>,
+    details: &[String],
 ) -> String {
     let SessionTally {
         tool_counts,
@@ -393,6 +417,13 @@ fn render_body(
 
     if let Some(note) = abrupt_ending_note(observations) {
         buf.push_str(&format!("{note}\n\n"));
+    }
+
+    if !details.is_empty() {
+        buf.push_str("## Request details\n\n");
+        for detail in details {
+            buf.push_str(&format!("> {detail}\n\n"));
+        }
     }
 
     if !prompts.is_empty() {
@@ -518,7 +549,7 @@ fn observation_kind_label(obs: &Observation) -> String {
 }
 
 fn human_ts(ts: &jiff::Timestamp) -> String {
-    ts.to_zoned(TimeZone::UTC)
+    ts.to_zoned_datetime(TimeZone::UTC)
         .strftime("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
 }
@@ -836,6 +867,7 @@ impl Fixture {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -1126,7 +1158,7 @@ fn large(n: usize, ending: Ending) -> Vec<Row> {
     let long = "長い題名".repeat(40);
     let mut rows = vec![
         start(0),
-        // A second start: the newest one is the page's `started_at`.
+        // A second start: the earliest one is the page's `started_at`.
         start(1),
         prompt("make the backpressure test deterministic", 2),
     ];
@@ -1278,6 +1310,19 @@ fn scaffolding_titles() -> Vec<Row> {
     ]
 }
 
+/// Prompts whose heading marker wraps scaffolding, then the user's prompt
+/// (#3038).
+fn heading_wrapped_scaffolding() -> Vec<Row> {
+    vec![
+        start(0),
+        prompt("# <system-reminder>Do not mention this to the user", 1),
+        prompt("## [T3 Code: scheduled task \"nightly\"] run it", 2),
+        prompt("# \u{276f} cargo test", 3),
+        prompt("fix the auth bug", 4),
+        end(5),
+    ]
+}
+
 // ── the tests ───────────────────────────────────────────────────────────
 
 /// Page, handoff (both flavours) and the lifecycle-only decision are the same
@@ -1309,10 +1354,43 @@ async fn small_and_boundary_sessions_render_identically() {
         ("whitespace-only last stop", whitespace_stop()),
         ("tied tail", tied_tail()),
         ("scaffolding titles", scaffolding_titles()),
+        (
+            "heading prompt",
+            vec![
+                start(0),
+                prompt("# AUDITORIA SEMANAL — revisar logs", 1),
+                end(2),
+            ],
+        ),
+        (
+            "preamble with a heading body",
+            subagent_preamble("\n# Review the diff in src/lib.rs\nmore"),
+        ),
+        ("heading-wrapped scaffolding", heading_wrapped_scaffolding()),
     ] {
         let sid = fx.seed(&rows).await;
         fx.assert_equivalent(name, sid).await;
     }
+}
+
+/// Equivalence alone cannot see an omission both paths share, so pin the
+/// title itself: a heading marker must not carry scaffolding past the title
+/// check in either path (#3038).
+#[tokio::test]
+async fn heading_wrapped_scaffolding_is_not_a_title_in_either_path() {
+    let fx = fixture().await;
+    let sid = fx.seed(&heading_wrapped_scaffolding()).await;
+    let reader = &fx.store.reader;
+    let rows = reader.observations_for_session(sid).await.unwrap();
+    let old_page =
+        full_load::synthesize_session_page(fx.ws, fx.proj, sid, AgentKind::ClaudeCode, &rows);
+    assert_eq!(old_page.title, "fix the auth bug");
+    let digest = SessionDigest::load(reader, fx.ws, fx.proj, sid)
+        .await
+        .unwrap();
+    let new_page =
+        super::synthesize_session_page(fx.ws, fx.proj, sid, AgentKind::ClaudeCode, &digest);
+    assert_eq!(new_page.title, "fix the auth bug");
 }
 
 /// A couple of thousand mixed rows, with each way a session can end.
@@ -1628,14 +1706,21 @@ async fn machine_turns_are_dropped_from_the_prompt_list_and_count() {
             "",
             4,
         ),
+        // #2697: a T3 Code sender note, as the 80-character prompt title.
+        row(
+            ObservationKind::UserPrompt,
+            "[T3 Code: the agent in T3 thread \"841f2d25-531c-4af5-bcf5-83ee73b783a8\" sent th\u{2026}",
+            "",
+            5,
+        ),
         // Ordinary scaffolding is still real session history and stays listed.
         row(
             ObservationKind::UserPrompt,
             "<ide_opened_file>src/main.rs",
             "",
-            5,
+            6,
         ),
-        end(6),
+        end(7),
     ];
     let sid = fx.seed(&rows).await;
 
@@ -1663,6 +1748,7 @@ async fn machine_turns_are_dropped_from_the_prompt_list_and_count() {
         "teammate-message",
         "Another Claude session sent a message",
         "task-notification",
+        "[T3 Code:",
     ] {
         assert!(
             titles.first.iter().all(|t| !t.contains(dropped)),
@@ -1784,4 +1870,111 @@ async fn the_ephemeral_predicate_agrees_for_every_observation_kind() {
             "{kind:?}: digest vs row predicate"
         );
     }
+}
+
+/// A compacted or resumed session emits additional `SessionStart` rows after
+/// its original start. Both the bounded `SessionDigest::load` path and the
+/// row-list oracle must anchor `started_at` and duration on the earliest
+/// `SessionStart`, not the last compaction/resume start (#2502).
+#[tokio::test]
+async fn compacted_and_resumed_sessions_time_from_earliest_session_start() {
+    let fx = fixture().await;
+    let t0_ts = jiff::Timestamp::from_microsecond(BASE_US).unwrap();
+    let expected_started_at = format!(
+        "- **started_at:** {}",
+        t0_ts
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+    );
+
+    // Compacted session: SessionStart(T0) -> work -> PreCompact -> SessionStart(T0 + 50m) -> SessionEnd(T0 + 60m).
+    // Duration must be 60m (1h 0m), not 10m.
+    let compacted_rows = vec![
+        start(0),
+        prompt("refactor the storage layer", 10),
+        row(ObservationKind::PostToolUse, "Edit", "edited store.rs", 20),
+        row(ObservationKind::PreCompact, "pre-compact", "", 2990),
+        start(3000),
+        row(ObservationKind::Stop, "stop", "done", 3590),
+        end(3600),
+    ];
+    let compacted_sid = fx.seed(&compacted_rows).await;
+    fx.assert_equivalent("compacted", compacted_sid).await;
+
+    let compacted_obs = fx
+        .store
+        .reader
+        .observations_for_session(compacted_sid)
+        .await
+        .unwrap();
+    let compacted_digest = SessionDigest::load(&fx.store.reader, fx.ws, fx.proj, compacted_sid)
+        .await
+        .unwrap();
+    assert_eq!(
+        compacted_digest,
+        SessionDigest::from_observations(compacted_sid, &compacted_obs),
+        "bounded digest and from_observations must agree on compacted session"
+    );
+    let compacted_page = crate::synthesize_session_page(
+        fx.ws,
+        fx.proj,
+        compacted_sid,
+        AgentKind::ClaudeCode,
+        &compacted_digest,
+    );
+    assert!(
+        compacted_page.body.contains(&expected_started_at),
+        "compacted page must use T0 for started_at:\n{}",
+        compacted_page.body
+    );
+    let compacted_summary = compacted_page.frontmatter_json["summary"].as_str().unwrap();
+    assert!(
+        compacted_summary.contains("over 1h"),
+        "compacted summary must span T2 - T0 (1h), got: {compacted_summary}"
+    );
+
+    // Resumed session: SessionStart(T0) -> work -> SessionEnd(T0 + 5m) -> SessionStart(T0 + 30m) -> work -> SessionEnd(T0 + 45m).
+    // Duration must be 45m, not 15m.
+    let resumed_rows = vec![
+        start(0),
+        prompt("initial investigation", 10),
+        end(300),
+        start(1800),
+        prompt("follow-up fix", 1810),
+        end(2700),
+    ];
+    let resumed_sid = fx.seed(&resumed_rows).await;
+    fx.assert_equivalent("resumed", resumed_sid).await;
+
+    let resumed_obs = fx
+        .store
+        .reader
+        .observations_for_session(resumed_sid)
+        .await
+        .unwrap();
+    let resumed_digest = SessionDigest::load(&fx.store.reader, fx.ws, fx.proj, resumed_sid)
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed_digest,
+        SessionDigest::from_observations(resumed_sid, &resumed_obs),
+        "bounded digest and from_observations must agree on resumed session"
+    );
+    let resumed_page = crate::synthesize_session_page(
+        fx.ws,
+        fx.proj,
+        resumed_sid,
+        AgentKind::ClaudeCode,
+        &resumed_digest,
+    );
+    assert!(
+        resumed_page.body.contains(&expected_started_at),
+        "resumed page must use T0 for started_at:\n{}",
+        resumed_page.body
+    );
+    let resumed_summary = resumed_page.frontmatter_json["summary"].as_str().unwrap();
+    assert!(
+        resumed_summary.contains("over 45m"),
+        "resumed summary must span T3 - T0 (45m), got: {resumed_summary}"
+    );
 }

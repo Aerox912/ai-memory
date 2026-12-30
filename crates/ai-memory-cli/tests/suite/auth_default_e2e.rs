@@ -181,8 +181,7 @@ mod slow {
                 "hook failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            // The fork requires a trusted destination supplied at runtime.
-            self.run_ok(&["hook-drain"], Some(base));
+            self.run_ok(&["hook-drain"], None);
         }
 
         /// Every file under `dir` that contains `needle`, skipping `allowed`.

@@ -26,6 +26,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
         .with_store_reader(store.reader.clone());
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -36,6 +37,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -160,6 +162,11 @@ async fn rename_project_happy_path() {
         .await
         .unwrap();
     assert!(new_id.is_some(), "new project name must be findable");
+    assert_eq!(
+        body["project_id"].as_str(),
+        new_id.map(|id| id.to_string()).as_deref(),
+        "the summary names the renamed project's id: {body}"
+    );
     let manifest = std::fs::read_to_string(
         tmp.path()
             .join("wiki")
@@ -364,6 +371,104 @@ async fn rename_project_whitespace_name_returns_422() {
     );
 }
 
+/// `_global` cannot be renamed away or targeted by another project rename:
+/// both directions answer 422 (whether named or addressed by `project_id`)
+/// and leave the projects untouched (#3017).
+#[tokio::test]
+async fn rename_project_refuses_global_scope_both_ways() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+
+    seed_page(&store, &state.wiki, "src").await;
+    seed_page(&store, &state.wiki, ai_memory_core::GLOBAL_SCOPE_PROJECT).await;
+
+    let ws = store
+        .reader
+        .find_workspace("default".to_string())
+        .await
+        .unwrap()
+        .expect("workspace must exist");
+    let src_id = store
+        .reader
+        .find_project(ws, "src".to_string())
+        .await
+        .unwrap()
+        .expect("src project must exist");
+    let global_id = store
+        .reader
+        .find_project(ws, ai_memory_core::GLOBAL_SCOPE_PROJECT.to_string())
+        .await
+        .unwrap()
+        .expect("_global project must exist");
+
+    for (payload, expected_fragment) in [
+        (
+            json!({ "workspace": "default", "from": "src", "to": "_global" }),
+            "reserved for the global preferences scope",
+        ),
+        (
+            json!({
+                "workspace": "default",
+                "project_id": src_id.to_string(),
+                "to": "_global",
+            }),
+            "reserved for the global preferences scope",
+        ),
+        (
+            json!({ "workspace": "default", "from": "_global", "to": "old-global" }),
+            "preferences scope cannot be renamed",
+        ),
+        (
+            json!({
+                "workspace": "default",
+                "project_id": global_id.to_string(),
+                "to": "old-global",
+            }),
+            "preferences scope cannot be renamed",
+        ),
+    ] {
+        let resp = post(state.clone(), "/admin/rename-project", payload).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = body_json(resp).await;
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(error.contains(expected_fragment), "{body}");
+    }
+
+    assert_eq!(
+        store
+            .reader
+            .find_project(ws, "src".to_string())
+            .await
+            .unwrap(),
+        Some(src_id)
+    );
+    assert_eq!(
+        store
+            .reader
+            .find_project(ws, "_global".to_string())
+            .await
+            .unwrap(),
+        Some(global_id)
+    );
+    assert!(
+        store
+            .reader
+            .find_project(ws, "old-global".to_string())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Control: renaming `src` to an ordinary name still returns 200.
+    let ok_resp = post(
+        state,
+        "/admin/rename-project",
+        json!({ "workspace": "default", "from": "src", "to": "src-renamed" }),
+    )
+    .await;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+}
+
 /// Data integrity: page seeded before rename is still found via search
 /// after rename. The `project_id` foreign key is unchanged; only the
 /// name column on the project row changes.
@@ -378,6 +483,7 @@ async fn rename_project_pages_still_searchable() {
     // the single-writer invariant is preserved. We need two states because
     // axum's `oneshot` consumes the router.
     let state2 = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -388,6 +494,7 @@ async fn rename_project_pages_still_searchable() {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -458,6 +565,7 @@ async fn rename_project_after_purge_returns_404_not_silent_200() {
 
     // Purge the row out from under any in-flight rename.
     let purge_state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: state.writer.clone(),
@@ -468,6 +576,7 @@ async fn rename_project_after_purge_returns_404_not_silent_200() {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: state.embedder.clone(),
         provider_health: state.provider_health.clone(),

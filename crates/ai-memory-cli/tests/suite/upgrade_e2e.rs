@@ -318,6 +318,11 @@ fn replacement_refresh_preserves_other_agents_hook_endpoint_and_auth() -> anyhow
 /// to infer an endpoint from. The refresh must read that generated file.
 #[test]
 fn replacement_refresh_preserves_dsh_generated_hook_endpoint() -> anyhow::Result<()> {
+    check_dsh_refresh(false)?;
+    check_dsh_refresh(true)
+}
+
+fn check_dsh_refresh(use_host_root: bool) -> anyhow::Result<()> {
     use std::fs;
     use std::path::Path;
 
@@ -330,7 +335,8 @@ fn replacement_refresh_preserves_dsh_generated_hook_endpoint() -> anyhow::Result
     let fixture = tempfile::tempdir()?;
     let home = fixture.path();
     let data = home.join("data");
-    let hooks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../hooks");
+    let hooks_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../hooks");
+    let host_root = home.join("host hooks");
     let command = || {
         let mut cmd = hermetic(BIN);
         cmd.arg("--data-dir")
@@ -344,32 +350,47 @@ fn replacement_refresh_preserves_dsh_generated_hook_endpoint() -> anyhow::Result
             .env("APPDATA", home.join("AppData/Roaming"))
             .env("LOCALAPPDATA", home.join("AppData/Local"))
             .current_dir(home);
+        if use_host_root {
+            cmd.env("AI_MEMORY_HOOKS_HOST_ROOT", &host_root);
+        }
         cmd
     };
-    let output = command()
-        .args(["install-hooks", "--agent", "dsh"])
-        .args(["--server-url", HOOK_URL, "--auth-token", HOOK_TOKEN])
-        .arg("--hooks-dir")
-        .arg(&hooks)
-        .arg("--apply")
-        .output()?;
-    assert!(
-        output.status.success(),
-        "dsh hook install failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let install = |strategy: Option<&str>| -> anyhow::Result<()> {
+        let mut cmd = command();
+        cmd.args(["install-hooks", "--agent", "dsh"])
+            .args(["--server-url", HOOK_URL, "--auth-token", HOOK_TOKEN])
+            .arg("--hooks-dir")
+            .arg(&hooks_dir)
+            .arg("--apply");
+        if let Some(strategy) = strategy {
+            cmd.args(["--project-strategy", strategy]);
+        }
+        let output = cmd.output()?;
+        assert!(
+            output.status.success(),
+            "dsh hook install failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    install(Some("repo-root"))?;
     // Staged under the data dir, or under the user's data dir when the test
     // itself runs in a container (`hook_staging_root`).
-    let generated = [
-        data.join("hooks/dsh/hooks.json"),
-        home.join(".local/share/ai-memory/hooks/dsh/hooks.json"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
-    .expect("install-hooks --agent dsh generated hooks.json");
+    let generated = if use_host_root {
+        host_root.join("dsh/hooks.json")
+    } else {
+        [
+            data.join("hooks/dsh/hooks.json"),
+            home.join(".local/share/ai-memory/hooks/dsh/hooks.json"),
+        ]
+        .into_iter()
+        .find(|path| path.is_file())
+        .expect("install-hooks --agent dsh generated hooks.json")
+    };
     let written = fs::read_to_string(&generated)?;
     let installed = written.matches(HOOK_URL).count();
     assert!(installed > 1);
+    assert_eq!(written.matches("repo-root").count(), installed);
     // An older executable shows the refresh re-rendered the file rather than
     // skipping DSH.
     let old_exe = if cfg!(windows) {
@@ -419,8 +440,20 @@ fn replacement_refresh_preserves_dsh_generated_hook_endpoint() -> anyhow::Result
         installed,
         "{refreshed}"
     );
+    assert_eq!(refreshed.matches("repo-root").count(), installed);
     assert!(!refreshed.contains("127.0.0.1:49374"), "{refreshed}");
     assert_eq!(fs::read(&token_file)?, original_token);
+
+    // A bare reapply must also keep the strategy until an explicit reset.
+    for (strategy, expected) in [(None, installed), (Some("basename"), 0), (None, 0)] {
+        install(strategy)?;
+        let content = fs::read_to_string(&generated)?;
+        assert_eq!(
+            content.matches("repo-root").count(),
+            expected,
+            "{strategy:?}"
+        );
+    }
     Ok(())
 }
 
@@ -661,7 +694,7 @@ mod slow {
     async fn native_upgrade_replaces_binary_and_sibling_hooks_from_fixture() {
         let asset = host_asset_name().to_string();
         let archive = Arc::new(build_release_archive());
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let checksum_body = format!("{hash}  {asset}\n");
         let fixture = ReleaseFixture {
             asset: asset.clone(),
@@ -736,7 +769,7 @@ mod slow {
         let asset = host_asset_name().to_string();
         let replacement = fs::read(BIN).expect("read replacement binary");
         let archive = Arc::new(build_release_archive_with_binary(&replacement));
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let fixture = ReleaseFixture {
             checksum_body: format!("{hash}  {asset}\n"),
             asset,
@@ -826,6 +859,170 @@ mod slow {
         server.abort();
     }
 
+    /// #2762: the post-upgrade hook refresh persists `[auth].bearer_token_file`
+    /// even when the upgrading shell exports a different (here root)
+    /// `AI_MEMORY_AUTH_TOKEN`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_upgrade_keeps_bearer_token_file_over_ambient_auth_token_during_hook_refresh() {
+        upgrade_refreshes_hook_credentials(RefreshAuth::TokenFile).await;
+    }
+
+    /// Control for the test above: an install whose only credential is
+    /// `AI_MEMORY_AUTH_TOKEN` refreshes with the token the upgrading shell
+    /// exports now, so a rotated env token still reaches the hooks.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_upgrade_refreshes_an_env_only_install_with_the_rotated_auth_token() {
+        upgrade_refreshes_hook_credentials(RefreshAuth::EnvOnly).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RefreshAuth {
+        /// `[auth].bearer_token_file` names the hook credential.
+        TokenFile,
+        /// No token in config: `AI_MEMORY_AUTH_TOKEN` is the only credential.
+        EnvOnly,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn upgrade_refreshes_hook_credentials(auth: RefreshAuth) {
+        let asset = host_asset_name().to_string();
+        let replacement = fs::read(BIN).expect("read replacement binary");
+        let archive = Arc::new(build_release_archive_with_binary(&replacement));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
+        let fixture = ReleaseFixture {
+            checksum_body: format!("{hash}  {asset}\n"),
+            asset,
+            archive,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind release fixture");
+        let addr = listener.local_addr().expect("fixture addr");
+        let app = Router::new()
+            .route("/releases/latest/tag", get(latest_tag))
+            .route("/releases/download/{tag}/{name}", get(download))
+            .with_state(fixture);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("fixture serve");
+        });
+
+        let prefix = tempfile::tempdir().expect("install prefix");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let home = tempfile::tempdir().expect("home");
+        let exe = install_writable_prefix(prefix.path());
+        fs::remove_dir_all(prefix.path().join("bin/hooks")).expect("remove sibling hooks");
+        let hooks_source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join("hooks");
+        let settings = home.path().join(".claude/settings.json");
+
+        let config_path = data_dir.path().join("config.toml");
+        let remote = "https://memory.example.invalid/team";
+        let (installed_token, ambient_token, expected_token) = match auth {
+            RefreshAuth::TokenFile => {
+                let agent_token_file = data_dir.path().join("agentes.token");
+                fs::write(&agent_token_file, "aim_agent_least_privilege\n")
+                    .expect("write agent token");
+                fs::write(
+                    &config_path,
+                    format!(
+                        "server_url = \"{remote}\"\n\n[auth]\nbearer_token_file = \"{}\"\n",
+                        agent_token_file.display()
+                    ),
+                )
+                .expect("write config.toml");
+                (None, "aim_root_admin_override", "aim_agent_least_privilege")
+            }
+            RefreshAuth::EnvOnly => {
+                fs::write(&config_path, format!("server_url = \"{remote}\"\n"))
+                    .expect("write config.toml");
+                (
+                    Some("aim_env_token_before_rotation"),
+                    "aim_env_token_rotated",
+                    "aim_env_token_rotated",
+                )
+            }
+        };
+
+        let mut install = hermetic(exe.to_str().expect("utf-8 exe path"));
+        install
+            .arg("--data-dir")
+            .arg(data_dir.path())
+            .arg("--config")
+            .arg(&config_path)
+            .args(["install-hooks", "--agent", "claude-code", "--hooks-dir"])
+            .arg(&hooks_source)
+            .arg("--apply")
+            .env("HOME", home.path());
+        if let Some(token) = installed_token {
+            install.env("AI_MEMORY_AUTH_TOKEN", token);
+        }
+        let installed = tokio::process::Command::from(install)
+            .output()
+            .await
+            .expect("install initial hooks");
+        assert!(
+            installed.status.success(),
+            "initial hook install failed: {}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        let token_file = data_dir.path().join("auth-token");
+        let header_file = data_dir.path().join("auth-header");
+        assert_eq!(
+            fs::read_to_string(&token_file).expect("read auth-token"),
+            installed_token.unwrap_or("aim_agent_least_privilege")
+        );
+
+        // Corrupt settings so the test proves the post-upgrade refresh actually ran.
+        let clean = fs::read_to_string(&settings).expect("read initial settings");
+        let exe_text = exe.to_string_lossy();
+        let corrupted = clean.replace(exe_text.as_ref(), &format!("{} (deleted)", exe.display()));
+        assert_ne!(clean, corrupted, "fixture did not corrupt any hook path");
+        fs::write(&settings, corrupted).expect("plant deleted-path suffix");
+
+        let base = format!("http://{addr}/releases");
+        let mut upgrade = hermetic(exe.to_str().expect("utf-8 exe path"));
+        upgrade
+            .arg("--data-dir")
+            .arg(data_dir.path())
+            .arg("--config")
+            .arg(&config_path)
+            .args(["upgrade", "--version", TAG, "--force"])
+            .env("AI_MEMORY_RELEASE_BASE_URL", &base)
+            .env("AI_MEMORY_AUTH_TOKEN", ambient_token)
+            .env("HOME", home.path());
+        let output = tokio::process::Command::from(upgrade)
+            .output()
+            .await
+            .expect("spawn upgrade");
+        assert!(
+            output.status.success(),
+            "upgrade failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let refreshed = fs::read_to_string(&settings).expect("read refreshed settings");
+        assert!(!refreshed.contains(" (deleted)"), "{refreshed}");
+        assert!(refreshed.contains(remote), "{refreshed}");
+        assert_eq!(
+            fs::read_to_string(&token_file).expect("read auth-token after upgrade"),
+            expected_token,
+            "the refresh persisted the wrong auth-token"
+        );
+        assert_eq!(
+            fs::read_to_string(&header_file).expect("read auth-header after upgrade"),
+            format!("Authorization: Bearer {expected_token}\n"),
+            "the refresh persisted the wrong auth-header"
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn native_upgrade_refreshes_only_owned_generated_integrations() {
         fn generated_path(home: &Path, agent: &str) -> PathBuf {
@@ -858,7 +1055,7 @@ mod slow {
         fn write_old_owned(home: &Path, agent: &str) {
             let path = generated_path(home, agent);
             fs::create_dir_all(path.parent().expect("generated parent")).expect("mkdir generated");
-            let assistant = if agent == "opencode2" {
+            let assistant = if matches!(agent, "opencode2" | "omp") {
                 "const CAPTURE_ASSISTANT = true;\n"
             } else {
                 ""
@@ -921,7 +1118,7 @@ mod slow {
         let asset = host_asset_name().to_string();
         let replacement = fs::read(BIN).expect("read replacement binary");
         let archive = Arc::new(build_release_archive_with_binary(&replacement));
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let fixture = ReleaseFixture {
             checksum_body: format!("{hash}  {asset}\n"),
             asset,
@@ -967,9 +1164,10 @@ mod slow {
                 "{agent} lost capture mode"
             );
         }
-        let opencode2 =
-            fs::read_to_string(generated_path(home.path(), "opencode2")).expect("read OpenCode 2");
-        assert!(opencode2.contains("const CAPTURE_ASSISTANT = true;"));
+        for agent in ["opencode2", "omp"] {
+            let content = fs::read_to_string(generated_path(home.path(), agent)).unwrap();
+            assert!(content.contains("const CAPTURE_ASSISTANT = true;"));
+        }
         assert_eq!(
             fs::read_to_string(generated_path(home.path(), "opencode"))
                 .expect("read unowned plugin"),
